@@ -21,7 +21,7 @@ pub fn run(
     let mut file_transfer = config.enable_file_transfer;
     let mut audio_port = config.audio_port;
     let mut update_key = config.update_key;
-    let mut uac = false;
+    let mut uac = config.uac;
     let mut secure_desktop = false;
 
     while let Some(argument) = args.next() {
@@ -60,13 +60,14 @@ pub fn run(
             "--service" => service = true,
             "--service-uninstall" => service_uninstall = true,
             "--uac" => uac = true,
+            "--no-uac" => uac = false,
             // 内部用: LocalSystem の補助プロセスが入力デスクトップに追従する。
             "--secure-desktop" => secure_desktop = true,
             "--allow-sas" => allow_sas = true,
             "--no-sas" => allow_sas = false,
             "-h" | "--help" => {
                 println!(
-                    "ruvnc server [--listen IP] [--port PORT] [--display NUMBER] [--password PASSWORD] [--view-only] [--test-pattern] [--allow-sas] [--uac] [--service | --service-uninstall]\n--uac: run from an administrator console so the viewer can answer UAC prompts (with --service: the installed service does)\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE --allow-client CERT [--enable-audio [--audio-port PORT]] [--update-key FILE] [--enable-file-transfer]\nShares the Windows primary display via DXGI. Defaults: 127.0.0.1:5900."
+                    "ruvnc server [--listen IP] [--port PORT] [--display NUMBER] [--password PASSWORD] [--view-only] [--test-pattern] [--allow-sas] [--uac|--no-uac] [--service | --service-uninstall]\n--uac: run from an administrator console so the viewer can answer UAC prompts (with --service: the installed service does)\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE --allow-client CERT [--enable-audio [--audio-port PORT]] [--update-key FILE] [--enable-file-transfer]\nShares the Windows primary display via DXGI. Defaults: 127.0.0.1:5900."
                 );
                 return Ok(());
             }

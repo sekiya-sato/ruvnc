@@ -79,7 +79,8 @@ EXE と同じフォルダーに UTF-8 の `ruvnc.json` を置くと、`client` �
     "port": 5901,
     "password": "****",
     "enable_audio": true,
-    "enable_file_transfer": true,
+    "enable_file_transfer": false,
+    "uac": true,
     "tls": {
       "ca": "ca.pem",
       "cert": "server.pem",
@@ -91,11 +92,13 @@ EXE と同じフォルダーに UTF-8 の `ruvnc.json` を置くと、`client` �
 }
 ```
 
-`listen` は IP アドレスで既定は `127.0.0.1`、`port` は待受ポート番号で既定は 5900 です。`display` は Windows の画面番号で、省略時は主画面です。`view_only`、`test_pattern`、`allow_sas`、`enable_audio`、`enable_file_transfer` は真偽値で既定は `false` です。`audio_port` は音声用ポート番号、`allow_client` は許可するクライアント証明書のパスの配列、`update_key` は更新用公開鍵のパスです。
+`listen` は IP アドレスで既定は `127.0.0.1`、`port` は待受ポート番号で既定は 5900 です。`display` は Windows の画面番号で、省略時は主画面です。`view_only`、`test_pattern`、`allow_sas`、`enable_audio`、`enable_file_transfer`、`uac` は真偽値で既定は `false` です。`audio_port` は音声用ポート番号、`allow_client` は許可するクライアント証明書のパスの配列、`update_key` は更新用公開鍵のパスです。
+
+`uac` を `true` にすると、接続元から UAC の確認画面を操作できます (後述の「UAC の確認画面を接続元から操作する」)。管理者として実行する必要があり、`enable_file_transfer` とは同時に有効にできません。ファイル転送を使う場合は `uac` を `false` にし、`enable_file_transfer` を `true` にします。この例は UAC 操作を有効にした構成で、`ruvnc.exe server --service` だけでサービスとして登録できます。
 
 両モードの `tls` は `ca`、`cert`、`key` のパスを指定します。TLS を使う場合は3つすべて指定します。`password` は省略可能な文字列です。例の `****` を設定する VNC パスワードに置き換えます。入力を省略してファイルの値で認証するには、接続するクライアントとサーバーで同じ値を使います。`--password` を指定した場合はその値が優先されます。両方を省略した場合、クライアントは `RUVNC_PASSWORD` を確認し、設定がなければ入力を求めます。`password` を書くとファイルに平文で保存されます。
 
-同じ設定については CLI が優先されます。サーバーの `--allow-client` を1つでも指定すると JSON の許可リストを全体で置き換えます。JSON で有効にした項目は `--no-audio`、`--no-view-only`、クライアントの `--no-stats`、サーバーの `--no-test-pattern`、`--no-sas`、`--no-file-transfer` で無効にできます。たとえば、設定を使ってサーバー更新だけ実行する場合は `.\ruvnc.exe client --no-audio --update-server` とします。
+同じ設定については CLI が優先されます。サーバーの `--allow-client` を1つでも指定すると JSON の許可リストを全体で置き換えます。JSON で有効にした項目は `--no-audio`、`--no-view-only`、クライアントの `--no-stats`、サーバーの `--no-test-pattern`、`--no-sas`、`--no-file-transfer`、`--no-uac` で無効にできます。たとえば、設定を使ってサーバー更新だけ実行する場合は `.\ruvnc.exe client --no-audio --update-server` とします。
 
 Windows サービスでは `server --service` で登録した時点の設定を保存します。その後 JSON の値をサービスに反映するには、サービスを削除してから再登録します。
 
@@ -135,15 +138,37 @@ CA 証明書、接続先の IP または DNS 名を SAN に持つサーバー証
 
 ### Windows サービスとしてインストールする
 
-サーバー PC の `%ProgramFiles%\ruVNC` に `ruvnc.exe`、`ca.pem`、`server.pem`、`server-key.pem`、`client.pem`、`update-public.bin` を配置します。起動に指定する証明書・鍵は EXE と同じフォルダーに置きます。サーバー秘密鍵の読み取りは管理者、SYSTEM、実際にサーバーを使う Windows ユーザーに限定してください。既存の手動起動サーバーを終了し、管理者 PowerShell で実行します。
+サーバー PC の `%ProgramFiles%\ruVNC` に `ruvnc.exe`、`ruvnc.json`、`ca.pem`、`server.pem`、`server-key.pem`、`client.pem`、`update-public.bin` を配置します。起動に指定する証明書・鍵は EXE と同じフォルダーに置きます。サーバー秘密鍵の読み取りは管理者、SYSTEM、実際にサーバーを使う Windows ユーザーに限定してください。既存の手動起動サーバーを終了し、管理者 PowerShell で実行します。
 
 ```powershell
 Set-Location (Join-Path $env:ProgramFiles 'ruVNC')
-.\ruvnc.exe server --service --listen 0.0.0.0 --port 5901 --tls-ca ca.pem --tls-cert server.pem --tls-key server-key.pem --allow-client client.pem --enable-audio --enable-file-transfer --update-key update-public.bin
+.\ruvnc.exe server --service
 Get-Service ruVNC
 ```
 
-パスワードは初回登録時に入力します。サービスは Windows 起動時に開始し、ユーザーがコンソールにログオンすると、そのユーザー権限で待受を開始します。ファイル転送もこのユーザーの Windows アクセス権に従います。サービス運用中の **サーバ更新** では、サービスが署名を独立に検証してから EXE を差し替え、待受を確認します。待受を確認できないときは旧版に戻します。
+`ruvnc.json` を置かない場合は、設定を引数で指定します。次の例は UAC 操作を有効にした登録です。
+
+```powershell
+.\ruvnc.exe server --service --uac --no-file-transfer --listen 0.0.0.0 --port 5901 --tls-ca ca.pem --tls-cert server.pem --tls-key server-key.pem --allow-client client.pem --enable-audio --update-key update-public.bin
+```
+
+引数と `ruvnc.json` のどちらにも `listen` と `port` がないと、既定の `127.0.0.1:5900` で登録されます。この場合、他の PC からは接続できず、同じ PC の UltraVNC など 5900 を使うサーバーとも重なります。登録後は `service.log` で待受アドレスを確認してください。
+
+パスワードは初回登録時に入力します。サービスは Windows 起動時に開始します。`uac` が無効なら、ユーザーがコンソールにログオンするとそのユーザー権限で待ち受けます。ファイル転送もこのユーザーの Windows アクセス権に従います。`uac` が有効なら、SYSTEM 権限のワーカーがコンソールセッションで待ち受けます。
+
+サービスはワーカーの開始・終了コード・エラー出力を `%ProgramFiles%\ruVNC\service-config\service.log` に記録します。このフォルダーは SYSTEM と管理者だけが読めます。待ち受けているかは管理者 PowerShell で確認します。
+
+```powershell
+Get-Content "$env:ProgramFiles\ruVNC\service-config\service.log" -Tail 5
+```
+
+`TLS RFB listening on 0.0.0.0:5901` と出ても他の PC から接続できない場合は、Windows ファイアウォールで受信を許可します。SYSTEM 権限のサービスには許可を求めるダイアログが出ません。
+
+```powershell
+New-NetFirewallRule -DisplayName "ruVNC" -Direction Inbound -Program "$env:ProgramFiles\ruVNC\ruvnc.exe" -Protocol TCP -LocalPort 5901 -Action Allow -Profile Private,Domain
+```
+
+サービス運用中の **サーバ更新** では、サービスが署名を独立に検証してから EXE を差し替え、待受を確認します。待受を確認できないときは旧版に戻します。
 
 削除する場合は、管理者 PowerShell で同じフォルダーから実行します。
 
@@ -151,7 +176,7 @@ Get-Service ruVNC
 .\ruvnc.exe server --service-uninstall
 ```
 
-Windows サービス登録とサービスの起動設定を削除します。EXE と証明書はフォルダーに残ります。
+Windows サービス登録とサービスの起動設定、ログを削除します。EXE と証明書はフォルダーに残ります。設定を変えて登録し直す場合は、先にこのコマンドで削除します。
 
 ### UAC の確認画面を接続元から操作する (`--uac`)
 
@@ -165,9 +190,11 @@ Windows サービス登録とサービスの起動設定を削除します。EXE
   .\ruvnc.exe server --uac --listen 0.0.0.0 --port 5901 --tls-ca ca.pem --tls-cert server.pem --tls-key server-key.pem --allow-client client.pem
   ```
 
-- **Windows サービスとしてインストールする**: 上記の `--service` に `--uac` を加えて登録します。サービスはワーカーを SYSTEM 権限でコンソールセッションに起動します。
+- **Windows サービスとしてインストールする**: `ruvnc.json` の `uac` を `true` にするか、`--service` に `--uac` を加えて登録します。サービスはワーカーを SYSTEM 権限でコンソールセッションに起動します。Windows 起動後、ログオン画面の段階から待ち受けます。
 
-`--uac` は SYSTEM 権限で動作するため、`--enable-file-transfer` と併用できません。管理者コンソールでの待受は、遠隔更新 (`--update-key`) に対応していません。補助プロセスの実行ファイルと設定は `%ProgramFiles%\ruVNC-UAC` に置かれ、設定とログは SYSTEM と管理者だけが読めます。
+`--uac` は SYSTEM 権限で動作するため、`--enable-file-transfer` と併用できません。`ruvnc.json` でファイル転送を有効にしている場合は、`--no-file-transfer` を加えます。サービスとして登録した場合は、署名付きの遠隔更新 (**サーバ更新**) を引き続き使えます。管理者コンソールでの待受は、遠隔更新 (`--update-key`) に対応していません。管理者コンソールでの待受では、補助プロセスの実行ファイルと設定が `%ProgramFiles%\ruVNC-UAC` に置かれます。設定とログは SYSTEM と管理者だけが読めます。
+
+接続後は、接続先の画面で管理者 PowerShell などを起動すると、UAC の確認画面が手元のウィンドウに表示されます。確認画面への切り替えの間、画面は一瞬止まります。ロック画面やログオン画面での操作は未確認です。
 
 ## TLS 証明書の期限確認と更新
 

@@ -77,6 +77,7 @@ pub struct ServerConfig {
     pub audio_port: Option<u16>,
     pub enable_file_transfer: bool,
     pub update_key: Option<PathBuf>,
+    pub uac: bool,
 }
 
 impl Config {

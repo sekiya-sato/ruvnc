@@ -19,7 +19,9 @@ use std::{
 use subtle::ConstantTimeEq;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
+        Foundation::{
+            CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
+        },
         System::{
             Com::CoTaskMemFree,
             Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
@@ -27,7 +29,8 @@ use windows::{
             Services::*,
             Threading::{
                 CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-                PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+                GetExitCodeProcess, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+                TerminateProcess, WaitForSingleObject,
             },
         },
         UI::Shell::{FOLDERID_ProgramFiles, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath},
@@ -39,6 +42,8 @@ const NAME: PCWSTR = w!("ruVNC");
 const PRIVATE: &str = "service-config";
 const CONFIG: &str = "server-arguments";
 const PIN: &str = "update-public.bin";
+const LOG: &str = "service.log";
+const MAX_LOG: u64 = 1024 * 1024;
 const GET: u8 = 1;
 const READY: u8 = 2;
 const UPDATE: u8 = 3;
@@ -139,7 +144,7 @@ pub fn uninstall() -> io::Result<()> {
     unsafe { DeleteService(service.0) }.map_err(other)?;
     let exe = installed_path()?;
     let directory = exe.parent().unwrap().join(PRIVATE);
-    for file in [CONFIG, PIN] {
+    for file in [CONFIG, PIN, LOG] {
         if let Err(error) = fs::remove_file(directory.join(file))
             && error.kind() != io::ErrorKind::NotFound
         {
@@ -351,9 +356,33 @@ fn wait_stopped(service: &ServiceHandle) -> io::Result<()> {
     }
 }
 
+/// 保護されたサービス設定フォルダーのログ。SYSTEM と管理者だけが読める。
+fn open_log(parent: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(parent.join(PRIVATE).join(LOG))
+}
+
+fn service_log(parent: &Path, message: &str) {
+    if let Ok(mut file) = open_log(parent)
+        && file.metadata().is_ok_and(|meta| meta.len() < MAX_LOG)
+    {
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let _ = writeln!(file, "[service {seconds}] {message}");
+    }
+}
+
 fn supervise(attempt: Option<&str>) -> io::Result<()> {
     let exe = installed_path()?;
     let parent = exe.parent().unwrap();
+    let log = parent.join(PRIVATE).join(LOG);
+    if fs::metadata(&log).is_ok_and(|meta| meta.len() >= MAX_LOG) {
+        let _ = fs::remove_file(&log);
+    }
+    service_log(parent, concat!("ruVNC ", env!("CARGO_PKG_VERSION"), " service started"));
     let config = fs::read_to_string(parent.join(PRIVATE).join(CONFIG))?;
     let cwd = config
         .lines()
@@ -374,13 +403,34 @@ fn supervise(attempt: Option<&str>) -> io::Result<()> {
     let mut next_start = Instant::now();
     while !STOP.load(Ordering::Acquire) {
         let session = unsafe { WTSGetActiveConsoleSessionId() };
-        if worker.as_ref().is_some_and(|w| {
-            w.session != session || unsafe { WaitForSingleObject(w.process.0, 0) } == WAIT_OBJECT_0
-        }) {
-            worker = None;
+        if let Some(w) = &worker {
+            if unsafe { WaitForSingleObject(w.process.0, 0) } == WAIT_OBJECT_0 {
+                let mut code = 0;
+                let _ = unsafe { GetExitCodeProcess(w.process.0, &mut code) };
+                service_log(parent, &format!("worker exited with code {code:#x}"));
+                worker = None;
+            } else if w.session != session {
+                service_log(parent, &format!("console session changed to {session}"));
+                worker = None;
+            }
         }
         if worker.is_none() && session != u32::MAX && Instant::now() >= next_start {
-            worker = launch_worker(&exe, Path::new(cwd), session, port, secure).ok();
+            worker = match launch_worker(&exe, Path::new(cwd), session, port, secure) {
+                Ok(started) => {
+                    service_log(
+                        parent,
+                        &format!(
+                            "worker started in session {session} as {}",
+                            if secure { "SYSTEM (--uac)" } else { "the console user" }
+                        ),
+                    );
+                    Some(started)
+                }
+                Err(error) => {
+                    service_log(parent, &format!("could not start the worker: {error}"));
+                    None
+                }
+            };
             next_start = Instant::now() + Duration::from_secs(2);
         }
         if let Some(worker) = &worker
@@ -426,9 +476,17 @@ fn launch_worker(
         "\"{}\" service-worker {port} {secret}",
         exe.display()
     ));
+    // ワーカーの標準出力とエラー出力をサービスのログへ渡す。
+    let log = open_log(exe.parent().unwrap())?;
+    let log_handle = HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&log));
+    unsafe { SetHandleInformation(log_handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
+        .map_err(other)?;
     let startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
         lpDesktop: PWSTR(w!("winsta0\\default").0.cast_mut()),
+        dwFlags: STARTF_USESTDHANDLES,
+        hStdOutput: log_handle,
+        hStdError: log_handle,
         ..Default::default()
     };
     let mut info = PROCESS_INFORMATION::default();
@@ -441,7 +499,7 @@ fn launch_worker(
             Some(PWSTR(command.as_mut_ptr())),
             None,
             None,
-            false,
+            true,
             CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
             Some(environment),
             PCWSTR(directory.as_ptr()),
@@ -450,6 +508,7 @@ fn launch_worker(
         )
     };
     let _ = unsafe { DestroyEnvironmentBlock(environment) };
+    drop(log);
     result.map_err(other)?;
     drop(Handle(info.hThread));
     Ok(Worker {
