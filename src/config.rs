@@ -9,8 +9,8 @@ use std::{
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    pub client: ClientConfig,
-    pub server: ServerConfig,
+    pub client: Option<ClientSection>,
+    pub server: Option<ServerConfig>,
 }
 
 #[derive(Default, Deserialize)]
@@ -31,9 +31,23 @@ impl From<TlsConfig> for TlsFiles {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum ClientSection {
+    Multiple(ClientConnections),
+    Single(Box<ClientConfig>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientConnections {
+    pub connections: Vec<ClientConfig>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClientConfig {
+    pub name: Option<String>,
     pub target: Option<String>,
     pub password: Option<String>,
     pub encoding: Option<String>,
@@ -95,27 +109,38 @@ impl Config {
                 ),
             )
         })?;
-        for tls in [&mut config.client.tls, &mut config.server.tls] {
-            for path in [&mut tls.ca, &mut tls.cert, &mut tls.key]
-                .into_iter()
-                .flatten()
-            {
+        let profiles = match &mut config.client {
+            Some(ClientSection::Single(client)) => std::slice::from_mut(client.as_mut()),
+            Some(ClientSection::Multiple(clients)) => clients.connections.as_mut_slice(),
+            None => &mut [],
+        };
+        for client in profiles {
+            client.tls.resolve_paths(directory);
+            if let Some(path) = &mut client.update_signature {
                 resolve(directory, path);
             }
         }
-        for path in &mut config.server.allow_client {
-            resolve(directory, path);
+        if let Some(server) = &mut config.server {
+            server.tls.resolve_paths(directory);
+            for path in &mut server.allow_client {
+                resolve(directory, path);
+            }
+            if let Some(path) = &mut server.update_key {
+                resolve(directory, path);
+            }
         }
-        for path in [
-            &mut config.client.update_signature,
-            &mut config.server.update_key,
-        ]
-        .into_iter()
-        .flatten()
+        Ok(config)
+    }
+}
+
+impl TlsConfig {
+    fn resolve_paths(&mut self, directory: &Path) {
+        for path in [&mut self.ca, &mut self.cert, &mut self.key]
+            .into_iter()
+            .flatten()
         {
             resolve(directory, path);
         }
-        Ok(config)
     }
 }
 

@@ -75,6 +75,46 @@ struct State {
     command: Option<Command>,
 }
 
+pub fn choose_connection(labels: &[String]) -> io::Result<Option<usize>> {
+    const PAGE_SIZE: usize = 8;
+    let pages = labels.len().div_ceil(PAGE_SIZE);
+    let mut page = 0;
+    loop {
+        let first = page * PAGE_SIZE;
+        let mut buttons: Vec<_> = labels
+            .iter()
+            .skip(first)
+            .take(PAGE_SIZE)
+            .enumerate()
+            .map(|(index, text)| (200 + index as i32, text.clone()))
+            .collect();
+        if page > 0 {
+            buttons.push((100, "前のページ".into()));
+        }
+        if page + 1 < pages {
+            buttons.push((101, "次のページ".into()));
+        }
+        let page_text = if pages > 1 {
+            format!("{} / {}", page + 1, pages)
+        } else {
+            String::new()
+        };
+        let selected = super::file_dialog::command_dialog(
+            HWND::default(),
+            "ruVNC 接続先",
+            "接続先を選択",
+            &page_text,
+            &buttons,
+        )?;
+        match selected {
+            100 => page -= 1,
+            101 => page += 1,
+            200..208 => return Ok(Some(first + (selected - 200) as usize)),
+            _ => return Ok(None),
+        }
+    }
+}
+
 pub fn set_application_icon(window: &Window) -> io::Result<()> {
     let hwnd = HWND(window.get_window_handle());
     let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.map_err(io::Error::other)?;

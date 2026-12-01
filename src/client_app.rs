@@ -4,27 +4,34 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 
+use crate::config::{ClientConfig, ClientSection};
 use ruvnc::rfb::{Client, ClientOptions};
 
 pub fn run(
     args: impl Iterator<Item = String>,
-    config: crate::config::ClientConfig,
+    config: Option<ClientSection>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut args = args.peekable();
-    let target = if args
+    let target_override = if args
         .peek()
         .is_some_and(|arg| !arg.starts_with('-') || matches!(arg.as_str(), "--help" | "-h"))
     {
-        args.next().unwrap()
+        args.next()
     } else {
-        config.target.unwrap_or_else(|| "127.0.0.1".to_owned())
+        None
     };
-    if matches!(target.as_str(), "-h" | "--help") {
+    if matches!(target_override.as_deref(), Some("-h" | "--help")) {
         println!(
             "ruvnc client [host[:display] | host::port] [--encoding auto|raw|zrle|tight] [--quality 0-9 | --lossless] [--stats|--no-stats] [--password PASSWORD] [--view-only|--no-view-only] [--snapshot FILE.ppm]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--audio [--audio-port PORT] | --no-audio] [--update-signature FILE | --update-server]"
         );
         return Ok(());
     }
+    let Some(config) = select_configuration(config, target_override.as_deref())? else {
+        return Ok(());
+    };
+    let target = target_override
+        .or(config.target)
+        .unwrap_or_else(|| "127.0.0.1".to_owned());
     let mut snapshot = None;
     let mut view_only = config.view_only;
     let mut options = ClientOptions {
@@ -171,6 +178,69 @@ pub fn run(
         let _ = (versions, view_only, audio_peer, transfer);
         Err("the GUI requires Windows; use --snapshot on this platform".into())
     }
+}
+
+fn select_configuration(
+    config: Option<ClientSection>,
+    target: Option<&str>,
+) -> Result<Option<ClientConfig>, Box<dyn std::error::Error>> {
+    let mut choices = match config {
+        None => return Ok(Some(ClientConfig::default())),
+        Some(ClientSection::Single(client)) => return Ok(Some(*client)),
+        Some(ClientSection::Multiple(profiles)) => profiles.connections,
+    };
+    if choices.is_empty() {
+        return Err("client.connections must contain at least one entry".into());
+    }
+    let mut addresses = Vec::with_capacity(choices.len());
+    for entry in &choices {
+        let address = entry
+            .target
+            .as_deref()
+            .ok_or("each client.connections entry requires a target")?;
+        addresses.push(target_address(address)?);
+    }
+    if let Some(target) = target {
+        let (host, port) = target_address(target)?;
+        let position = addresses
+            .iter()
+            .position(|(name, number)| host.eq_ignore_ascii_case(name) && port == *number);
+        return Ok(Some(position.map_or_else(ClientConfig::default, |index| {
+            choices.remove(index)
+        })));
+    }
+    if choices.len() == 1 {
+        return Ok(choices.pop());
+    }
+    #[cfg(windows)]
+    {
+        let labels = choices
+            .iter()
+            .map(|config| {
+                let address = config.target.as_deref().unwrap_or_default();
+                let protocol = if config.tls.ca.is_some()
+                    || config.tls.cert.is_some()
+                    || config.tls.key.is_some()
+                {
+                    "ruVNC / TLS"
+                } else {
+                    "VNC"
+                };
+                let label = config
+                    .name
+                    .as_deref()
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or(address);
+                format!("{label}\n{address}  ·  {protocol}")
+            })
+            .collect::<Vec<_>>();
+        Ok(
+            ruvnc::platform::windows::viewer::choose_connection(&labels)?
+                .map(|index| choices.remove(index)),
+        )
+    }
+    #[cfg(not(windows))]
+    Err("give the target explicitly when multiple connections are configured".into())
 }
 
 fn legacy_version(name: &str) -> Option<&str> {

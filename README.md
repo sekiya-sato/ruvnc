@@ -19,7 +19,7 @@ cargo test --locked
 
 ## JSON 設定ファイル
 
-EXE と同じフォルダーに UTF-8 の `ruvnc.json` を置くと、`client` と `server` が該当する設定を読み込みます。ファイルがない場合は従来どおりです。設定ファイル内の相対パスは EXE のフォルダーが基準です。CLI で渡す相対パスは実行時の作業フォルダーが基準です。項目を省略すると既定値が適用され、未定義の項目や型の違いがある場合は行・列を表示して終了します。
+EXE と同じフォルダーに UTF-8 の `ruvnc.json` を置くと、`client` と `server` が該当する設定を読み込みます。引数なしで EXE を起動すると `client` があれば接続し、`server` だけならサーバーを起動します。両方あればクライアントが優先です。どちらの設定もなければ使い方を表示します。明示した `client`、`server` や起動オプションは JSON より優先されます。設定ファイル内の相対パスは EXE のフォルダーが基準です。CLI で渡す相対パスは実行時の作業フォルダーが基準です。項目を省略すると既定値が適用され、未定義の項目や型の違いがある場合は行・列を表示して終了します。
 
 ### クライアントの例
 
@@ -27,6 +27,7 @@ EXE と同じフォルダーに UTF-8 の `ruvnc.json` を置くと、`client` �
 {
   "client": {
     "target": "192.0.2.10::5901",
+    "password": "****",
     "encoding": "auto",
     "audio": true,
     "tls": {
@@ -40,6 +41,35 @@ EXE と同じフォルダーに UTF-8 の `ruvnc.json` を置くと、`client` �
 
 `target` は `host`、`host:display`、`host::port` の形式で、既定は `127.0.0.1` です。`encoding` は `auto`、`raw`、`zrle`、`tight`、`quality` は 0～9 の整数で既定は 6、`lossless` は真偽値です。同時指定時は `lossless: true` が優先されます。`audio`、`view_only`、`stats` は真偽値で既定は `false` です。`audio_port` は番号で、音声有効時の既定は画面と同じポートです。`update_signature` は EXE の更新署名ファイルのパスです。
 
+### 接続先を複数登録する例
+
+`client.connections` に接続先を並べます。各項目の `target` は必須で、`name` は選択画面の表示名です。既存のクライアント設定は接続先ごとに指定できます。
+
+```json
+{
+  "client": {
+    "connections": [
+      {
+        "name": "通常の VNC",
+        "target": "192.0.2.10::5900"
+      },
+      {
+        "name": "ruVNC / TLS",
+        "target": "192.0.2.10::5901",
+        "audio": true,
+        "tls": {
+          "ca": "ca.pem",
+          "cert": "client.pem",
+          "key": "client-key.pem"
+        }
+      }
+    ]
+  }
+}
+```
+
+1件だけなら自動で接続し、複数件なら接続先の選択画面を開きます。従来どおり `client.target` で1件を指定する書き方も使えます。`client 192.0.2.10::5900` のように CLI から接続先を指定すると、選択画面を省略し、一致する登録先の設定を使います。先頭で示した従来形式の設定と `connections` は同じ `client` に併記せず、使う形式を選んでください。
+
 ### サーバーの例
 
 ```json
@@ -47,6 +77,7 @@ EXE と同じフォルダーに UTF-8 の `ruvnc.json` を置くと、`client` �
   "server": {
     "listen": "0.0.0.0",
     "port": 5901,
+    "password": "****",
     "enable_audio": true,
     "enable_file_transfer": true,
     "tls": {
@@ -62,7 +93,7 @@ EXE と同じフォルダーに UTF-8 の `ruvnc.json` を置くと、`client` �
 
 `listen` は IP アドレスで既定は `127.0.0.1`、`port` は待受ポート番号で既定は 5900 です。`display` は Windows の画面番号で、省略時は主画面です。`view_only`、`test_pattern`、`allow_sas`、`enable_audio`、`enable_file_transfer` は真偽値で既定は `false` です。`audio_port` は音声用ポート番号、`allow_client` は許可するクライアント証明書のパスの配列、`update_key` は更新用公開鍵のパスです。
 
-両モードの `tls` は `ca`、`cert`、`key` のパスを指定します。TLS を使う場合は3つすべて指定します。`password` は省略可能な文字列です。省略時は従来どおり入力を求めます。クライアントは入力前に `RUVNC_PASSWORD` も確認します。`password` を書くとファイルに平文で保存されます。
+両モードの `tls` は `ca`、`cert`、`key` のパスを指定します。TLS を使う場合は3つすべて指定します。`password` は省略可能な文字列です。例の `****` を設定する VNC パスワードに置き換えます。入力を省略してファイルの値で認証するには、接続するクライアントとサーバーで同じ値を使います。`--password` を指定した場合はその値が優先されます。両方を省略した場合、クライアントは `RUVNC_PASSWORD` を確認し、設定がなければ入力を求めます。`password` を書くとファイルに平文で保存されます。
 
 同じ設定については CLI が優先されます。サーバーの `--allow-client` を1つでも指定すると JSON の許可リストを全体で置き換えます。JSON で有効にした項目は `--no-audio`、`--no-view-only`、クライアントの `--no-stats`、サーバーの `--no-test-pattern`、`--no-sas`、`--no-file-transfer` で無効にできます。たとえば、設定を使ってサーバー更新だけ実行する場合は `.\ruvnc.exe client --no-audio --update-server` とします。
 
@@ -96,7 +127,7 @@ CA 証明書、接続先の IP または DNS 名を SAN に持つサーバー証
 
 接続するとタイトルにサーバーとクライアントの版を表示します。**About** でも確認できます。版を通知しない旧版や他社サーバーでは、サーバー欄を「取得不可」と表示します。**Status** には接続先・ポート・解像度・直近のエンコード・表示 FPS・受信速度・RFB 送受信量が表示されます。
 
-**File** を使うには、双方で ruVNC 0.3.0 を使って相互 TLS で接続し、サーバーの起動引数に `--enable-file-transfer` を加えます。サーバーの実行ユーザーがアクセスできるドライブ、割り当て済みネットワークドライブ、フォルダーを参照し、ファイルを双方に転送できます。閲覧専用では転送できません。転送先に同名ファイルがあると失敗します。
+**File** を使うには、双方で ruVNC 0.3.0 以降を使って相互 TLS で接続し、サーバーの起動引数に `--enable-file-transfer` を加えます。サーバーの実行ユーザーがアクセスできるドライブ、割り当て済みネットワークドライブ、フォルダーを参照し、ファイルを双方に転送できます。閲覧専用では転送できません。転送先に同名ファイルがあると失敗します。
 
 サーバーの `--display 1` や `--display 2` で、Windows が割り当てた `DISPLAY1` や `DISPLAY2` を選べます。クライアントのウィンドウは手元の任意の画面へ移動できます。
 

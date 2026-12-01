@@ -147,7 +147,17 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 fn dialog(hwnd: HWND, heading: &str, content: &str, choices: &[(i32, String)]) -> io::Result<i32> {
-    let title = wide("ruVNC File");
+    command_dialog(hwnd, "ruVNC File", heading, content, choices)
+}
+
+pub(super) fn command_dialog(
+    hwnd: HWND,
+    title: &str,
+    heading: &str,
+    content: &str,
+    choices: &[(i32, String)],
+) -> io::Result<i32> {
+    let title = wide(title);
     let heading = wide(heading);
     let content = wide(content);
     let labels: Vec<_> = choices.iter().map(|(_, label)| wide(label)).collect();
@@ -163,7 +173,11 @@ fn dialog(hwnd: HWND, heading: &str, content: &str, choices: &[(i32, String)]) -
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
         hwndParent: hwnd,
         dwFlags: TDF_ALLOW_DIALOG_CANCELLATION
-            | TDF_POSITION_RELATIVE_TO_WINDOW
+            | if hwnd.0.is_null() {
+                Default::default()
+            } else {
+                TDF_POSITION_RELATIVE_TO_WINDOW
+            }
             | windows::Win32::UI::Controls::TDF_USE_COMMAND_LINKS,
         dwCommonButtons: TDCBF_CLOSE_BUTTON,
         pszWindowTitle: PCWSTR(title.as_ptr()),

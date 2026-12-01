@@ -17,7 +17,7 @@ fn main() -> AppResult {
                 .first()
                 .is_some_and(|arg| matches!(arg.as_str(), "-h" | "--help"))
             {
-                config::ClientConfig::default()
+                None
             } else {
                 config::Config::load()?.client
             };
@@ -31,7 +31,7 @@ fn main() -> AppResult {
                 }) {
                     config::ServerConfig::default()
                 } else {
-                    config::Config::load()?.server
+                    config::Config::load()?.server.unwrap_or_default()
                 };
             server_app::run(args, config)
         }
@@ -89,12 +89,34 @@ fn main() -> AppResult {
             println!("ruVNC {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        None | Some("--help" | "-h") => {
-            println!("ruvnc client|server|update-keygen|update-sign|update-verify");
+        Some("--help" | "-h") => {
+            usage();
             Ok(())
+        }
+        None => run_configured(Vec::new().into_iter()),
+        Some(flag) if flag.starts_with("--") => {
+            run_configured(text_arguments(mode.into_iter().chain(args))?)
         }
         _ => Err("unknown mode; use ruvnc --help".into()),
     }
+}
+
+fn run_configured(args: std::vec::IntoIter<String>) -> AppResult {
+    let config = config::Config::load()?;
+    if let Some(client) = config.client {
+        client_app::run(args, Some(client))
+    } else if let Some(server) = config.server {
+        server_app::run(args, server)
+    } else if args.as_slice().is_empty() {
+        usage();
+        Ok(())
+    } else {
+        Err("choose client or server, or set a mode in ruvnc.json".into())
+    }
+}
+
+fn usage() {
+    println!("ruvnc client|server|update-keygen|update-sign|update-verify");
 }
 
 fn text_arguments(

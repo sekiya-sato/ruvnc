@@ -59,9 +59,16 @@ pub(super) fn stage(exe: &[u8], password: Option<&str>) -> io::Result<()> {
         task.arg("apply-update")
             .arg(std::process::id().to_string())
             .env_remove(DIRECTORY);
-        match (password, args.next().as_deref().and_then(OsStr::to_str)) {
+        let mode = args.next();
+        match (password, mode.as_deref().and_then(OsStr::to_str)) {
             (Some(password), Some("server")) => {
                 task.args(args).env(PASSWORD, password);
+            }
+            (Some(password), None) if mode.is_none() => {
+                task.env(PASSWORD, password);
+            }
+            (Some(password), Some(flag)) if flag.starts_with("--") => {
+                task.args(mode).args(args).env(PASSWORD, password);
             }
             (None, Some("run-service")) => {
                 task.arg("--service-managed");
