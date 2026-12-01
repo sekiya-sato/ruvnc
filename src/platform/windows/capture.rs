@@ -1,0 +1,524 @@
+use std::io;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use windows::Win32::{
+    Foundation::{HMODULE, RECT},
+    Graphics::{
+        Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
+        Direct3D11::*,
+        Dxgi::{Common::*, *},
+        Gdi::{GetMonitorInfoW, MONITORINFO},
+    },
+};
+use windows::core::Interface;
+
+use crate::rfb::{
+    CursorShape, Damage, Desktop, Input, MAX_CURSOR_SIDE, MoveRect, Rect, framebuffer_area,
+};
+
+use super::input::Injector;
+
+pub struct Capture {
+    context: ID3D11DeviceContext,
+    duplication: IDXGIOutputDuplication,
+    staging: ID3D11Texture2D,
+    source_width: usize,
+    source_height: usize,
+    width: u16,
+    height: u16,
+    rotation: DXGI_MODE_ROTATION,
+    pixels: Vec<u32>,
+    damage: Option<Damage>,
+    cursor: Option<Arc<CursorShape>>,
+    pointer_shape: Option<Arc<CursorShape>>,
+    cursor_visible: bool,
+    view_only: bool,
+    allow_sas: bool,
+    recovery: Option<(Instant, Instant)>,
+    injector: Option<Injector>,
+}
+
+impl Capture {
+    pub fn open(view_only: bool, allow_sas: bool) -> io::Result<Self> {
+        let (adapter, output, desc) = primary_output()?;
+        let bounds = desc.DesktopCoordinates;
+        let width = u16::try_from(bounds.right - bounds.left).map_err(io::Error::other)?;
+        let height = u16::try_from(bounds.bottom - bounds.top).map_err(io::Error::other)?;
+        framebuffer_area(width, height)?;
+
+        let mut device = None;
+        let mut context = None;
+        unsafe {
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .map_err(io::Error::other)?;
+        let device = device.ok_or_else(|| io::Error::other("missing D3D11 device"))?;
+        let context = context.ok_or_else(|| io::Error::other("missing D3D11 context"))?;
+        let output: IDXGIOutput1 = output.cast().map_err(io::Error::other)?;
+        let duplication = unsafe { output.DuplicateOutput(&device) }.map_err(io::Error::other)?;
+
+        let (source_width, source_height) = if matches!(
+            desc.Rotation,
+            DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270
+        ) {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        let mut staging = None;
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: u32::from(source_width),
+            Height: u32::from(source_height),
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
+            .map_err(io::Error::other)?;
+
+        Ok(Self {
+            context,
+            duplication,
+            staging: staging.ok_or_else(|| io::Error::other("missing staging texture"))?,
+            source_width: usize::from(source_width),
+            source_height: usize::from(source_height),
+            width,
+            height,
+            rotation: desc.Rotation,
+            pixels: Vec::new(),
+            damage: None,
+            cursor: None,
+            pointer_shape: None,
+            cursor_visible: false,
+            view_only,
+            allow_sas,
+            recovery: None,
+            injector: (!view_only)
+                .then(|| Injector::new(bounds, allow_sas))
+                .transpose()?,
+        })
+    }
+
+    fn collect_damage(&self, metadata_size: u32) -> Option<Damage> {
+        if self.pixels.is_empty()
+            || metadata_size == 0
+            || metadata_size > 256 * 1024
+            || !matches!(
+                self.rotation,
+                DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED
+            )
+        {
+            return None;
+        }
+
+        let mut moved = vec![
+            DXGI_OUTDUPL_MOVE_RECT::default();
+            (metadata_size as usize).div_ceil(size_of::<DXGI_OUTDUPL_MOVE_RECT>())
+        ];
+        let mut dirty = vec![RECT::default(); (metadata_size as usize).div_ceil(size_of::<RECT>())];
+        let mut move_bytes = 0;
+        let mut dirty_bytes = 0;
+        unsafe {
+            self.duplication
+                .GetFrameMoveRects(metadata_size, moved.as_mut_ptr(), &mut move_bytes)
+                .ok()?;
+            self.duplication
+                .GetFrameDirtyRects(metadata_size, dirty.as_mut_ptr(), &mut dirty_bytes)
+                .ok()?;
+        }
+        let rectangle = |bounds: RECT| -> Option<Rect> {
+            let (x, y) = (
+                u16::try_from(bounds.left).ok()?,
+                u16::try_from(bounds.top).ok()?,
+            );
+            let (right, bottom) = (
+                u16::try_from(bounds.right).ok()?,
+                u16::try_from(bounds.bottom).ok()?,
+            );
+            (right > x && bottom > y && right <= self.width && bottom <= self.height).then(|| {
+                Rect {
+                    x,
+                    y,
+                    width: right - x,
+                    height: bottom - y,
+                }
+            })
+        };
+        let rectangles = dirty
+            .get(..dirty_bytes as usize / size_of::<RECT>())?
+            .iter()
+            .map(|bounds| rectangle(*bounds))
+            .collect::<Option<Vec<_>>>()?;
+        let moves = moved
+            .get(..move_bytes as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>())?
+            .iter()
+            .map(|entry| {
+                Some(MoveRect {
+                    source_x: u16::try_from(entry.SourcePoint.x).ok()?,
+                    source_y: u16::try_from(entry.SourcePoint.y).ok()?,
+                    destination: rectangle(entry.DestinationRect)?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let area = rectangles.iter().map(|r| r.area()).sum::<usize>()
+            + moves.iter().map(|r| r.destination.area()).sum::<usize>();
+        if area == 0
+            || area >= usize::from(self.width) * usize::from(self.height) * 3 / 4
+            || rectangles.len() + moves.len() > 64
+        {
+            return None;
+        }
+        Some(Damage { rectangles, moves })
+    }
+
+    fn update_cursor(&mut self, frame: DXGI_OUTDUPL_FRAME_INFO) {
+        let was_visible = self.cursor_visible;
+        if frame.LastMouseUpdateTime != 0 {
+            self.cursor_visible = frame.PointerPosition.Visible.as_bool();
+        }
+        let mut changed = false;
+        if frame.PointerShapeBufferSize != 0 && frame.PointerShapeBufferSize <= 1024 * 1024 {
+            let mut bytes = vec![0; frame.PointerShapeBufferSize as usize];
+            let mut info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+            let mut used = 0;
+            let result = unsafe {
+                self.duplication.GetFramePointerShape(
+                    frame.PointerShapeBufferSize,
+                    bytes.as_mut_ptr().cast(),
+                    &mut used,
+                    &mut info,
+                )
+            };
+            if result.is_ok()
+                && let Some(bytes) = bytes.get(..used as usize)
+                && let Some(shape) = decode_cursor(info, bytes)
+            {
+                self.pointer_shape = Some(Arc::new(shape));
+                changed = true;
+            }
+        }
+        if was_visible != self.cursor_visible || (self.cursor_visible && changed) {
+            self.cursor = if self.cursor_visible {
+                self.pointer_shape.clone()
+            } else {
+                Some(Arc::new(CursorShape::hidden()))
+            };
+        }
+    }
+
+    fn reopen(&mut self) -> io::Result<bool> {
+        let now = Instant::now();
+        let (started, next_try) = self.recovery.get_or_insert((now, now));
+        if now < *next_try {
+            return Ok(false);
+        }
+        *next_try = now + Duration::from_millis(50);
+        match Self::open(self.view_only, self.allow_sas) {
+            Ok(new) => {
+                *self = new;
+                Ok(false)
+            }
+            Err(error) if now.duration_since(*started) >= Duration::from_secs(3) => Err(error),
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn copy_texture(&mut self, resource: IDXGIResource) -> io::Result<()> {
+        let texture: ID3D11Texture2D = resource.cast().map_err(io::Error::other)?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        if desc.Width as usize != self.source_width
+            || desc.Height as usize != self.source_height
+            || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "desktop mode changed",
+            ));
+        }
+
+        self.pixels
+            .resize(usize::from(self.width) * usize::from(self.height), 0);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            if let Some(damage) = &self.damage {
+                for rect in damage
+                    .rectangles
+                    .iter()
+                    .chain(damage.moves.iter().map(|movement| &movement.destination))
+                {
+                    let area = D3D11_BOX {
+                        left: u32::from(rect.x),
+                        top: u32::from(rect.y),
+                        front: 0,
+                        right: u32::from(rect.x + rect.width),
+                        bottom: u32::from(rect.y + rect.height),
+                        back: 1,
+                    };
+                    self.context.CopySubresourceRegion(
+                        &self.staging,
+                        0,
+                        area.left,
+                        area.top,
+                        0,
+                        &texture,
+                        0,
+                        Some(&area),
+                    );
+                }
+            } else {
+                self.context.CopyResource(&self.staging, &texture);
+            }
+            self.context
+                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        }
+        .map_err(io::Error::other)?;
+        let pitch = mapped.RowPitch as usize;
+        if mapped.pData.is_null() || pitch < self.source_width * 4 {
+            unsafe { self.context.Unmap(&self.staging, 0) };
+            return Err(io::Error::other("invalid staging texture layout"));
+        }
+
+        // The mapped bytes are owned by D3D11 and remain valid until Unmap.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                mapped.pData.cast::<u8>(),
+                pitch * (self.source_height - 1) + self.source_width * 4,
+            )
+        };
+        let width = usize::from(self.width);
+        let sw = self.source_width;
+        let sh = self.source_height;
+        if matches!(
+            self.rotation,
+            DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED
+        ) {
+            let full = [Rect {
+                x: 0,
+                y: 0,
+                width: self.width,
+                height: self.height,
+            }];
+            let copy = |rect: &Rect, pixels: &mut [u32]| {
+                let x = usize::from(rect.x);
+                let right = x + usize::from(rect.width);
+                for y in usize::from(rect.y)..usize::from(rect.y + rect.height) {
+                    let start = y * pitch;
+                    let source = &bytes[start + x * 4..start + right * 4];
+                    let destination = &mut pixels[y * width + x..y * width + right];
+                    for (value, pixel) in source.as_chunks::<4>().0.iter().zip(destination) {
+                        *pixel = u32::from_le_bytes(*value) & 0x00ff_ffff;
+                    }
+                }
+            };
+            if let Some(damage) = &self.damage {
+                for rect in damage
+                    .rectangles
+                    .iter()
+                    .chain(damage.moves.iter().map(|movement| &movement.destination))
+                {
+                    copy(rect, &mut self.pixels);
+                }
+            } else {
+                copy(&full[0], &mut self.pixels);
+            }
+        } else {
+            for (y, row) in self.pixels.chunks_exact_mut(width).enumerate() {
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    let (sx, sy) = match self.rotation {
+                        DXGI_MODE_ROTATION_ROTATE90 => (y, sh - 1 - x),
+                        DXGI_MODE_ROTATION_ROTATE180 => (sw - 1 - x, sh - 1 - y),
+                        _ => (sw - 1 - y, x), // Rotate 270 degrees.
+                    };
+                    let offset = sy * pitch + sx * 4;
+                    *pixel = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+                        & 0x00ff_ffff;
+                }
+            }
+        }
+        unsafe { self.context.Unmap(&self.staging, 0) };
+        Ok(())
+    }
+}
+
+impl Desktop for Capture {
+    fn size(&self) -> (u16, u16) {
+        (self.width, self.height)
+    }
+
+    fn name(&self) -> &str {
+        "RUvnc Desktop"
+    }
+
+    fn pixels(&self) -> &[u32] {
+        &self.pixels
+    }
+
+    fn damage(&self) -> Option<&Damage> {
+        self.damage.as_ref()
+    }
+
+    fn cursor(&self) -> Option<&Arc<CursorShape>> {
+        self.cursor.as_ref()
+    }
+
+    fn refresh(&mut self) -> io::Result<bool> {
+        if self.recovery.is_some() {
+            return self.reopen();
+        }
+        let mut frame = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource = None;
+        match unsafe {
+            self.duplication
+                .AcquireNextFrame(0, &mut frame, &mut resource)
+        } {
+            Ok(()) => (),
+            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(false),
+            Err(error) if error.code() == DXGI_ERROR_ACCESS_LOST => {
+                self.injector = None;
+                self.pixels.clear();
+                return self.reopen();
+            }
+            Err(error) => return Err(io::Error::other(error)),
+        }
+
+        // Pointer-only events can arrive before DXGI has provided the first desktop image.
+        let updated = frame.LastPresentTime != 0;
+        self.update_cursor(frame);
+        let result = if updated {
+            self.damage = self.collect_damage(frame.TotalMetadataBufferSize);
+            resource
+                .ok_or_else(|| io::Error::other("DXGI returned no desktop resource"))
+                .and_then(|resource| self.copy_texture(resource))
+        } else {
+            Ok(())
+        };
+        let release = unsafe { self.duplication.ReleaseFrame() }.map_err(io::Error::other);
+        if result
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+        {
+            self.injector = None;
+            self.pixels.clear();
+            return self.reopen();
+        }
+        result.and(release).map(|()| updated)
+    }
+
+    fn input(&mut self, event: Input) -> io::Result<()> {
+        if let Some(injector) = &mut self.injector {
+            injector.apply(event)?;
+        }
+        Ok(())
+    }
+}
+
+fn decode_cursor(info: DXGI_OUTDUPL_POINTER_SHAPE_INFO, source: &[u8]) -> Option<CursorShape> {
+    let shape = DXGI_OUTDUPL_POINTER_SHAPE_TYPE(info.Type as i32);
+    let mono = shape == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME;
+    let width = u16::try_from(info.Width).ok()?;
+    let height = u16::try_from(if mono { info.Height / 2 } else { info.Height }).ok()?;
+    let hot_x = u16::try_from(info.HotSpot.x).ok()?;
+    let hot_y = u16::try_from(info.HotSpot.y).ok()?;
+    if width > MAX_CURSOR_SIDE || height > MAX_CURSOR_SIDE || hot_x >= width || hot_y >= height {
+        return None;
+    }
+    let pitch = info.Pitch as usize;
+    let w = usize::from(width);
+    let h = usize::from(height);
+    let mask_stride = w.div_ceil(8);
+    let input_row = if mono { mask_stride } else { w * 4 };
+    if pitch < input_row || pitch.checked_mul(h * (1 + usize::from(mono)))? > source.len() {
+        return None;
+    }
+    if !matches!(
+        shape,
+        DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME
+            | DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR
+            | DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR
+    ) {
+        return None;
+    }
+    let mut pixels = Vec::with_capacity(w * h);
+    let mut mask = vec![0; mask_stride * h];
+    for y in 0..h {
+        for x in 0..w {
+            let bit = 128 >> (x % 8);
+            let (color, visible) = if mono {
+                let and_mask = source[y * pitch + x / 8] & bit != 0;
+                let xor_mask = source[(y + h) * pitch + x / 8] & bit != 0;
+                // RFB transparency has no XOR operation; use an opaque light pixel for inversion.
+                (if xor_mask { 0xffffff } else { 0 }, !and_mask || xor_mask)
+            } else {
+                let offset = y * pitch + x * 4;
+                let value = u32::from_le_bytes(source[offset..offset + 4].try_into().unwrap());
+                (
+                    value & 0xffffff,
+                    shape == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR || value >> 24 >= 128,
+                )
+            };
+            pixels.push(color);
+            if visible {
+                mask[y * mask_stride + x / 8] |= bit;
+            }
+        }
+    }
+    Some(CursorShape {
+        width,
+        height,
+        hot_x,
+        hot_y,
+        pixels,
+        mask,
+    })
+}
+
+fn primary_output() -> io::Result<(IDXGIAdapter1, IDXGIOutput, DXGI_OUTPUT_DESC)> {
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.map_err(io::Error::other)?;
+    for adapter_index in 0.. {
+        let adapter = match unsafe { factory.EnumAdapters1(adapter_index) } {
+            Ok(adapter) => adapter,
+            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(error) => return Err(io::Error::other(error)),
+        };
+        for output_index in 0.. {
+            let output = match unsafe { adapter.EnumOutputs(output_index) } {
+                Ok(output) => output,
+                Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(error) => return Err(io::Error::other(error)),
+            };
+            let desc = unsafe { output.GetDesc() }.map_err(io::Error::other)?;
+            if !desc.AttachedToDesktop.as_bool() {
+                continue;
+            }
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(desc.Monitor, &mut info) }.as_bool()
+                && info.dwFlags & 1 != 0
+            {
+                return Ok((adapter, output, desc));
+            }
+        }
+    }
+    Err(io::Error::other("DXGI primary display is unavailable"))
+}

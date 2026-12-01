@@ -1,0 +1,281 @@
+use super::*;
+use crate::{audio, rfb, update};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use subtle::ConstantTimeEq;
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpListener, TcpStream},
+    sync::{Semaphore, watch},
+};
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
+
+pub struct ServerOptions {
+    pub address: SocketAddr,
+    pub audio_port: Option<u16>,
+    pub files: TlsFiles,
+    pub allowed: Vec<PathBuf>,
+    pub audio: bool,
+    pub password: rfb::Password,
+    pub update: Option<update::Policy>,
+}
+
+struct Service<F> {
+    desktop: F,
+    allowed: Vec<CertificateDer<'static>>,
+    audio: bool,
+    password: rfb::Password,
+    active: Mutex<Option<Arc<Active>>>,
+    update: Option<update::Policy>,
+    restart: watch::Sender<bool>,
+}
+
+struct Active {
+    cert: CertificateDer<'static>,
+    audio_ticket: [u8; 32],
+    update_ticket: [u8; 32],
+    ready: AtomicBool,
+    audio_owned: AtomicBool,
+    close: watch::Sender<bool>,
+}
+
+struct Screen<'a>(&'a Mutex<Option<Arc<Active>>>, Arc<Active>);
+impl Drop for Screen<'_> {
+    fn drop(&mut self) {
+        self.1.close.send_replace(true);
+        self.0.lock().unwrap().take();
+    }
+}
+
+pub fn serve(
+    options: ServerOptions,
+    desktop: impl Fn() -> io::Result<Box<dyn rfb::Desktop>> + Send + Sync + 'static,
+) -> io::Result<()> {
+    let mut main_config = options.files.server_config()?;
+    let separate = options
+        .audio_port
+        .filter(|&port| port != options.address.port());
+    main_config.alpn_protocols = vec![RFB_ALPN.to_vec()];
+    if options.audio && separate.is_none() {
+        main_config.alpn_protocols.push(AUDIO_ALPN.to_vec());
+    }
+    if options.update.is_some() {
+        main_config.alpn_protocols.push(UPDATE_ALPN.to_vec());
+    }
+    let mut audio_config = main_config.clone();
+    audio_config.alpn_protocols = vec![AUDIO_ALPN.to_vec()];
+    let allowed = options
+        .allowed
+        .iter()
+        .map(|path| load_certs(path).map(|mut certs| certs.remove(0)))
+        .collect::<io::Result<Vec<_>>>()?;
+    if allowed.is_empty() {
+        return Err(io::Error::other("TLS server requires --allow-client"));
+    }
+    let (restart, mut restarting) = watch::channel(false);
+    let service = Arc::new(Service {
+        desktop,
+        allowed,
+        audio: options.audio,
+        password: options.password,
+        active: Mutex::new(None),
+        update: options.update,
+        restart,
+    });
+    runtime()?.block_on(async {
+        let primary = TcpListener::bind(options.address).await?;
+        let secondary = match separate {
+            Some(port) => Some(TcpListener::bind(SocketAddr::new(options.address.ip(), port)).await?),
+            None => None,
+        };
+        update::mark_ready()?;
+        println!("TLS RFB listening on {}", primary.local_addr()?);
+        if let Some(listener) = &secondary { println!("TLS audio listening on {}", listener.local_addr()?); }
+        let slots = Arc::new(Semaphore::new(16));
+        let main_acceptor = TlsAcceptor::from(Arc::new(main_config));
+        let audio_acceptor = TlsAcceptor::from(Arc::new(audio_config));
+        loop {
+            let (socket, peer, acceptor) = tokio::select! {
+                _ = restarting.wait_for(|value| *value) => break,
+                incoming = primary.accept() => {
+                    let (socket, peer) = incoming?;
+                    (socket, peer, main_acceptor.clone())
+                }
+                incoming = async {
+                    match &secondary { Some(listener) => listener.accept().await, None => std::future::pending().await }
+                } => {
+                    let (socket, peer) = incoming?;
+                    (socket, peer, audio_acceptor.clone())
+                }
+            };
+            let Ok(slot) = slots.clone().try_acquire_owned() else { continue; };
+            let service = service.clone();
+            tokio::spawn(async move {
+                let _slot = slot;
+                if let Err(error) = service.handle(socket, acceptor).await
+                    && !matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset)
+                { eprintln!("{peer}: {error}"); }
+            });
+        }
+        Ok(())
+    })
+}
+
+impl<F> Service<F>
+where
+    F: Fn() -> io::Result<Box<dyn rfb::Desktop>> + Send + Sync + 'static,
+{
+    async fn handle(self: Arc<Self>, socket: TcpStream, acceptor: TlsAcceptor) -> io::Result<()> {
+        socket.set_nodelay(true)?;
+        let mut tls = tokio::time::timeout(TIMEOUT, acceptor.accept(socket)).await??;
+        let session = tls.get_ref().1;
+        let cert = session
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .filter(|cert| self.allowed.contains(cert))
+            .cloned()
+            .ok_or_else(denied)?;
+        match session.alpn_protocol() {
+            Some(RFB_ALPN) => self.screen(tls, cert).await,
+            Some(AUDIO_ALPN) if self.audio => {
+                let ticket = read_ticket(&mut tls).await?;
+                let active = self.authorized(&cert, &ticket, |a| &a.audio_ticket);
+                if let Some(active) = active
+                    && !active.audio_owned.swap(true, Ordering::AcqRel)
+                {
+                    struct Release<'a>(&'a AtomicBool);
+                    impl Drop for Release<'_> {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::Release);
+                        }
+                    }
+                    let _release = Release(&active.audio_owned);
+                    return audio::transmit(&mut tls, active.close.subscribe()).await;
+                }
+                reject(&mut tls).await
+            }
+            Some(UPDATE_ALPN) => {
+                let ticket = read_ticket(&mut tls).await?;
+                let Some(active) = self.authorized(&cert, &ticket, |a| &a.update_ticket) else {
+                    return reject(&mut tls).await;
+                };
+                if let Some(policy) = &self.update {
+                    update::receive(
+                        &mut tls,
+                        policy,
+                        &self.password,
+                        &self.restart,
+                        active.close.subscribe(),
+                    )
+                    .await
+                } else {
+                    reject(&mut tls).await
+                }
+            }
+            _ => Err(denied()),
+        }
+    }
+
+    fn authorized(
+        &self,
+        cert: &CertificateDer<'_>,
+        ticket: &[u8; 32],
+        expected: impl Fn(&Active) -> &[u8; 32],
+    ) -> Option<Arc<Active>> {
+        self.active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|active| {
+                ticket != &EMPTY_TICKET
+                    && active.ready.load(Ordering::Acquire)
+                    && &active.cert == cert
+                    && bool::from(ticket.ct_eq(expected(active)))
+            })
+            .cloned()
+    }
+
+    async fn screen(
+        self: Arc<Self>,
+        mut tls: TlsStream<TcpStream>,
+        cert: CertificateDer<'static>,
+    ) -> io::Result<()> {
+        let audio_ticket = new_ticket(self.audio)?;
+        let update_ticket = new_ticket(self.update.as_ref().is_some_and(update::Policy::enabled))?;
+        let (close, _) = watch::channel(false);
+        let active = Arc::new(Active {
+            cert,
+            audio_ticket,
+            update_ticket,
+            ready: AtomicBool::new(false),
+            audio_owned: AtomicBool::new(false),
+            close,
+        });
+        {
+            let mut current = self.active.lock().unwrap();
+            if current.is_some() {
+                return Err(io::Error::other("screen session is already active"));
+            }
+            *current = Some(active.clone());
+        }
+        let _screen = Screen(&self.active, active.clone());
+        tokio::time::timeout(TIMEOUT, async {
+            tls.write_all(&audio_ticket).await?;
+            tls.write_all(&update_ticket).await?;
+            tls.flush().await
+        })
+        .await??;
+        let (local, bridge) = local_pair()?;
+        let mut bridge = async_local(bridge)?;
+        let service = self.clone();
+        let mut rfb = tokio::task::spawn_blocking(move || {
+            rfb::serve_initialized(
+                local,
+                &service.password,
+                || (service.desktop)(),
+                || active.ready.store(true, Ordering::Release),
+                || {},
+            )
+        });
+        tokio::select! {
+            result = &mut rfb => result.map_err(io::Error::other)?,
+            result = tokio::io::copy_bidirectional(&mut bridge, &mut tls) => {
+                drop(bridge);
+                result?;
+                rfb.await.map_err(io::Error::other)?
+            }
+        }
+    }
+}
+
+fn new_ticket(enabled: bool) -> io::Result<[u8; 32]> {
+    let mut ticket = EMPTY_TICKET;
+    if enabled {
+        getrandom::fill(&mut ticket).map_err(io::Error::other)?;
+    }
+    Ok(ticket)
+}
+
+fn denied() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "client is not authorized")
+}
+
+async fn read_ticket(tls: &mut TlsStream<TcpStream>) -> io::Result<[u8; 32]> {
+    let mut ticket = EMPTY_TICKET;
+    tokio::time::timeout(TIMEOUT, tls.read_exact(&mut ticket)).await??;
+    Ok(ticket)
+}
+
+async fn reject(tls: &mut TlsStream<TcpStream>) -> io::Result<()> {
+    tokio::time::timeout(TIMEOUT, async {
+        tls.write_u8(1).await?;
+        tls.flush().await
+    })
+    .await??;
+    Err(denied())
+}

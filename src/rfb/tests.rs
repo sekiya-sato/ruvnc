@@ -1,0 +1,463 @@
+use super::*;
+use std::net::TcpListener;
+use std::thread;
+
+fn local_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    configure(&client).unwrap();
+    (server, client)
+}
+
+#[test]
+fn server_accepts_all_versions_and_fragmented_raw_request() {
+    for version in [Version::V33, Version::V37, Version::V38] {
+        let (server, mut client) = local_pair();
+        let worker = thread::spawn(move || {
+            serve_test_screen(server, &Password::new(b"testvnc").unwrap(), || {}).unwrap();
+        });
+        assert_eq!(Version::read(&mut client).unwrap(), Version::V38);
+        let mut banner = Vec::new();
+        version.write(&mut banner).unwrap();
+        for byte in banner {
+            client.write_all(&[byte]).unwrap();
+        }
+        auth::client(&mut client, version, &Password::new(b"testvnc").unwrap()).unwrap();
+        client.write_all(&[1]).unwrap();
+        assert_eq!(read_array::<4>(&mut client).unwrap(), [2, 128, 1, 104]);
+        read_array::<16>(&mut client).unwrap();
+        assert_eq!(read_text(&mut client).unwrap(), "RUvnc Raw test pattern");
+
+        let rgb565_big_endian = [16, 16, 1, 1, 0, 31, 0, 63, 0, 31, 11, 5, 0, 0, 0, 0];
+        client.write_all(&[0; 4]).unwrap();
+        client.write_all(&rgb565_big_endian).unwrap();
+        let request = [3, 0, 0, 160, 0, 0, 0, 2, 0, 1];
+        for chunk in request.chunks(2) {
+            client.write_all(chunk).unwrap();
+        }
+        assert_eq!(read_array::<4>(&mut client).unwrap(), [0, 0, 0, 1]);
+        assert_eq!(read_array::<8>(&mut client).unwrap(), request[2..]);
+        assert_eq!(read_u32(&mut client).unwrap(), 0);
+        assert_eq!(read_array::<4>(&mut client).unwrap(), [7, 255, 7, 255]);
+        drop(client);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn incorrect_password_is_rejected_in_each_version() {
+    for version in [Version::V33, Version::V37, Version::V38] {
+        let (mut server, mut client) = local_pair();
+        configure(&server).unwrap();
+        let worker = thread::spawn(move || {
+            auth::server(&mut server, version, &Password::new(b"correct").unwrap())
+                .unwrap_err()
+                .kind()
+        });
+        let error =
+            auth::client(&mut client, version, &Password::new(b"invalid").unwrap()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(worker.join().unwrap(), io::ErrorKind::PermissionDenied);
+    }
+}
+
+#[test]
+fn client_requires_vnc_authentication() {
+    let (mut server, client) = local_pair();
+    let worker = thread::spawn(move || {
+        Version::V38.write(&mut server).unwrap();
+        assert_eq!(Version::read(&mut server).unwrap(), Version::V38);
+        server.write_all(&[1, 1]).unwrap(); // None only.
+    });
+    let error = Client::new(client, &Password::new(b"testvnc").unwrap())
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("does not offer VNC Authentication")
+    );
+    worker.join().unwrap();
+}
+
+#[test]
+fn client_decodes_the_fixed_pattern() {
+    let (server, client) = local_pair();
+    let password = Password::new(b"testvnc").unwrap();
+    let worker = thread::spawn(move || {
+        serve_test_screen(server, &Password::new(b"testvnc").unwrap(), || {}).unwrap();
+    });
+    let mut client = Client::new(client, &password).unwrap();
+    let pixels = client.update(false).unwrap();
+    assert_eq!(pixels.len(), 640 * 360);
+    assert_eq!(
+        [
+            pixels[0],
+            pixels[80],
+            pixels[160],
+            pixels[400],
+            pixels[480],
+            pixels[560]
+        ],
+        [
+            0x00ff_ffff,
+            0x00ff_ff00,
+            0x0000_ffff,
+            0x00ff_0000,
+            0x0000_00ff,
+            0
+        ]
+    );
+    drop(client);
+    worker.join().unwrap();
+}
+
+#[test]
+fn input_reaches_desktop_while_an_incremental_update_is_pending() {
+    use std::sync::mpsc;
+
+    struct Screen {
+        pixels: [u32; 1],
+        input: mpsc::Sender<Input>,
+    }
+
+    impl Desktop for Screen {
+        fn size(&self) -> (u16, u16) {
+            (1, 1)
+        }
+        fn name(&self) -> &str {
+            "Input test"
+        }
+        fn pixels(&self) -> &[u32] {
+            &self.pixels
+        }
+        fn refresh(&mut self) -> io::Result<bool> {
+            Ok(false)
+        }
+        fn input(&mut self, event: Input) -> io::Result<()> {
+            self.input.send(event).unwrap();
+            Ok(())
+        }
+    }
+
+    let (server, client) = local_pair();
+    let (sent, observed) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        serve(
+            server,
+            &Password::new(b"testvnc").unwrap(),
+            || {
+                Ok(Box::new(Screen {
+                    pixels: [0x00a0_b0c0],
+                    input: sent,
+                }))
+            },
+            || {},
+        )
+        .unwrap();
+    });
+    let mut client = Client::new(client, &Password::new(b"testvnc").unwrap()).unwrap();
+    assert_eq!(client.update(false).unwrap(), [0x00a0_b0c0]);
+    let input = client.input_sender();
+    let shutdown = client.socket().try_clone().unwrap();
+    let waiter = thread::spawn(move || assert!(client.update(true).is_err()));
+    for event in [
+        Input::Key {
+            keysym: 0xffeb,
+            down: true,
+        },
+        Input::Pointer {
+            x: 0,
+            y: 0,
+            buttons: 1,
+        },
+        Input::Key {
+            keysym: 0xffeb,
+            down: false,
+        },
+    ] {
+        input.send(event).unwrap();
+        assert_eq!(
+            observed.recv_timeout(Duration::from_secs(2)).unwrap(),
+            event
+        );
+    }
+    shutdown.shutdown(std::net::Shutdown::Both).unwrap();
+    waiter.join().unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn lossless_encodings_round_trip_with_multiple_updates() {
+    struct Animation {
+        pixels: Vec<u32>,
+        step: u32,
+    }
+    impl Desktop for Animation {
+        fn size(&self) -> (u16, u16) {
+            (130, 67)
+        }
+        fn name(&self) -> &str {
+            "encoding regression test"
+        }
+        fn pixels(&self) -> &[u32] {
+            &self.pixels
+        }
+        fn refresh(&mut self) -> io::Result<bool> {
+            self.step += 1;
+            for (i, pixel) in self.pixels.iter_mut().enumerate() {
+                let value = ((i as u32) ^ (self.step * 19)) & 255;
+                *pixel = (value << 16) | ((255 - value) << 8) | (value / 2);
+            }
+            Ok(true)
+        }
+    }
+
+    for (encoding, counter) in [
+        (Encoding::Raw, 0),
+        (Encoding::Zrle, 2),
+        (Encoding::Tight, 3),
+    ] {
+        let (server, client) = local_pair();
+        let worker = thread::spawn(move || {
+            serve(
+                server,
+                &Password::new(b"testvnc").unwrap(),
+                || {
+                    Ok(Box::new(Animation {
+                        pixels: vec![0; 130 * 67],
+                        step: 0,
+                    }))
+                },
+                || {},
+            )
+            .unwrap();
+        });
+        let mut client = Client::with_options(
+            client,
+            &Password::new(b"testvnc").unwrap(),
+            ClientOptions {
+                encoding,
+                quality: None,
+            },
+        )
+        .unwrap();
+        for step in 1..=3 {
+            let pixels = client.update(step != 1).unwrap();
+            for (i, &pixel) in pixels.iter().enumerate() {
+                let value = ((i as u32) ^ (step * 19)) & 255;
+                assert_eq!(pixel, (value << 16) | ((255 - value) << 8) | (value / 2));
+            }
+        }
+        assert_eq!(client.encoding_counts()[counter], 3);
+        drop(client);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn cursor_copyrect_and_resize_are_synchronized() {
+    struct DesktopChanges {
+        size: (u16, u16),
+        pixels: Vec<u32>,
+        phase: u8,
+        damage: Damage,
+        cursor: Arc<CursorShape>,
+    }
+    impl Desktop for DesktopChanges {
+        fn size(&self) -> (u16, u16) {
+            self.size
+        }
+        fn name(&self) -> &str {
+            "resize test"
+        }
+        fn pixels(&self) -> &[u32] {
+            &self.pixels
+        }
+        fn cursor(&self) -> Option<&Arc<CursorShape>> {
+            Some(&self.cursor)
+        }
+        fn damage(&self) -> Option<&Damage> {
+            (self.phase == 2).then_some(&self.damage)
+        }
+        fn refresh(&mut self) -> io::Result<bool> {
+            self.phase += 1;
+            match self.phase {
+                2 => {
+                    self.pixels.copy_within(0..6, 6);
+                    self.pixels[0] = 42;
+                    self.damage.rectangles.push(Rect {
+                        x: 0,
+                        y: 0,
+                        width: 1,
+                        height: 1,
+                    });
+                    self.damage.moves.push(MoveRect {
+                        source_x: 0,
+                        source_y: 0,
+                        destination: Rect {
+                            x: 0,
+                            y: 1,
+                            width: 6,
+                            height: 1,
+                        },
+                    });
+                }
+                3 => {
+                    self.size = (3, 2);
+                    self.pixels = vec![77; 6];
+                }
+                _ => (),
+            }
+            Ok(self.phase <= 3)
+        }
+    }
+
+    let (server, client) = local_pair();
+    let worker = thread::spawn(move || {
+        serve(
+            server,
+            &Password::new(b"testvnc").unwrap(),
+            || {
+                Ok(Box::new(DesktopChanges {
+                    size: (6, 5),
+                    pixels: (0..30).collect(),
+                    phase: 0,
+                    damage: Damage::default(),
+                    cursor: Arc::new(CursorShape {
+                        width: 2,
+                        height: 1,
+                        hot_x: 0,
+                        hot_y: 0,
+                        pixels: vec![0xff0000, 0x0000ff],
+                        mask: vec![128],
+                    }),
+                }))
+            },
+            || {},
+        )
+        .unwrap();
+    });
+    let mut client = Client::new(client, &Password::new(b"testvnc").unwrap()).unwrap();
+    assert_eq!(client.update(false).unwrap().len(), 30);
+    assert!(client.cursor().unwrap().visible_at(0, 0));
+    assert!(!client.cursor().unwrap().visible_at(1, 0));
+    let second = client.update(true).unwrap();
+    assert_eq!(&second[..12], &[42, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5]);
+    assert_eq!(client.encoding_counts()[1], 1);
+    assert_eq!(client.update(true).unwrap(), &[77; 6]);
+    assert_eq!((client.width, client.height), (3, 2));
+    assert_eq!(client.encoding_counts()[5], 1);
+    drop(client);
+    worker.join().unwrap();
+}
+
+#[test]
+fn tight_jpeg_has_matching_dimensions_and_colors() {
+    use super::codec::{Decoder, EncodeOptions, Encoder, TIGHT};
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 256,
+        height: 128,
+    };
+    let mut source = Vec::with_capacity(rect.area());
+    for y in 0..u32::from(rect.height) {
+        for x in 0..u32::from(rect.width) {
+            source.push((x << 16) | ((y * 2) << 8) | ((x + y) / 2));
+        }
+    }
+    let mut wire = Vec::new();
+    Encoder::default()
+        .rectangle(
+            &mut wire,
+            EncodeOptions {
+                encoding: TIGHT,
+                quality: Some(85),
+                format: PixelFormat::RGB,
+            },
+            rect,
+            256,
+            &source,
+        )
+        .unwrap();
+    assert_eq!(wire[12], 0x90);
+    let mut decoded = vec![0; rect.area()];
+    Decoder::default()
+        .rectangle(&mut &wire[12..], TIGHT, rect, 256, 128, &mut decoded)
+        .unwrap();
+    for (&want, &actual) in source.iter().zip(&decoded) {
+        for (a, b) in want
+            .to_le_bytes()
+            .into_iter()
+            .zip(actual.to_le_bytes())
+            .take(3)
+        {
+            assert!(a.abs_diff(b) < 14, "{want:#x} vs {actual:#x}");
+        }
+    }
+}
+
+#[test]
+fn initial_layout_notice_does_not_publish_a_blank_frame() {
+    let (mut server, client) = local_pair();
+    let password = Password::new(b"testvnc").unwrap();
+    let worker = thread::spawn(move || {
+        Version::V38.write(&mut server).unwrap();
+        assert_eq!(Version::read(&mut server).unwrap(), Version::V38);
+        auth::server(
+            &mut server,
+            Version::V38,
+            &Password::new(b"testvnc").unwrap(),
+        )
+        .unwrap();
+        read_array::<1>(&mut server).unwrap();
+        server.write_all(&[0, 1, 0, 1]).unwrap();
+        server.write_all(&PixelFormat::RGB.encode()).unwrap();
+        server.write_all(&[0, 0, 0, 0]).unwrap();
+        read_array::<20>(&mut server).unwrap();
+        let [2, _, a, b] = read_array(&mut server).unwrap() else {
+            panic!("missing SetEncodings")
+        };
+        let mut requested = vec![0; usize::from(u16::from_be_bytes([a, b])) * 4];
+        server.read_exact(&mut requested).unwrap();
+        assert_eq!(read_array::<10>(&mut server).unwrap()[1], 0);
+        server.write_all(&[0, 0, 0, 1]).unwrap();
+        server.write_all(&[0, 0, 0, 0, 0, 1, 0, 1]).unwrap();
+        server
+            .write_all(&super::codec::DESKTOP_SIZE.to_be_bytes())
+            .unwrap();
+        assert_eq!(read_array::<10>(&mut server).unwrap()[1], 0);
+        server
+            .write_all(&[
+                0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0x33, 0x22, 0x11, 0,
+            ])
+            .unwrap();
+    });
+    let mut client = Client::new(client, &password).unwrap();
+    assert_eq!(client.update(false).unwrap(), &[0x112233]);
+    worker.join().unwrap();
+}
+
+#[test]
+fn copyrect_retains_source_rows_when_regions_overlap() {
+    let rect = Rect {
+        x: 0,
+        y: 1,
+        width: 3,
+        height: 3,
+    };
+    let mut frame: Vec<u32> = (0..12).collect();
+    super::codec::Decoder::default()
+        .rectangle(
+            &mut &[0_u8; 4][..],
+            super::codec::COPY_RECT,
+            rect,
+            3,
+            4,
+            &mut frame,
+        )
+        .unwrap();
+    assert_eq!(frame, [0, 1, 2, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+}

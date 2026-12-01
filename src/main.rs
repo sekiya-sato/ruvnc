@@ -1,0 +1,68 @@
+mod client_app;
+mod server_app;
+
+use ruvnc::update;
+use std::{ffi::OsString, path::Path};
+type AppResult = Result<(), Box<dyn std::error::Error>>;
+
+fn main() -> AppResult {
+    let mut args = std::env::args_os().skip(1);
+    let mode = args.next();
+    match mode.as_deref().and_then(|value| value.to_str()) {
+        Some("client") => client_app::run(text_arguments(args)?),
+        Some("server") => server_app::run(text_arguments(args)?),
+        Some("apply-update") => Ok(update::apply(args)?),
+        Some("update-keygen") => {
+            let directory = args.next().unwrap_or_else(|| "data".into());
+            if args.next().is_some() {
+                return Err("usage: ruvnc update-keygen [DIRECTORY]".into());
+            }
+            Ok(update::keygen(Path::new(&directory))?)
+        }
+        Some("update-sign") => {
+            let key = args
+                .next()
+                .unwrap_or_else(|| "data/update-private.pk8".into());
+            let output = args.next().unwrap_or_else(|| "data/ruvnc.exe.sig".into());
+            if args.next().is_some() {
+                return Err("usage: ruvnc update-sign [KEY] [SIGNATURE]".into());
+            }
+            Ok(update::sign(Path::new(&key), Path::new(&output))?)
+        }
+        Some("update-verify") => {
+            let public = args
+                .next()
+                .unwrap_or_else(|| "data/update-public.bin".into());
+            let signature = args.next().unwrap_or_else(|| "data/ruvnc.exe.sig".into());
+            if args.next().is_some() {
+                return Err("usage: ruvnc update-verify [PUBLIC_KEY] [SIGNATURE]".into());
+            }
+            update::verify(Path::new(&public), Path::new(&signature))?;
+            println!("Release signature verified");
+            Ok(())
+        }
+        Some("--version" | "-V") => {
+            println!("RUvnc {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        None | Some("--help" | "-h") => {
+            println!("ruvnc client|server|update-keygen|update-sign|update-verify");
+            Ok(())
+        }
+        _ => Err("unknown mode; use ruvnc --help".into()),
+    }
+}
+
+fn text_arguments(
+    args: impl Iterator<Item = OsString>,
+) -> Result<std::vec::IntoIter<String>, std::io::Error> {
+    args.map(OsString::into_string)
+        .collect::<Result<Vec<_>, _>>()
+        .map(Vec::into_iter)
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "argument is not valid Unicode",
+            )
+        })
+}

@@ -1,0 +1,259 @@
+mod server;
+
+pub use server::{ServerOptions, serve};
+
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use std::fs::File;
+use std::io::{self, BufReader};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio_rustls::{TlsConnector, client::TlsStream};
+
+use crate::rfb::{Client, ClientOptions, Password};
+
+const RFB_ALPN: &[u8] = b"ruvnc-rfb/1";
+const AUDIO_ALPN: &[u8] = b"ruvnc-audio/1";
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(6);
+const EMPTY_TICKET: [u8; 32] = [0; 32];
+
+#[derive(Default)]
+pub struct TlsFiles {
+    pub ca: Option<PathBuf>,
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+}
+
+impl TlsFiles {
+    pub fn configured(&self) -> bool {
+        self.ca.is_some() || self.cert.is_some() || self.key.is_some()
+    }
+
+    fn material(
+        &self,
+    ) -> io::Result<(
+        RootCertStore,
+        Vec<CertificateDer<'static>>,
+        PrivateKeyDer<'static>,
+    )> {
+        let (Some(ca), Some(cert), Some(key)) = (&self.ca, &self.cert, &self.key) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TLS requires --tls-ca, --tls-cert and --tls-key",
+            ));
+        };
+        let mut roots = RootCertStore::empty();
+        for issuer in load_certs(ca)? {
+            roots.add(issuer).map_err(io::Error::other)?;
+        }
+        let key = rustls_pemfile::private_key(&mut BufReader::new(File::open(key)?))?.ok_or_else(
+            || io::Error::new(io::ErrorKind::InvalidData, "PEM contains no private key"),
+        )?;
+        Ok((roots, load_certs(cert)?, key))
+    }
+
+    fn client_config(&self) -> io::Result<ClientConfig> {
+        let (roots, certificates, key) = self.material()?;
+        ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .with_root_certificates(roots)
+            .with_client_auth_cert(certificates, key)
+            .map_err(io::Error::other)
+    }
+
+    fn server_config(&self) -> io::Result<ServerConfig> {
+        let (roots, certificates, key) = self.material()?;
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .map_err(io::Error::other)?;
+        ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certificates, key)
+            .map_err(io::Error::other)
+    }
+}
+
+fn load_certs(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
+    let certs = rustls_pemfile::certs(&mut BufReader::new(File::open(path)?))
+        .collect::<io::Result<Vec<_>>>()?;
+    if certs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("no certificates in {}", path.display()),
+        ));
+    }
+    Ok(certs)
+}
+
+pub(crate) fn runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
+// Keep the existing blocking RFB codec isolated from TLS. Only the exact TCP endpoint
+// we created can become the local side of the tunnel; nothing is bound outside loopback.
+fn local_pair() -> io::Result<(TcpStream, TcpStream)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let endpoint = TcpStream::connect(listener.local_addr()?)?;
+    let expected = endpoint.local_addr()?;
+    listener.set_nonblocking(true)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        match listener.accept() {
+            Ok((peer, source)) if source == expected => {
+                endpoint.set_nodelay(true)?;
+                peer.set_nodelay(true)?;
+                return Ok((endpoint, peer));
+            }
+            Ok(_) => (),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => return Err(error),
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "internal RFB tunnel failed to connect",
+            ));
+        }
+    }
+}
+
+fn async_local(stream: TcpStream) -> io::Result<tokio::net::TcpStream> {
+    stream.set_nonblocking(true)?;
+    tokio::net::TcpStream::from_std(stream)
+}
+
+pub(crate) const UPDATE_ALPN: &[u8] = b"ruvnc-update/1";
+
+pub(crate) struct Endpoint {
+    host: String,
+    port: u16,
+    name: ServerName<'static>,
+    config: Arc<ClientConfig>,
+}
+
+impl Endpoint {
+    pub(crate) async fn connect(
+        &self,
+        alpn: &[u8],
+    ) -> io::Result<TlsStream<tokio::net::TcpStream>> {
+        connect(
+            &self.host,
+            self.port,
+            self.name.clone(),
+            self.config.clone(),
+            alpn,
+        )
+        .await
+    }
+}
+
+pub struct AudioPeer {
+    endpoint: Endpoint,
+    pub(crate) ticket: [u8; 32],
+}
+impl AudioPeer {
+    pub(crate) async fn connect(&self) -> io::Result<TlsStream<tokio::net::TcpStream>> {
+        self.endpoint.connect(AUDIO_ALPN).await
+    }
+}
+
+pub struct ScreenConnection {
+    pub client: Client,
+    pub audio: Option<AudioPeer>,
+    pub update: Option<crate::update::UpdatePeer>,
+}
+
+pub fn connect_screen(
+    host: &str,
+    port: u16,
+    audio_port: Option<u16>,
+    files: &TlsFiles,
+    options: ClientOptions,
+    password: &Password,
+) -> io::Result<ScreenConnection> {
+    let mut config = files.client_config()?;
+    let name = ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
+    config.alpn_protocols = vec![RFB_ALPN.to_vec()];
+    let mut audio_config = config.clone();
+    audio_config.alpn_protocols = vec![AUDIO_ALPN.to_vec()];
+    let mut update_config = config.clone();
+    update_config.alpn_protocols = vec![UPDATE_ALPN.to_vec()];
+    let (local, bridge) = local_pair()?;
+    let (notify, accepted) = std::sync::mpsc::sync_channel(1);
+    let remote_host = host.to_owned();
+    let endpoint = name.clone();
+    std::thread::Builder::new()
+        .name("ruvnc-screen-tls".to_owned())
+        .spawn(move || {
+            let result = runtime().and_then(|runtime| {
+                runtime.block_on(async {
+                    let mut tunnel =
+                        connect(&remote_host, port, endpoint, Arc::new(config), RFB_ALPN).await?;
+                    let mut ticket = EMPTY_TICKET;
+                    tokio::time::timeout(TIMEOUT, tunnel.read_exact(&mut ticket)).await??;
+                    let mut update_ticket = EMPTY_TICKET;
+                    tokio::time::timeout(TIMEOUT, tunnel.read_exact(&mut update_ticket)).await??;
+                    let _ = notify.send(Ok((ticket, update_ticket)));
+                    tokio::io::copy_bidirectional(&mut async_local(bridge)?, &mut tunnel).await?;
+                    Ok::<(), io::Error>(())
+                })
+            });
+            if let Err(error) = result {
+                let _ = notify.try_send(Err(error));
+            }
+        })?;
+    let (ticket, update_ticket) = accepted
+        .recv_timeout(TIMEOUT * 3)
+        .map_err(io::Error::other)??;
+    let client = Client::with_options(local, password, options)?;
+    let audio = (ticket != EMPTY_TICKET).then(|| AudioPeer {
+        endpoint: Endpoint {
+            host: host.to_owned(),
+            port: audio_port.unwrap_or(port),
+            name: name.clone(),
+            config: Arc::new(audio_config),
+        },
+        ticket,
+    });
+    let update = (update_ticket != EMPTY_TICKET).then(|| crate::update::UpdatePeer {
+        endpoint: Endpoint {
+            host: host.to_owned(),
+            port,
+            name,
+            config: Arc::new(update_config),
+        },
+        ticket: update_ticket,
+        signature: None,
+    });
+    Ok(ScreenConnection {
+        client,
+        audio,
+        update,
+    })
+}
+
+async fn connect(
+    host: &str,
+    port: u16,
+    name: ServerName<'static>,
+    config: Arc<ClientConfig>,
+    alpn: &[u8],
+) -> io::Result<TlsStream<tokio::net::TcpStream>> {
+    let tcp = tokio::time::timeout(TIMEOUT, tokio::net::TcpStream::connect((host, port))).await??;
+    tcp.set_nodelay(true)?;
+    let stream =
+        tokio::time::timeout(TIMEOUT, TlsConnector::from(config).connect(name, tcp)).await??;
+    if stream.get_ref().1.alpn_protocol() != Some(alpn) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected RUvnc TLS protocol",
+        ));
+    }
+    Ok(stream)
+}

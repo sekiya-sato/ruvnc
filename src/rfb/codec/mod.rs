@@ -1,0 +1,230 @@
+mod tight;
+mod zrle;
+
+use flate2::{Compress, Decompress, FlushCompress, FlushDecompress, Status};
+use std::io::{self, Read, Write};
+
+use super::{PixelFormat, Rect, invalid, read_array, read_u32};
+
+pub(super) const RAW: i32 = 0;
+pub(super) const COPY_RECT: i32 = 1;
+pub(super) const TIGHT: i32 = 7;
+pub(super) const ZRLE: i32 = 16;
+pub(super) const CURSOR: i32 = -239;
+pub(super) const DESKTOP_SIZE: i32 = -223;
+pub(super) const EXTENDED_DESKTOP_SIZE: i32 = -308;
+pub(super) const LAST_RECT: i32 = -224;
+
+pub(super) struct Decoder {
+    zrle: Decompress,
+    tight: [Decompress; 4],
+    payload: Vec<u8>,
+    decoded: Vec<u8>,
+}
+
+impl Default for Decoder {
+    fn default() -> Self {
+        Self {
+            zrle: Decompress::new(true),
+            tight: std::array::from_fn(|_| Decompress::new(true)),
+            payload: Vec::new(),
+            decoded: Vec::new(),
+        }
+    }
+}
+
+impl Decoder {
+    pub fn rectangle(
+        &mut self,
+        input: &mut impl Read,
+        encoding: i32,
+        rect: Rect,
+        width: usize,
+        height: usize,
+        pixels: &mut [u32],
+    ) -> io::Result<()> {
+        match encoding {
+            RAW => {
+                self.payload.resize(usize::from(rect.width) * 4, 0);
+                for row in rect.rows_mut(width, pixels) {
+                    input.read_exact(&mut self.payload)?;
+                    for (pixel, bytes) in row.iter_mut().zip(self.payload.as_chunks::<4>().0) {
+                        *pixel = u32::from_le_bytes(*bytes) & 0xffffff;
+                    }
+                }
+                Ok(())
+            }
+            COPY_RECT => {
+                let source = Rect {
+                    x: u16::from_be_bytes(read_array(input)?),
+                    y: u16::from_be_bytes(read_array(input)?),
+                    ..rect
+                };
+                if !source.fits(width as u16, height as u16) {
+                    return Err(invalid("CopyRect source is outside the framebuffer"));
+                }
+                let count = usize::from(rect.width);
+                let h = usize::from(rect.height);
+                for i in 0..h {
+                    let row = if rect.y > source.y { h - i - 1 } else { i };
+                    let from = (usize::from(source.y) + row) * width + usize::from(source.x);
+                    let to = (usize::from(rect.y) + row) * width + usize::from(rect.x);
+                    pixels.copy_within(from..from + count, to);
+                }
+                Ok(())
+            }
+            TIGHT => self.tight(input, rect, width, pixels),
+            ZRLE => self.zrle(input, rect, width, pixels),
+            _ => Err(invalid(format!(
+                "unsupported RFB rectangle encoding {encoding}"
+            ))),
+        }
+    }
+}
+
+pub(super) struct EncodeOptions {
+    pub encoding: i32,
+    pub quality: Option<u8>,
+    pub format: PixelFormat,
+}
+
+pub(super) struct Encoder {
+    zrle: Compress,
+    tight: Compress,
+    plain: Vec<u8>,
+    compressed: Vec<u8>,
+}
+
+impl Default for Encoder {
+    fn default() -> Self {
+        Self {
+            zrle: Compress::new(flate2::Compression::fast(), true),
+            tight: Compress::new(flate2::Compression::fast(), true),
+            plain: Vec::new(),
+            compressed: Vec::new(),
+        }
+    }
+}
+
+impl Encoder {
+    pub fn rectangle(
+        &mut self,
+        out: &mut impl Write,
+        options: EncodeOptions,
+        rect: Rect,
+        width: usize,
+        pixels: &[u32],
+    ) -> io::Result<()> {
+        let EncodeOptions {
+            encoding,
+            quality,
+            format,
+        } = options;
+        out.write_all(&rect.encode())?;
+        out.write_all(&encoding.to_be_bytes())?;
+        match encoding {
+            RAW => {
+                for row in rect.rows(width, pixels) {
+                    self.plain.clear();
+                    format.write_row(row, &mut self.plain);
+                    out.write_all(&self.plain)?;
+                }
+                Ok(())
+            }
+            TIGHT => self.write_tight(out, quality, format, rect, width, pixels),
+            ZRLE => self.write_zrle(out, format, rect, width, pixels),
+            _ => Err(invalid("internal unsupported encoder")),
+        }
+    }
+}
+
+fn read_payload(
+    input: &mut impl Read,
+    length: usize,
+    limit: usize,
+    payload: &mut Vec<u8>,
+) -> io::Result<()> {
+    if length == 0 || length > limit {
+        return Err(invalid("invalid RFB compressed payload length"));
+    }
+    payload.resize(length, 0);
+    input.read_exact(payload)
+}
+
+fn inflate<'a>(
+    stream: &mut Decompress,
+    compressed: &[u8],
+    limit: usize,
+    decoded: &'a mut Vec<u8>,
+) -> io::Result<&'a [u8]> {
+    // Reserve a sentinel byte so the decompressor can consume a sync marker even when
+    // the payload has exactly the expected uncompressed length.
+    decoded.resize(limit + 1, 0);
+    let (input, output) = (stream.total_in(), stream.total_out());
+    let status = stream
+        .decompress(compressed, decoded, FlushDecompress::Sync)
+        .map_err(invalid_error)?;
+    let produced = (stream.total_out() - output) as usize;
+    if stream.total_in() - input != compressed.len() as u64 || produced > limit {
+        return Err(invalid("invalid RFB decompressed size"));
+    }
+    if status == Status::StreamEnd {
+        stream.reset(true);
+    }
+    Ok(&decoded[..produced])
+}
+
+fn deflate(stream: &mut Compress, input: &[u8], output: &mut Vec<u8>) -> io::Result<()> {
+    output.clear();
+    output.reserve(input.len() + input.len() / 8 + 128);
+    let before = stream.total_in();
+    stream
+        .compress_vec(input, output, FlushCompress::Sync)
+        .map_err(invalid_error)?;
+    if stream.total_in() - before != input.len() as u64 {
+        return Err(invalid("compression output exceeded its capacity"));
+    }
+    Ok(())
+}
+
+fn invalid_error(error: impl std::fmt::Display) -> io::Error {
+    invalid(error.to_string())
+}
+
+fn rgb24(bytes: [u8; 3]) -> u32 {
+    u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]])
+}
+
+fn bgr24(bytes: [u8; 3]) -> u32 {
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0])
+}
+
+fn read_compact_length(input: &mut impl Read) -> io::Result<usize> {
+    let first = read_array::<1>(input)?[0];
+    let mut result = usize::from(first & 127);
+    if first & 128 != 0 {
+        let second = read_array::<1>(input)?[0];
+        result |= usize::from(second & 127) << 7;
+        if second & 128 != 0 {
+            result |= usize::from(read_array::<1>(input)?[0]) << 14;
+        }
+    }
+    Ok(result)
+}
+
+fn write_compact_length(out: &mut impl Write, length: usize) -> io::Result<()> {
+    if length > 0x3f_ffff {
+        return Err(invalid("Tight rectangle exceeded its wire length"));
+    }
+    if length < 128 {
+        out.write_all(&[length as u8])
+    } else if length < 16384 {
+        out.write_all(&[(length as u8 & 127) | 128, (length >> 7) as u8])
+    } else {
+        out.write_all(&[
+            (length as u8 & 127) | 128,
+            ((length >> 7) as u8 & 127) | 128,
+            (length >> 14) as u8,
+        ])
+    }
+}
