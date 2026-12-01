@@ -11,4 +11,7 @@ pub fn read_password() -> std::io::Result<rfb::Password> {
     rfb::Password::new(value.as_bytes())
 }
 pub mod platform;
+#[cfg(windows)]
+pub mod service;
+pub mod transfer;
 pub mod update;

@@ -12,6 +12,23 @@ fn main() -> AppResult {
         Some("client") => client_app::run(text_arguments(args)?),
         Some("server") => server_app::run(text_arguments(args)?),
         Some("apply-update") => Ok(update::apply(args)?),
+        #[cfg(windows)]
+        Some("run-service") => Ok(ruvnc::service::dispatch()?),
+        #[cfg(windows)]
+        Some("service-worker") => {
+            let port = args
+                .next()
+                .and_then(|arg| arg.to_str()?.parse().ok())
+                .ok_or("invalid worker port")?;
+            let secret = args
+                .next()
+                .and_then(|arg| arg.into_string().ok())
+                .ok_or("missing worker secret")?;
+            if args.next().is_some() {
+                return Err("invalid worker arguments".into());
+            }
+            server_app::run(ruvnc::service::worker_configuration(port, &secret)?.into_iter())
+        }
         Some("update-keygen") => {
             let directory = args.next().unwrap_or_else(|| "data".into());
             if args.next().is_some() {
@@ -42,7 +59,7 @@ fn main() -> AppResult {
             Ok(())
         }
         Some("--version" | "-V") => {
-            println!("RUvnc {}", env!("CARGO_PKG_VERSION"));
+            println!("ruVNC {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         None | Some("--help" | "-h") => {

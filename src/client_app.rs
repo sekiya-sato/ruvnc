@@ -55,10 +55,16 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
         Some(value) => ruvnc::rfb::Password::new(value.as_bytes())?,
         None => ruvnc::read_password()?,
     };
-    let (mut client, audio_peer, mut update_peer) = if tls.configured() {
+    let (mut client, audio_peer, mut update_peer, transfer, tls_version) = if tls.configured() {
         let connection =
             ruvnc::session::connect_screen(host, port, audio_port, &tls, options, &password)?;
-        (connection.client, connection.audio, connection.update)
+        (
+            connection.client,
+            connection.audio,
+            connection.update,
+            connection.transfer,
+            connection.server_version,
+        )
     } else {
         if audio || signature.is_some() || update_now {
             return Err("audio and server updates require mutual TLS".into());
@@ -67,15 +73,23 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
             Client::with_options(connect_legacy(host, port)?, &password, options)?,
             None,
             None,
+            None,
+            None,
         )
     };
     if let Some(peer) = &mut update_peer {
         peer.set_signature(signature);
     }
-    let name = client.name.clone();
+    let server_version = tls_version
+        .or_else(|| legacy_version(&client.name).map(str::to_owned))
+        .unwrap_or_else(|| "取得不可".into());
+    let versions = format!(
+        "ruVNC  Server {server_version}  Client {}",
+        env!("CARGO_PKG_VERSION")
+    );
     client.update(false)?;
     let (width, height) = (client.width, client.height);
-    println!("Connected: {width}x{height} RFB framebuffer");
+    println!("Connected: {width}x{height} RFB framebuffer | {versions}");
     if stats {
         eprintln!(
             "Initial Raw/CopyRect/ZRLE/Tight/Cursor/Size counts: {:?}",
@@ -107,12 +121,39 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
         } else {
             None
         };
-        window(client, &name, first, view_only, stats, update_peer)
+        window(
+            client,
+            first,
+            ViewerSession {
+                host,
+                port,
+                versions,
+                view_only,
+                stats,
+                update_peer,
+                transfer,
+            },
+        )
     }
     #[cfg(not(windows))]
     {
-        let _ = (name, view_only, audio_peer);
+        let _ = (versions, view_only, audio_peer, transfer);
         Err("the GUI requires Windows; use --snapshot on this platform".into())
+    }
+}
+
+fn legacy_version(name: &str) -> Option<&str> {
+    let version = name
+        .strip_prefix("ruVNC Desktop ")
+        .or_else(|| name.strip_prefix("ruVNC Raw test pattern "))?;
+    if version.split('.').count() == 3
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        Some(version)
+    } else {
+        None
     }
 }
 
@@ -168,19 +209,38 @@ fn write_ppm(path: &Path, width: u16, height: u16, pixels: &[u32]) -> io::Result
 }
 
 #[cfg(windows)]
-fn window(
-    mut client: Client,
-    name: &str,
-    pixels: Vec<u32>,
+struct ViewerSession<'a> {
+    host: &'a str,
+    port: u16,
+    versions: String,
     view_only: bool,
     stats: bool,
     update_peer: Option<ruvnc::update::UpdatePeer>,
+    transfer: Option<ruvnc::transfer::FilePeer>,
+}
+
+#[cfg(windows)]
+fn window(
+    mut client: Client,
+    pixels: Vec<u32>,
+    session: ViewerSession<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let ViewerSession {
+        host,
+        port,
+        versions,
+        view_only,
+        stats,
+        update_peer,
+        transfer,
+    } = session;
     use minifb::{ScaleMode, Window, WindowOptions};
     use ruvnc::platform::windows::{
         cursor::RemoteCursor,
         enable_per_monitor_dpi,
-        viewer::{Controls, fit_to_work_area, set_application_icon, sync_framebuffer_viewport},
+        viewer::{
+            Command, Controls, fit_to_work_area, set_application_icon, sync_framebuffer_viewport,
+        },
     };
     use ruvnc::rfb::CursorShape;
     use std::net::Shutdown;
@@ -194,6 +254,7 @@ fn window(
         cursor: Option<Arc<CursorShape>>,
         sequence: u64,
         encodings: [u64; 6],
+        encoding: &'static str,
     }
 
     let mut current = Frame {
@@ -203,10 +264,11 @@ fn window(
         cursor: client.cursor(),
         sequence: 0,
         encodings: client.encoding_counts(),
+        encoding: client.image_encoding(),
     };
     enable_per_monitor_dpi();
     let mut window = Window::new(
-        &format!("RUvnc — {}", name.replace('\0', "")),
+        &versions,
         usize::from(current.width).min(1280),
         usize::from(current.height).min(720),
         WindowOptions {
@@ -217,17 +279,14 @@ fn window(
     )?;
     set_application_icon(&window)?;
     let remote = client.input_sender();
-    let mut controls = (!view_only || update_peer.is_some())
-        .then(|| {
-            Controls::install(
-                &window,
-                current.width,
-                current.height,
-                !view_only,
-                update_peer.is_some(),
-            )
-        })
-        .transpose()?;
+    let mut controls = Controls::install(
+        &window,
+        current.width,
+        current.height,
+        !view_only,
+        update_peer.is_some(),
+    )?;
+    let traffic = client.traffic();
     let mut cursor = RemoteCursor::install(&window)?;
     cursor.show(current.cursor.clone())?;
     fit_to_work_area(&window)?;
@@ -264,6 +323,7 @@ fn window(
                         cursor: client.cursor(),
                         sequence,
                         encodings: client.encoding_counts(),
+                        encoding: client.image_encoding(),
                     }));
                 }
                 Err(error) => {
@@ -276,6 +336,13 @@ fn window(
     let update_peer = update_peer.map(Arc::new);
     let mut updating = None::<std::thread::JoinHandle<io::Result<()>>>;
     let mut connection_error = None;
+    let transfer = transfer.filter(|_| !view_only).map(Arc::new);
+    let mut transferring = None::<std::thread::JoinHandle<io::Result<()>>>;
+    let mut sample = Instant::now();
+    let mut previous_bytes = traffic.bytes().1;
+    let mut sample_draws = 0u64;
+    let mut fps = 0.0;
+    let mut speed = 0.0;
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let (mut start, mut presented, mut last_sequence) = (Instant::now(), 0_u64, 0_u64);
         while window.is_open() {
@@ -290,9 +357,7 @@ fn window(
                     }
                     Err(error) => return Err(error.into()),
                 };
-                if (image.width, image.height) != (current.width, current.height)
-                    && let Some(controls) = &mut controls
-                {
+                if (image.width, image.height) != (current.width, current.height) {
                     controls.resize(&remote, image.width, image.height);
                 }
                 cursor.show(image.cursor.clone())?;
@@ -303,28 +368,80 @@ fn window(
                 )?;
                 current = image; // Retain the old painting buffer until minifb switches to the new one.
                 presented += 1;
+                sample_draws += 1;
             } else {
                 window.update();
             }
-            if let Some(controls) = &mut controls {
-                if connection_error.is_none()
-                    && let Err(error) = controls.flush(&remote)
-                {
-                    if updating.is_none() {
-                        return Err(error.into());
-                    }
-                    connection_error = Some(error);
+            let (sent, received) = traffic.bytes();
+            let elapsed = sample.elapsed().as_secs_f64();
+            if elapsed >= 1.0 {
+                fps = sample_draws as f64 / elapsed;
+                speed = received.saturating_sub(previous_bytes) as f64 * 0.008 / elapsed;
+                sample = Instant::now();
+                sample_draws = 0;
+                previous_bytes = received;
+            }
+            if connection_error.is_none()
+                && let Err(error) = controls.flush(&remote)
+            {
+                if updating.is_none() {
+                    return Err(error.into());
                 }
-                if controls.take_update()
-                    && updating.is_none()
-                    && let Some(peer) = update_peer.clone()
-                    && controls.confirm_update()
+                connection_error = Some(error);
+            }
+            match controls.take_command() {
+                Some(Command::About) => controls.show_info("ruVNC About", &versions),
+                Some(Command::Status) => {
+                    let status = format!(
+                        "サーバー  {host}\nポート  {port}\n接続状態  接続中\n解像度  {} × {}\nエンコード  {}\n受信速度  {speed:.1} kbit/s\n表示  {fps:.1} FPS\n\nRFB 送信  {sent} B\nRFB 受信  {received} B\n\n{versions}",
+                        current.width, current.height, current.encoding
+                    );
+                    controls.show_info("ruVNC Status", &status);
+                }
+                Some(Command::File) if updating.is_none() && transferring.is_none() => {
+                    if let Some(peer) = transfer.clone() {
+                        match controls.choose_transfer(&peer) {
+                            Ok(Some(task)) => {
+                                transferring = Some(std::thread::spawn(move || task.run(&peer)))
+                            }
+                            Ok(None) => (),
+                            Err(error) => controls.show_info("ruVNC File", &error.to_string()),
+                        }
+                    } else {
+                        controls.show_info("ruVNC File", "ファイル転送には相互 TLS、双方の ruVNC 0.2.0 以降とサーバーの --enable-file-transfer が必要です。閲覧専用では転送できません。");
+                    }
+                }
+                Some(Command::Update)
+                    if updating.is_none()
+                        && transferring.is_none()
+                        && let Some(peer) = update_peer.clone()
+                        && controls.confirm_update() =>
                 {
                     updating = Some(
                         std::thread::Builder::new()
                             .name("ruvnc-upload-update".into())
                             .spawn(move || peer.upload())?,
                     );
+                }
+                Some(Command::Update | Command::File) => {
+                    controls.show_info("ruVNC", "処理が終わってからもう一度選択してください。")
+                }
+                None => (),
+            }
+            if transferring
+                .as_ref()
+                .is_some_and(|worker| worker.is_finished())
+            {
+                let result = transferring
+                    .take()
+                    .unwrap()
+                    .join()
+                    .map_err(|_| io::Error::other("file transfer worker stopped"))?;
+                match result {
+                    Ok(()) => controls.show_info("ruVNC File", "転送が完了しました。"),
+                    Err(error) => {
+                        controls.show_info("ruVNC File", &format!("転送に失敗しました。\n{error}"))
+                    }
                 }
             }
             if updating.as_ref().is_some_and(|worker| worker.is_finished()) {
@@ -333,9 +450,7 @@ fn window(
                     .unwrap()
                     .join()
                     .map_err(|_| io::Error::other("update worker stopped"))?;
-                if let Some(controls) = &controls {
-                    controls.show_update_result(&result);
-                }
+                controls.show_update_result(&result);
                 if result.is_ok() {
                     break;
                 }
@@ -356,10 +471,11 @@ fn window(
         }
         Ok(())
     })();
-    if let Some(controls) = &mut controls {
-        controls.release(&remote);
-    }
+    controls.release(&remote);
     let _ = shutdown.shutdown(Shutdown::Both);
     let _ = worker.join();
+    if let Some(transfer) = transferring {
+        let _ = transfer.join();
+    }
     result
 }

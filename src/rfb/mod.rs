@@ -5,7 +5,7 @@ mod pixel;
 mod server;
 
 pub use auth::Password;
-pub use client::{Client, ClientOptions, CursorShape, Encoding, MAX_CURSOR_SIDE};
+pub use client::{Client, ClientOptions, CursorShape, Encoding, MAX_CURSOR_SIDE, Traffic};
 pub(crate) use server::serve_initialized;
 pub use server::{Damage, Desktop, MoveRect, serve, serve_test_screen, test_desktop};
 
@@ -134,7 +134,7 @@ pub enum Input {
 }
 
 #[derive(Clone)]
-pub struct InputSender(Arc<Mutex<TcpStream>>);
+pub struct InputSender(Arc<Mutex<client::CountingSocket>>);
 
 impl InputSender {
     pub fn send(&self, event: Input) -> io::Result<()> {

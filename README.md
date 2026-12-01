@@ -1,11 +1,11 @@
-# RUvnc
+# ruVNC
 
 Windows 11 x64 向けの Rust 製リモートデスクトップです。共通の `ruvnc.exe` を `server` と `client` の引数で切り替えます。
 
 - Windows の主ディスプレイを DXGI で取得し、画面、キーボード、マウスを転送します。既定ポートは TCP 5900 です。
-- UltraVNC 互換モードは RFB と VNC パスワードを使用します。RUvnc の相互 TLS モードではシステム音声と署名付きサーバー更新を利用できます。
-- クライアントのメニューから Ctrl+Alt+Del などを送れます。Scroll Lock を有効にすると Win キーなどの特殊キーを送ります。RUvnc サーバーで Ctrl+Alt+Del を実行するには、署名済み UIAccess 配備と Windows 側の SAS ポリシーが必要です。
-- 複数ディスプレイの合成、仮想ディスプレイドライバーの配備、Windows サービス化は基本設計の後続項目です。
+- UltraVNC 互換モードは RFB と VNC パスワードを使用します。ruVNC の相互 TLS モードではシステム音声と署名付きサーバー更新を利用できます。
+- クライアントのメニューから Ctrl+Alt+Del などを送れます。Scroll Lock を有効にすると Win キーなどの特殊キーを送ります。ruVNC サーバーで Ctrl+Alt+Del を実行するには、署名済み UIAccess 配備と Windows 側の SAS ポリシーが必要です。
+- 主ディスプレイを既定で転送し、サーバーの --display で転送する画面を選べます。複数画面を1枚に合成する機能と、仮想ディスプレイドライバーの配備は後続項目です。
 
 ## ビルド
 
@@ -28,7 +28,7 @@ cargo test --locked
 
 サーバーは `--password PASSWORD` で VNC パスワードを受け取ります。省略すると起動時に入力を求めます。パスワードは印字可能な ASCII 1～8 文字です。クライアントも `--password PASSWORD` を指定でき、省略時は `RUVNC_PASSWORD` または入力プロンプトを使います。UltraVNC Viewer でも `192.0.2.10::5901` を使えます。このモードでは画面・入力を暗号化しないため、信頼できるネットワーク内で使ってください。
 
-### RUvnc 相互 TLS モード
+### ruVNC 相互 TLS モード
 
 CA 証明書、接続先の IP または DNS 名を SAN に持つサーバー証明書と鍵、クライアント証明書と鍵を用意します。サーバーの `--allow-client` には許可するクライアントの証明書を指定します。TLS モードでは双方の証明書を照合し、続いて TLS 内で VNC パスワードを確認します。
 
@@ -40,6 +40,34 @@ CA 証明書、接続先の IP または DNS 名を SAN に持つサーバー証
 音声は双方で有効にした場合に、サーバーの既定の音声出力を WASAPI で取得して Opus で転送します。既定では画面と同じ TCP ポートへの別接続を使います。別ポートを使う場合は、先のコマンドに双方とも `--audio-port 5902` を加えます。
 
 `client` で主に使うオプションは `--view-only`、`--encoding auto|raw|zrle|tight`、`--lossless`、`--stats` です。ポート指定は `host::port`、VNC のディスプレイ番号指定は `host:display` です。
+
+### 接続情報とファイル転送
+
+接続するとタイトルにサーバーとクライアントの版を表示します。**About** でも確認できます。版を通知しない旧版や他社サーバーでは、サーバー欄を「取得不可」と表示します。**Status** には接続先・ポート・解像度・直近のエンコード・表示 FPS・受信速度・RFB 送受信量が表示されます。
+
+**File** を使うには、双方で ruVNC 0.3.0 を使って相互 TLS で接続し、サーバーの起動引数に `--enable-file-transfer` を加えます。サーバーの実行ユーザーがアクセスできるドライブ、割り当て済みネットワークドライブ、フォルダーを参照し、ファイルを双方に転送できます。閲覧専用では転送できません。転送先に同名ファイルがあると失敗します。
+
+サーバーの `--display 1` や `--display 2` で、Windows が割り当てた `DISPLAY1` や `DISPLAY2` を選べます。クライアントのウィンドウは手元の任意の画面へ移動できます。
+
+### Windows サービスとしてインストールする
+
+サーバー PC の `%ProgramFiles%\ruVNC` に `ruvnc.exe`、`ca.pem`、`server.pem`、`server-key.pem`、`client.pem`、`update-public.bin` を配置します。起動に指定する証明書・鍵は EXE と同じフォルダーに置きます。サーバー秘密鍵の読み取りは管理者、SYSTEM、実際にサーバーを使う Windows ユーザーに限定してください。既存の手動起動サーバーを終了し、管理者 PowerShell で実行します。
+
+```powershell
+Set-Location (Join-Path $env:ProgramFiles 'ruVNC')
+.\ruvnc.exe server --service --listen 0.0.0.0 --port 5901 --tls-ca ca.pem --tls-cert server.pem --tls-key server-key.pem --allow-client client.pem --enable-audio --enable-file-transfer --update-key update-public.bin
+Get-Service ruVNC
+```
+
+パスワードは初回登録時に入力します。サービスは Windows 起動時に開始し、ユーザーがコンソールにログオンすると、そのユーザー権限で待受を開始します。ファイル転送もこのユーザーの Windows アクセス権に従います。サービス運用中の **サーバ更新** では、サービスが署名を独立に検証してから EXE を差し替え、待受を確認します。待受を確認できないときは旧版に戻します。
+
+削除する場合は、管理者 PowerShell で同じフォルダーから実行します。
+
+```powershell
+.\ruvnc.exe server --service-uninstall
+```
+
+Windows サービス登録とサービスの起動設定を削除します。EXE と証明書はフォルダーに残ります。
 
 ## TLS 証明書の期限確認と更新
 
@@ -89,7 +117,7 @@ authorityKeyIdentifier = keyid:always
 "@ | Set-Content "$next/ca.cnf" -Encoding ascii
 
     Invoke-OpenSsl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$next/ca-key.pem"
-    Invoke-OpenSsl req -new -x509 -config "$next/ca.cnf" -key "$next/ca-key.pem" -days $caDays -subj '/CN=RUvnc CA' -out "$next/ca.pem"
+    Invoke-OpenSsl req -new -x509 -config "$next/ca.cnf" -key "$next/ca-key.pem" -days $caDays -subj '/CN=ruVNC CA' -out "$next/ca.pem"
     $issuer = $next
 }
 
@@ -107,7 +135,7 @@ foreach ($role in 'server', 'client') {
     $extensions | Set-Content "$next/$role.ext" -Encoding ascii
 
     Invoke-OpenSsl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$next/$role-key.pem"
-    Invoke-OpenSsl req -new -key "$next/$role-key.pem" -subj "/CN=RUvnc $role" -out "$next/$role.csr"
+    Invoke-OpenSsl req -new -key "$next/$role-key.pem" -subj "/CN=ruVNC $role" -out "$next/$role.csr"
     $serial = '0x' + [guid]::NewGuid().ToString('N')
     Invoke-OpenSsl x509 -req -in "$next/$role.csr" -CA "$issuer/ca.pem" -CAkey "$issuer/ca-key.pem" -set_serial $serial -days $leafDays -extfile "$next/$role.ext" -out "$next/$role.pem"
     Invoke-OpenSsl x509 -in "$next/$role.pem" -noout -dates

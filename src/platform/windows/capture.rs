@@ -35,13 +35,14 @@ pub struct Capture {
     cursor_visible: bool,
     view_only: bool,
     allow_sas: bool,
+    display: Option<u32>,
     recovery: Option<(Instant, Instant)>,
     injector: Option<Injector>,
 }
 
 impl Capture {
-    pub fn open(view_only: bool, allow_sas: bool) -> io::Result<Self> {
-        let (adapter, output, desc) = primary_output()?;
+    pub fn open(view_only: bool, allow_sas: bool, display: Option<u32>) -> io::Result<Self> {
+        let (adapter, output, desc) = select_output(display)?;
         let bounds = desc.DesktopCoordinates;
         let width = u16::try_from(bounds.right - bounds.left).map_err(io::Error::other)?;
         let height = u16::try_from(bounds.bottom - bounds.top).map_err(io::Error::other)?;
@@ -110,6 +111,7 @@ impl Capture {
             cursor_visible: false,
             view_only,
             allow_sas,
+            display,
             recovery: None,
             injector: (!view_only)
                 .then(|| Injector::new(bounds, allow_sas))
@@ -231,7 +233,7 @@ impl Capture {
             return Ok(false);
         }
         *next_try = now + Duration::from_millis(50);
-        match Self::open(self.view_only, self.allow_sas) {
+        match Self::open(self.view_only, self.allow_sas, self.display) {
             Ok(new) => {
                 *self = new;
                 Ok(false)
@@ -365,7 +367,7 @@ impl Desktop for Capture {
     }
 
     fn name(&self) -> &str {
-        "RUvnc Desktop"
+        concat!("ruVNC Desktop ", env!("CARGO_PKG_VERSION"))
     }
 
     fn pixels(&self) -> &[u32] {
@@ -491,7 +493,10 @@ fn decode_cursor(info: DXGI_OUTDUPL_POINTER_SHAPE_INFO, source: &[u8]) -> Option
     })
 }
 
-fn primary_output() -> io::Result<(IDXGIAdapter1, IDXGIOutput, DXGI_OUTPUT_DESC)> {
+fn select_output(
+    display: Option<u32>,
+) -> io::Result<(IDXGIAdapter1, IDXGIOutput, DXGI_OUTPUT_DESC)> {
+    let requested = display.map(|number| format!(r"\\.\DISPLAY{number}"));
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.map_err(io::Error::other)?;
     for adapter_index in 0.. {
         let adapter = match unsafe { factory.EnumAdapters1(adapter_index) } {
@@ -509,6 +514,17 @@ fn primary_output() -> io::Result<(IDXGIAdapter1, IDXGIOutput, DXGI_OUTPUT_DESC)
             if !desc.AttachedToDesktop.as_bool() {
                 continue;
             }
+            if let Some(name) = &requested {
+                let len = desc
+                    .DeviceName
+                    .iter()
+                    .position(|&unit| unit == 0)
+                    .unwrap_or(desc.DeviceName.len());
+                if String::from_utf16_lossy(&desc.DeviceName[..len]).eq_ignore_ascii_case(name) {
+                    return Ok((adapter, output, desc));
+                }
+                continue;
+            }
             let mut info = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -520,5 +536,8 @@ fn primary_output() -> io::Result<(IDXGIAdapter1, IDXGIOutput, DXGI_OUTPUT_DESC)
             }
         }
     }
-    Err(io::Error::other("DXGI primary display is unavailable"))
+    Err(io::Error::other(requested.map_or(
+        "DXGI primary display is unavailable".into(),
+        |name| format!("DXGI display {name} is unavailable"),
+    )))
 }

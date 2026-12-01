@@ -27,7 +27,10 @@ fn server_accepts_all_versions_and_fragmented_raw_request() {
         client.write_all(&[1]).unwrap();
         assert_eq!(read_array::<4>(&mut client).unwrap(), [2, 128, 1, 104]);
         read_array::<16>(&mut client).unwrap();
-        assert_eq!(read_text(&mut client).unwrap(), "RUvnc Raw test pattern");
+        assert_eq!(
+            read_text(&mut client).unwrap(),
+            concat!("ruVNC Raw test pattern ", env!("CARGO_PKG_VERSION"))
+        );
 
         let rgb565_big_endian = [16, 16, 1, 1, 0, 31, 0, 63, 0, 31, 11, 5, 0, 0, 0, 0];
         client.write_all(&[0; 4]).unwrap();

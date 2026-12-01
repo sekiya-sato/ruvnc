@@ -25,7 +25,7 @@ impl Drop for Process {
     }
 }
 
-pub(super) fn stage(exe: &[u8], password: &str) -> io::Result<()> {
+pub(super) fn stage(exe: &[u8], password: Option<&str>) -> io::Result<()> {
     let running = std::env::current_exe()?;
     if !running
         .file_name()
@@ -55,16 +55,20 @@ pub(super) fn stage(exe: &[u8], password: &str) -> io::Result<()> {
         fs::copy(running, directory.join("helper.exe"))?;
         // Keep the original application arguments, working directory and inherited environment.
         let mut args = std::env::args_os().skip(1);
-        if args.next().as_deref() != Some(OsStr::new("server")) {
-            return Err(io::Error::other("update requires server mode"));
-        }
-        let child = Command::new(directory.join("helper.exe"))
-            .arg("apply-update")
+        let mut task = Command::new(directory.join("helper.exe"));
+        task.arg("apply-update")
             .arg(std::process::id().to_string())
-            .args(args)
-            .env_remove(DIRECTORY)
-            .env(PASSWORD, password)
-            .spawn()?;
+            .env_remove(DIRECTORY);
+        match (password, args.next().as_deref().and_then(OsStr::to_str)) {
+            (Some(password), Some("server")) => {
+                task.args(args).env(PASSWORD, password);
+            }
+            (None, Some("run-service")) => {
+                task.arg("--service-managed");
+            }
+            _ => return Err(io::Error::other("invalid mode for update")),
+        }
+        let child = task.spawn()?;
         helper = Some(child);
         wait_ready(&directory.join("armed"), helper.as_mut().unwrap())
     })();
@@ -110,6 +114,12 @@ pub(super) fn apply(mut args: impl Iterator<Item = OsString>) -> io::Result<()> 
         return Err(io::Error::other("server did not stop; update canceled"));
     }
     drop(parent);
+    if arguments
+        .first()
+        .is_some_and(|value| value == "--service-managed")
+    {
+        return apply_service(directory, &running, &backup, &ready);
+    }
     if let Err(error) = move_image(&running, &backup) {
         eprintln!(
             "Server update could not move the executable; restarting previous version: {error}"
@@ -140,6 +150,48 @@ pub(super) fn apply(mut args: impl Iterator<Item = OsString>) -> io::Result<()> 
     }
     fs::remove_file(&backup)?;
     Ok(())
+}
+
+fn apply_service(directory: &Path, running: &Path, backup: &Path, ready: &Path) -> io::Result<()> {
+    let name = directory
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(|| io::Error::other("missing update directory"))?;
+    if let Err(error) = move_image(running, backup) {
+        crate::service::start(name)?;
+        fs::write(directory.join("finalized"), b"restored")?;
+        return Err(error);
+    }
+    let result = (|| {
+        move_image(&directory.join("new.exe"), running)?;
+        crate::service::start(name)?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ready.is_file() {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "service worker did not start",
+                ));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        Ok::<(), io::Error>(())
+    })();
+    if let Err(error) = result {
+        crate::service::stop()?;
+        if running.exists() {
+            move_image(running, &directory.join("new.exe"))?;
+        }
+        move_image(backup, running)?;
+        if ready.is_file() {
+            fs::remove_file(ready)?;
+        }
+        crate::service::start(name)?;
+        fs::write(directory.join("finalized"), b"restored")?;
+        return Err(error);
+    }
+    fs::remove_file(backup)?;
+    fs::write(directory.join("finalized"), b"done")
 }
 
 fn move_image(source: &Path, destination: &Path) -> io::Result<()> {

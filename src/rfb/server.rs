@@ -510,7 +510,7 @@ impl Desktop for TestScreen {
     }
 
     fn name(&self) -> &str {
-        "RUvnc Raw test pattern"
+        concat!("ruVNC Raw test pattern ", env!("CARGO_PKG_VERSION"))
     }
 
     fn pixels(&self) -> &[u32] {

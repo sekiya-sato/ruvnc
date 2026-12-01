@@ -27,6 +27,16 @@ use super::input::{ALT, CONTROL, DELETE, ESCAPE, INJECTION_MARKER, TAB, WIN, vie
 const SUBCLASS_ID: usize = 1;
 const HOOKED_KEY: u32 = WM_APP + 1;
 const UPDATE_COMMAND: usize = 100;
+const STATUS_COMMAND: usize = 101;
+const FILE_COMMAND: usize = 102;
+const ABOUT_COMMAND: usize = 103;
+
+pub enum Command {
+    Update,
+    Status,
+    File,
+    About,
+}
 const COMMANDS: &[(PCWSTR, &[u32])] = &[
     (w!("Ctrl+Alt+Del"), &[CONTROL, ALT, DELETE]),
     (w!("Win"), &[WIN]),
@@ -62,7 +72,7 @@ struct State {
     scroll_delta: [i32; 2],
     pending: Vec<Input>,
     input_enabled: bool,
-    update_requested: bool,
+    command: Option<Command>,
 }
 
 pub fn set_application_icon(window: &Window) -> io::Result<()> {
@@ -173,7 +183,7 @@ impl Controls {
             scroll_delta: [0; 2],
             pending: Vec::new(),
             input_enabled,
-            update_requested: false,
+            command: None,
         });
         let menu = unsafe { CreateMenu() }.map_err(io::Error::other)?;
         let setup = (|| -> windows::core::Result<()> {
@@ -186,6 +196,9 @@ impl Controls {
                 if updates {
                     AppendMenuW(menu, MF_STRING, UPDATE_COMMAND, w!("サーバ更新"))?;
                 }
+                AppendMenuW(menu, MF_STRING, STATUS_COMMAND, w!("Status"))?;
+                AppendMenuW(menu, MF_STRING, FILE_COMMAND, w!("File"))?;
+                AppendMenuW(menu, MF_STRING, ABOUT_COMMAND, w!("About"))?;
                 SetMenu(hwnd, Some(menu))?;
             }
             Ok(())
@@ -248,8 +261,28 @@ impl Controls {
         })
     }
 
-    pub fn take_update(&mut self) -> bool {
-        std::mem::take(&mut self.state.update_requested)
+    pub fn take_command(&mut self) -> Option<Command> {
+        self.state.command.take()
+    }
+
+    pub fn show_info(&self, title: &str, message: &str) {
+        let title: Vec<_> = title.encode_utf16().chain(Some(0)).collect();
+        let message: Vec<_> = message.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            MessageBoxW(
+                Some(self.hwnd),
+                PCWSTR(message.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+    }
+
+    pub fn choose_transfer(
+        &self,
+        peer: &crate::transfer::FilePeer,
+    ) -> io::Result<Option<super::Transfer>> {
+        super::file_dialog::choose(self.hwnd, peer)
     }
 
     pub fn confirm_update(&self) -> bool {
@@ -420,8 +453,14 @@ unsafe extern "system" fn callback(
     if message == WM_KILLFOCUS || message == WM_ENTERMENULOOP {
         state.release();
     } else if message == WM_COMMAND {
-        if wparam.0 & 0xffff == UPDATE_COMMAND {
-            state.update_requested = true;
+        if let Some(command) = match wparam.0 & 0xffff {
+            UPDATE_COMMAND => Some(Command::Update),
+            STATUS_COMMAND => Some(Command::Status),
+            FILE_COMMAND => Some(Command::File),
+            ABOUT_COMMAND => Some(Command::About),
+            _ => None,
+        } {
+            state.command = Some(command);
             return LRESULT(0);
         }
         if let Some((_, chord)) = (wparam.0 & 0xffff)

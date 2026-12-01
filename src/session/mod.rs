@@ -16,6 +16,8 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 use crate::rfb::{Client, ClientOptions, Password};
 
 const RFB_ALPN: &[u8] = b"ruvnc-rfb/1";
+const RFB_V2_ALPN: &[u8] = b"ruvnc-rfb/2";
+pub(crate) const FILE_ALPN: &[u8] = b"ruvnc-file/1";
 const AUDIO_ALPN: &[u8] = b"ruvnc-audio/1";
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(6);
 const EMPTY_TICKET: [u8; 32] = [0; 32];
@@ -167,6 +169,8 @@ pub struct ScreenConnection {
     pub client: Client,
     pub audio: Option<AudioPeer>,
     pub update: Option<crate::update::UpdatePeer>,
+    pub transfer: Option<crate::transfer::FilePeer>,
+    pub server_version: Option<String>,
 }
 
 pub fn connect_screen(
@@ -179,11 +183,13 @@ pub fn connect_screen(
 ) -> io::Result<ScreenConnection> {
     let mut config = files.client_config()?;
     let name = ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
-    config.alpn_protocols = vec![RFB_ALPN.to_vec()];
+    config.alpn_protocols = vec![RFB_V2_ALPN.to_vec(), RFB_ALPN.to_vec()];
     let mut audio_config = config.clone();
     audio_config.alpn_protocols = vec![AUDIO_ALPN.to_vec()];
     let mut update_config = config.clone();
     update_config.alpn_protocols = vec![UPDATE_ALPN.to_vec()];
+    let mut file_config = config.clone();
+    file_config.alpn_protocols = vec![FILE_ALPN.to_vec()];
     let (local, bridge) = local_pair()?;
     let (notify, accepted) = std::sync::mpsc::sync_channel(1);
     let remote_host = host.to_owned();
@@ -194,12 +200,35 @@ pub fn connect_screen(
             let result = runtime().and_then(|runtime| {
                 runtime.block_on(async {
                     let mut tunnel =
-                        connect(&remote_host, port, endpoint, Arc::new(config), RFB_ALPN).await?;
+                        connect_tls(&remote_host, port, endpoint, Arc::new(config)).await?;
                     let mut ticket = EMPTY_TICKET;
                     tokio::time::timeout(TIMEOUT, tunnel.read_exact(&mut ticket)).await??;
                     let mut update_ticket = EMPTY_TICKET;
                     tokio::time::timeout(TIMEOUT, tunnel.read_exact(&mut update_ticket)).await??;
-                    let _ = notify.send(Ok((ticket, update_ticket)));
+                    let mut file_ticket = EMPTY_TICKET;
+                    let version = match tunnel.get_ref().1.alpn_protocol() {
+                        Some(RFB_V2_ALPN) => {
+                            let mut metadata = [0u8; 44];
+                            tokio::time::timeout(TIMEOUT, tunnel.read_exact(&mut metadata))
+                                .await??;
+                            file_ticket.copy_from_slice(&metadata[12..]);
+                            let version: Vec<_> = metadata[..12]
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|n| u32::from_be_bytes(*n).to_string())
+                                .collect();
+                            Some(version.join("."))
+                        }
+                        Some(RFB_ALPN) => None,
+                        _ => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "unexpected screen protocol",
+                            ));
+                        }
+                    };
+                    let _ = notify.send(Ok((ticket, update_ticket, file_ticket, version)));
                     tokio::io::copy_bidirectional(&mut async_local(bridge)?, &mut tunnel).await?;
                     Ok::<(), io::Error>(())
                 })
@@ -208,7 +237,7 @@ pub fn connect_screen(
                 let _ = notify.try_send(Err(error));
             }
         })?;
-    let (ticket, update_ticket) = accepted
+    let (ticket, update_ticket, file_ticket, server_version) = accepted
         .recv_timeout(TIMEOUT * 3)
         .map_err(io::Error::other)??;
     let client = Client::with_options(local, password, options)?;
@@ -220,6 +249,15 @@ pub fn connect_screen(
             config: Arc::new(audio_config),
         },
         ticket,
+    });
+    let transfer = (file_ticket != EMPTY_TICKET).then(|| crate::transfer::FilePeer {
+        endpoint: Endpoint {
+            host: host.to_owned(),
+            port,
+            name: name.clone(),
+            config: Arc::new(file_config),
+        },
+        ticket: file_ticket,
     });
     let update = (update_ticket != EMPTY_TICKET).then(|| crate::update::UpdatePeer {
         endpoint: Endpoint {
@@ -235,6 +273,8 @@ pub fn connect_screen(
         client,
         audio,
         update,
+        transfer,
+        server_version,
     })
 }
 
@@ -245,15 +285,23 @@ async fn connect(
     config: Arc<ClientConfig>,
     alpn: &[u8],
 ) -> io::Result<TlsStream<tokio::net::TcpStream>> {
-    let tcp = tokio::time::timeout(TIMEOUT, tokio::net::TcpStream::connect((host, port))).await??;
-    tcp.set_nodelay(true)?;
-    let stream =
-        tokio::time::timeout(TIMEOUT, TlsConnector::from(config).connect(name, tcp)).await??;
+    let stream = connect_tls(host, port, name, config).await?;
     if stream.get_ref().1.alpn_protocol() != Some(alpn) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "unexpected RUvnc TLS protocol",
+            "unexpected TLS protocol",
         ));
     }
     Ok(stream)
+}
+
+async fn connect_tls(
+    host: &str,
+    port: u16,
+    name: ServerName<'static>,
+    config: Arc<ClientConfig>,
+) -> io::Result<TlsStream<tokio::net::TcpStream>> {
+    let tcp = tokio::time::timeout(TIMEOUT, tokio::net::TcpStream::connect((host, port))).await??;
+    tcp.set_nodelay(true)?;
+    tokio::time::timeout(TIMEOUT, TlsConnector::from(config).connect(name, tcp)).await?
 }

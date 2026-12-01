@@ -36,7 +36,7 @@ struct Bundle {
     exe: Vec<u8>,
 }
 
-fn version_bytes() -> [u8; 12] {
+pub(crate) fn version_bytes() -> [u8; 12] {
     let version = [
         env!("CARGO_PKG_VERSION_MAJOR"),
         env!("CARGO_PKG_VERSION_MINOR"),
@@ -217,7 +217,9 @@ pub(crate) async fn receive(
     }
     #[cfg(windows)]
     {
-        if let Err(error) = windows::stage(&bundle.exe, &password.restart_value()) {
+        let result = crate::service::submit_update(&bundle.version, &bundle.signature, &bundle.exe)
+            .unwrap_or_else(|| windows::stage(&bundle.exe, Some(&password.restart_value())));
+        if let Err(error) = result {
             eprintln!("Server update: {error}");
             return status(stream, 4).await;
         }
@@ -267,9 +269,35 @@ pub fn restart_password() -> Option<String> {
     None
 }
 
+#[cfg(windows)]
+pub(crate) fn stage_service_bundle(
+    mut stream: impl std::io::Read,
+    policy: &Policy,
+) -> io::Result<()> {
+    let mut version = [0; 12];
+    let mut signature = [0; 64];
+    let mut size = [0; 4];
+    stream.read_exact(&mut version)?;
+    stream.read_exact(&mut signature)?;
+    stream.read_exact(&mut size)?;
+    let size = u32::from_be_bytes(size) as usize;
+    if version <= version_bytes() || !(1..=LIMIT).contains(&size) {
+        return Err(invalid("invalid service update metadata"));
+    }
+    let mut exe = vec![0; size];
+    stream.read_exact(&mut exe)?;
+    if !valid_signature(policy, &manifest(&version, &exe), &signature) {
+        return Err(invalid("invalid service update signature"));
+    }
+    windows::stage(&exe, None)
+}
+
 pub fn mark_ready() -> io::Result<()> {
     #[cfg(windows)]
-    windows::mark_ready()?;
+    {
+        windows::mark_ready()?;
+        crate::service::mark_ready()?;
+    }
     Ok(())
 }
 

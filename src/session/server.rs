@@ -1,5 +1,5 @@
 use super::*;
-use crate::{audio, rfb, update};
+use crate::{audio, rfb, transfer, update};
 use std::{
     net::SocketAddr,
     sync::{
@@ -21,6 +21,7 @@ pub struct ServerOptions {
     pub files: TlsFiles,
     pub allowed: Vec<PathBuf>,
     pub audio: bool,
+    pub file_transfer: bool,
     pub password: rfb::Password,
     pub update: Option<update::Policy>,
 }
@@ -29,6 +30,7 @@ struct Service<F> {
     desktop: F,
     allowed: Vec<CertificateDer<'static>>,
     audio: bool,
+    file_transfer: bool,
     password: rfb::Password,
     active: Mutex<Option<Arc<Active>>>,
     update: Option<update::Policy>,
@@ -41,6 +43,8 @@ struct Active {
     update_ticket: [u8; 32],
     ready: AtomicBool,
     audio_owned: AtomicBool,
+    file_ticket: [u8; 32],
+    file_owned: AtomicBool,
     close: watch::Sender<bool>,
 }
 
@@ -60,7 +64,10 @@ pub fn serve(
     let separate = options
         .audio_port
         .filter(|&port| port != options.address.port());
-    main_config.alpn_protocols = vec![RFB_ALPN.to_vec()];
+    main_config.alpn_protocols = vec![RFB_V2_ALPN.to_vec(), RFB_ALPN.to_vec()];
+    if options.file_transfer {
+        main_config.alpn_protocols.push(FILE_ALPN.to_vec());
+    }
     if options.audio && separate.is_none() {
         main_config.alpn_protocols.push(AUDIO_ALPN.to_vec());
     }
@@ -82,6 +89,7 @@ pub fn serve(
         desktop,
         allowed,
         audio: options.audio,
+        file_transfer: options.file_transfer,
         password: options.password,
         active: Mutex::new(None),
         update: options.update,
@@ -141,19 +149,29 @@ where
             .cloned()
             .ok_or_else(denied)?;
         match session.alpn_protocol() {
-            Some(RFB_ALPN) => self.screen(tls, cert).await,
+            Some(RFB_ALPN | RFB_V2_ALPN) => self.screen(tls, cert).await,
+            Some(FILE_ALPN) if self.file_transfer => {
+                let ticket = read_ticket(&mut tls).await?;
+                let Some(active) = self.authorized(&cert, &ticket, |a| &a.file_ticket) else {
+                    return reject(&mut tls).await;
+                };
+                if active.file_owned.swap(true, Ordering::AcqRel) {
+                    return reject(&mut tls).await;
+                }
+                let _release = Release(&active.file_owned);
+                let mut close = active.close.subscribe();
+                tokio::select! {
+                    biased;
+                    _ = close.wait_for(|value| *value) => Ok(()),
+                    outcome = transfer::serve(&mut tls) => outcome,
+                }
+            }
             Some(AUDIO_ALPN) if self.audio => {
                 let ticket = read_ticket(&mut tls).await?;
                 let active = self.authorized(&cert, &ticket, |a| &a.audio_ticket);
                 if let Some(active) = active
                     && !active.audio_owned.swap(true, Ordering::AcqRel)
                 {
-                    struct Release<'a>(&'a AtomicBool);
-                    impl Drop for Release<'_> {
-                        fn drop(&mut self) {
-                            self.0.store(false, Ordering::Release);
-                        }
-                    }
                     let _release = Release(&active.audio_owned);
                     return audio::transmit(&mut tls, active.close.subscribe()).await;
                 }
@@ -207,6 +225,8 @@ where
     ) -> io::Result<()> {
         let audio_ticket = new_ticket(self.audio)?;
         let update_ticket = new_ticket(self.update.as_ref().is_some_and(update::Policy::enabled))?;
+        let v2 = tls.get_ref().1.alpn_protocol() == Some(RFB_V2_ALPN);
+        let file_ticket = new_ticket(v2 && self.file_transfer)?;
         let (close, _) = watch::channel(false);
         let active = Arc::new(Active {
             cert,
@@ -214,6 +234,8 @@ where
             update_ticket,
             ready: AtomicBool::new(false),
             audio_owned: AtomicBool::new(false),
+            file_ticket,
+            file_owned: AtomicBool::new(false),
             close,
         });
         {
@@ -227,6 +249,10 @@ where
         tokio::time::timeout(TIMEOUT, async {
             tls.write_all(&audio_ticket).await?;
             tls.write_all(&update_ticket).await?;
+            if v2 {
+                tls.write_all(&update::version_bytes()).await?;
+                tls.write_all(&file_ticket).await?;
+            }
             tls.flush().await
         })
         .await??;
@@ -278,4 +304,11 @@ async fn reject(tls: &mut TlsStream<TcpStream>) -> io::Result<()> {
     })
     .await??;
     Err(denied())
+}
+
+struct Release<'a>(&'a AtomicBool);
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }

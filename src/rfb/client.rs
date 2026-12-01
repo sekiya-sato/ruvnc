@@ -1,6 +1,9 @@
 use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 use super::codec::*;
 use super::{
@@ -46,7 +49,7 @@ impl Default for ClientOptions {
 }
 
 pub struct Client {
-    stream: BufReader<TcpStream>,
+    stream: BufReader<CountingSocket>,
     input: InputSender,
     decoder: Decoder,
     pub width: u16,
@@ -54,6 +57,7 @@ pub struct Client {
     pub name: String,
     pixels: Vec<u32>,
     counts: [u64; 6],
+    encoding: &'static str,
     cursor: Option<Arc<CursorShape>>,
 }
 
@@ -98,7 +102,13 @@ impl Client {
         options: ClientOptions,
     ) -> io::Result<Self> {
         configure(&stream)?;
-        let mut stream = BufReader::with_capacity(64 * 1024, stream);
+        let mut stream = BufReader::with_capacity(
+            64 * 1024,
+            CountingSocket {
+                socket: stream,
+                traffic: Traffic::default(),
+            },
+        );
         let version = Version::read(&mut stream)?;
         version.write(stream.get_mut())?;
         // The authentication exchange must read through the same buffered reader.
@@ -153,12 +163,13 @@ impl Client {
             name,
             pixels: vec![0; area],
             counts: [0; 6],
+            encoding: "—",
             cursor: None,
         })
     }
 
     pub fn socket(&self) -> &TcpStream {
-        self.stream.get_ref()
+        &self.stream.get_ref().socket
     }
     pub fn input_sender(&self) -> InputSender {
         self.input.clone()
@@ -168,6 +179,12 @@ impl Client {
     }
     pub fn encoding_counts(&self) -> [u64; 6] {
         self.counts
+    }
+    pub fn traffic(&self) -> Traffic {
+        self.stream.get_ref().traffic.clone()
+    }
+    pub fn image_encoding(&self) -> &'static str {
+        self.encoding
     }
     pub fn cursor(&self) -> Option<Arc<CursorShape>> {
         self.cursor.clone()
@@ -238,6 +255,13 @@ impl Client {
             } {
                 self.counts[index] += 1;
             }
+            self.encoding = match encoding {
+                RAW => "Raw",
+                COPY_RECT => "CopyRect",
+                ZRLE => "ZRLE",
+                TIGHT => "Tight",
+                _ => self.encoding,
+            };
             match encoding {
                 LAST_RECT => return Ok((resized, received_pixels)),
                 CURSOR => self.cursor = Some(Arc::new(read_cursor(&mut self.stream, rect)?)),
@@ -315,7 +339,52 @@ fn read_cursor(input: &mut impl Read, rect: Rect) -> io::Result<CursorShape> {
     })
 }
 
-struct BufferedSocket<'a>(&'a mut BufReader<TcpStream>);
+#[derive(Clone, Default)]
+pub struct Traffic(Arc<[AtomicU64; 2]>);
+
+impl Traffic {
+    pub fn bytes(&self) -> (u64, u64) {
+        (
+            self.0[0].load(Ordering::Relaxed),
+            self.0[1].load(Ordering::Relaxed),
+        )
+    }
+}
+
+pub(super) struct CountingSocket {
+    socket: TcpStream,
+    traffic: Traffic,
+}
+
+impl CountingSocket {
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            socket: self.socket.try_clone()?,
+            traffic: self.traffic.clone(),
+        })
+    }
+}
+
+impl Read for CountingSocket {
+    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        let count = self.socket.read(data)?;
+        self.traffic.0[1].fetch_add(count as u64, Ordering::Relaxed);
+        Ok(count)
+    }
+}
+
+impl Write for CountingSocket {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let count = self.socket.write(data)?;
+        self.traffic.0[0].fetch_add(count as u64, Ordering::Relaxed);
+        Ok(count)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}
+
+struct BufferedSocket<'a>(&'a mut BufReader<CountingSocket>);
 
 impl Read for BufferedSocket<'_> {
     fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {

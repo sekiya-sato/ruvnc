@@ -1,8 +1,10 @@
 mod capture;
 pub mod cursor;
+mod file_dialog;
 mod input;
 pub mod viewer;
 pub use capture::Capture;
+pub use file_dialog::Transfer;
 
 pub fn enable_per_monitor_dpi() {
     use windows::Win32::UI::HiDpi::{
