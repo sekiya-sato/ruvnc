@@ -65,6 +65,35 @@ struct State {
     update_requested: bool,
 }
 
+pub fn set_application_icon(window: &Window) -> io::Result<()> {
+    let hwnd = HWND(window.get_window_handle());
+    let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.map_err(io::Error::other)?;
+    let resource = PCWSTR(std::ptr::without_provenance(1)); // Resource ID assigned by winresource.
+    for (kind, width, height) in [
+        (ICON_BIG, SM_CXICON, SM_CYICON),
+        (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
+    ] {
+        unsafe {
+            let icon = LoadImageW(
+                Some(HINSTANCE(module.0)),
+                resource,
+                IMAGE_ICON,
+                GetSystemMetrics(width),
+                GetSystemMetrics(height),
+                LR_SHARED,
+            )
+            .map_err(io::Error::other)?;
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(kind as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
+        }
+    }
+    Ok(())
+}
+
 // Fit the outer window after attaching the command menu so the taskbar can never
 // overlap the initial display.
 pub fn fit_to_work_area(window: &Window) -> io::Result<()> {

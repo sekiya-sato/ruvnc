@@ -180,7 +180,7 @@ fn window(
     use ruvnc::platform::windows::{
         cursor::RemoteCursor,
         enable_per_monitor_dpi,
-        viewer::{Controls, fit_to_work_area, sync_framebuffer_viewport},
+        viewer::{Controls, fit_to_work_area, set_application_icon, sync_framebuffer_viewport},
     };
     use ruvnc::rfb::CursorShape;
     use std::net::Shutdown;
@@ -215,6 +215,7 @@ fn window(
             ..WindowOptions::default()
         },
     )?;
+    set_application_icon(&window)?;
     let remote = client.input_sender();
     let mut controls = (!view_only || update_peer.is_some())
         .then(|| {

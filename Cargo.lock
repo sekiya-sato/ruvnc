@@ -530,7 +530,7 @@ checksum = "46604e6809c06441da1cfdde1f0cc25a4f2bf42c7d005aa387c2875c02d78762"
 
 [[package]]
 name = "ruvnc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "des",
  "flate2",
@@ -548,6 +548,7 @@ dependencies = [
  "tokio-rustls",
  "wasapi",
  "windows",
+ "winresource",
 ]
 
 [[package]]
@@ -1060,6 +1061,15 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "version_check",
+]
 
 [[package]]
 name = "wit-bindgen"
