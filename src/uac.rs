@@ -88,7 +88,12 @@ fn service_log(message: impl AsRef<str>) {
         .append(true)
         .open(private_dir().join(LOG))
     {
-        let _ = writeln!(file, "service: {}", message.as_ref());
+        let _ = writeln!(
+            file,
+            "{} [service] {}",
+            crate::log::timestamp(),
+            message.as_ref()
+        );
     }
 }
 

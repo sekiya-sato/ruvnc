@@ -105,8 +105,8 @@ pub fn serve(
             None => None,
         };
         update::mark_ready()?;
-        println!("TLS RFB listening on {}", primary.local_addr()?);
-        if let Some(listener) = &secondary { println!("TLS audio listening on {}", listener.local_addr()?); }
+        crate::log_info!("TLS RFB listening on {}", primary.local_addr()?);
+        if let Some(listener) = &secondary { crate::log_info!("TLS audio listening on {}", listener.local_addr()?); }
         let slots = Arc::new(Semaphore::new(rfb::MAX_CONNECTIONS * 6));
         let main_acceptor = TlsAcceptor::from(Arc::new(main_config));
         let audio_acceptor = TlsAcceptor::from(Arc::new(audio_config));
@@ -128,9 +128,18 @@ pub fn serve(
             let service = service.clone();
             tokio::spawn(async move {
                 let _slot = slot;
-                if let Err(error) = service.handle(socket, acceptor).await
-                    && !matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset)
-                { eprintln!("{peer}: {error}"); }
+                let who = crate::log::endpoints(peer, socket.local_addr().ok());
+                let started = std::time::Instant::now();
+                let mut channel = "TLS";
+                let result = service.handle(socket, acceptor, &who, &mut channel).await;
+                let elapsed = started.elapsed().as_secs_f64();
+                match result {
+                    Ok(()) => crate::log_info!("{who}: {channel} closed ({elapsed:.1}s)"),
+                    Err(error) if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => {
+                        crate::log_info!("{who}: {channel} closed by peer ({elapsed:.1}s)")
+                    }
+                    Err(error) => crate::log_error!("{who}: {channel} failed ({elapsed:.1}s): {error}"),
+                }
             });
         }
         Ok(())
@@ -141,18 +150,43 @@ impl<F> Service<F>
 where
     F: Fn() -> io::Result<Box<dyn rfb::Desktop>> + Send + Sync + 'static,
 {
-    async fn handle(self: Arc<Self>, socket: TcpStream, acceptor: TlsAcceptor) -> io::Result<()> {
+    async fn handle(
+        self: Arc<Self>,
+        socket: TcpStream,
+        acceptor: TlsAcceptor,
+        who: &str,
+        channel: &mut &'static str,
+    ) -> io::Result<()> {
         socket.set_nodelay(true)?;
         let mut tls = tokio::time::timeout(TIMEOUT, acceptor.accept(socket)).await??;
         let session = tls.get_ref().1;
+        let alpn = session.alpn_protocol();
+        *channel = match alpn {
+            Some(RFB_ALPN | RFB_V2_ALPN) => "screen",
+            Some(FILE_ALPN) => "file transfer",
+            Some(AUDIO_ALPN) => "audio",
+            Some(UPDATE_ALPN) => "update",
+            _ => "TLS",
+        };
         let cert = session
             .peer_certificates()
             .and_then(|certs| certs.first())
             .filter(|cert| self.allowed.contains(cert))
             .cloned()
             .ok_or_else(denied)?;
-        match session.alpn_protocol() {
-            Some(RFB_ALPN | RFB_V2_ALPN) => self.screen(tls, cert).await,
+        crate::log_info!(
+            "{who}: {} connected ({}, {})",
+            channel,
+            session
+                .protocol_version()
+                .map_or_else(|| "TLS".into(), |v| format!("{v:?}")),
+            alpn.map_or_else(
+                || "no ALPN".into(),
+                |p| String::from_utf8_lossy(p).into_owned()
+            ),
+        );
+        match alpn {
+            Some(RFB_ALPN | RFB_V2_ALPN) => self.screen(tls, cert, who.to_owned()).await,
             Some(FILE_ALPN) if self.file_transfer => {
                 let ticket = read_ticket(&mut tls).await?;
                 let Some(active) = self.authorized(&cert, &ticket, |a| &a.file_ticket) else {
@@ -225,6 +259,7 @@ where
         self: Arc<Self>,
         mut tls: TlsStream<TcpStream>,
         cert: CertificateDer<'static>,
+        who: String,
     ) -> io::Result<()> {
         let audio_ticket = new_ticket(self.audio)?;
         let update_ticket = new_ticket(self.update.as_ref().is_some_and(update::Policy::enabled))?;
@@ -267,7 +302,10 @@ where
                 local,
                 &service.password,
                 || (service.desktop)(),
-                || active.ready.store(true, Ordering::Release),
+                || {
+                    crate::log_info!("{who}: VNC authentication succeeded; session started");
+                    active.ready.store(true, Ordering::Release)
+                },
                 || {},
             )
         });

@@ -128,7 +128,7 @@ pub(super) fn apply(mut args: impl Iterator<Item = OsString>) -> io::Result<()> 
         return apply_service(directory, &running, &backup, &ready);
     }
     if let Err(error) = move_image(&running, &backup) {
-        eprintln!(
+        crate::log_error!(
             "Server update could not move the executable; restarting previous version: {error}"
         );
         launch(&running, &arguments, directory)?;
@@ -144,7 +144,7 @@ pub(super) fn apply(mut args: impl Iterator<Item = OsString>) -> io::Result<()> 
         Ok::<(), io::Error>(())
     })();
     if let Err(error) = install {
-        eprintln!("Server update failed; restoring previous version: {error}");
+        crate::log_error!("Server update failed; restoring previous version: {error}");
         if running.exists() {
             fs::remove_file(&running)?;
         }

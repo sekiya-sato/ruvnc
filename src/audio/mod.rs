@@ -84,7 +84,7 @@ pub(crate) async fn transmit(
                 Ok::<(), io::Error>(())
             };
             if let Err(error) = result {
-                eprintln!("Audio capture: {error}");
+                crate::log_error!("Audio capture: {error}");
             }
         })?;
     let initialized = tokio::select! {
@@ -123,7 +123,7 @@ impl Playback {
                     loop {
                         tokio::select! {
                             _ = stop.wait_for(|value| *value) => break,
-                            result = receive(&peer) => if let Err(error) = result { eprintln!("Audio playback: {error}"); },
+                            result = receive(&peer) => if let Err(error) = result { crate::log_error!("Audio playback: {error}"); },
                         }
                         tokio::select! {
                             _ = stop.wait_for(|value| *value) => break,
@@ -131,7 +131,7 @@ impl Playback {
                         }
                     }
                 }),
-                Err(error) => eprintln!("Audio playback: {error}"),
+                Err(error) => crate::log_error!("Audio playback: {error}"),
             }
         })?;
         Ok(Self {

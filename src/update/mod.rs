@@ -220,7 +220,7 @@ pub(crate) async fn receive(
         let result = crate::service::submit_update(&bundle.version, &bundle.signature, &bundle.exe)
             .unwrap_or_else(|| windows::stage(&bundle.exe, Some(&password.restart_value())));
         if let Err(error) = result {
-            eprintln!("Server update: {error}");
+            crate::log_error!("Server update: {error}");
             return status(stream, 4).await;
         }
         // Once the helper is ready, restart even if the viewer drops the acknowledgment.

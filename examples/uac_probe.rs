@@ -57,7 +57,7 @@ mod probe {
                 RemoteDesktop::WTSGetActiveConsoleSessionId,
                 Services::*,
                 StationsAndDesktops::{
-                    CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_ACCESS_FLAGS, GetThreadDesktop,
+                    CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetThreadDesktop,
                     GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
                 },
                 Threading::{
@@ -193,7 +193,9 @@ mod probe {
             OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CREATE_SERVICE)
         } {
             Ok(handle) => Sc(handle),
-            Err(_) => return Err("管理者として実行してください (サービス登録の権限がありません)".into()),
+            Err(_) => {
+                return Err("管理者として実行してください (サービス登録の権限がありません)".into());
+            }
         };
         let password = match password {
             Some(value) => value,
@@ -227,7 +229,10 @@ mod probe {
         if !status.success() {
             return Err("could not protect the private directory".into());
         }
-        fs::write(private.join("config"), format!("{listen}\n{port}\n{password}\n"))?;
+        fs::write(
+            private.join("config"),
+            format!("{listen}\n{port}\n{password}\n"),
+        )?;
         let _ = fs::remove_file(private.join("probe.log"));
 
         let command = wide(format!("\"{}\" service", exe.display()));
@@ -285,10 +290,11 @@ mod probe {
     }
 
     fn remove_service() -> io::Result<()> {
-        let manager = Sc(
-            unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
-                .map_err(io::Error::other)?,
-        );
+        let manager =
+            Sc(
+                unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+                    .map_err(io::Error::other)?,
+            );
         let Ok(service) = (unsafe {
             OpenServiceW(
                 manager.0,
@@ -392,7 +398,8 @@ mod probe {
             }
             let session = unsafe { WTSGetActiveConsoleSessionId() };
             if helper.as_ref().is_some_and(|h| {
-                h.session != session || unsafe { WaitForSingleObject(h.process.0, 0) } == WAIT_OBJECT_0
+                h.session != session
+                    || unsafe { WaitForSingleObject(h.process.0, 0) } == WAIT_OBJECT_0
             }) {
                 log("service: 補助プロセスを再起動");
                 helper = None;
@@ -400,7 +407,9 @@ mod probe {
             if helper.is_none() && session != u32::MAX && Instant::now() >= next_start {
                 match launch_helper(session) {
                     Ok(value) => {
-                        log(format!("service: 補助プロセスをセッション {session} に起動"));
+                        log(format!(
+                            "service: 補助プロセスをセッション {session} に起動"
+                        ));
                         helper = Some(value);
                     }
                     Err(error) => log(format!("service: 補助プロセス起動失敗: {error}")),
@@ -490,7 +499,8 @@ mod probe {
         let config = read_config()?;
         ruvnc::platform::windows::enable_per_monitor_dpi();
         let password = Arc::new(ruvnc::rfb::Password::new(config.password.as_bytes())?);
-        let listener = TcpListener::bind((config.listen.parse::<std::net::IpAddr>()?, config.port))?;
+        let listener =
+            TcpListener::bind((config.listen.parse::<std::net::IpAddr>()?, config.port))?;
         log(format!(
             "helper: SYSTEM 補助プロセス待受 {} (入力デスクトップ {})",
             listener.local_addr()?,
@@ -545,7 +555,11 @@ mod probe {
     fn follow_input_desktop() -> Option<String> {
         // GENERIC_ALL 相当。SYSTEM なら Winlogon デスクトップも開ける。
         let input = unsafe {
-            OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(0x1000_0000))
+            OpenInputDesktop(
+                DESKTOP_CONTROL_FLAGS(0),
+                false,
+                DESKTOP_ACCESS_FLAGS(0x1000_0000),
+            )
         }
         .ok()?;
         let Some(name) = desktop_name(input) else {
@@ -614,7 +628,10 @@ mod probe {
             }
             self.next_check = now + Duration::from_millis(100);
             if let Some(name) = follow_input_desktop() {
-                log(format!("helper: 入力デスクトップ {} -> {name}、描画を停止して取得を開き直します", self.desktop));
+                log(format!(
+                    "helper: 入力デスクトップ {} -> {name}、描画を停止して取得を開き直します",
+                    self.desktop
+                ));
                 self.desktop = name;
                 self.pause();
             }

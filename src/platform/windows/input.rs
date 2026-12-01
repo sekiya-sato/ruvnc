@@ -86,10 +86,10 @@ impl Injector {
         {
             if self.allow_sas {
                 if let Err(error) = send_sas() {
-                    eprintln!("Ctrl+Alt+Del: {error}");
+                    crate::log_error!("Ctrl+Alt+Del: {error}");
                 }
             } else {
-                eprintln!("Ctrl+Alt+Del requires a server with Windows SAS support");
+                crate::log_error!("Ctrl+Alt+Del requires a server with Windows SAS support");
             }
             return Ok(());
         }

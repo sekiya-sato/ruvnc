@@ -85,7 +85,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let keysym = u32::from_str_radix(sym.trim_start_matches("0x"), 16)?;
                     input.send(Input::Key { keysym, down: true })?;
                     thread::sleep(Duration::from_millis(60));
-                    input.send(Input::Key { keysym, down: false })?;
+                    input.send(Input::Key {
+                        keysym,
+                        down: false,
+                    })?;
                     println!("key {sym}");
                 }
                 ["quit"] => {

@@ -23,6 +23,7 @@ use windows::Win32::{
 };
 
 use super::Capture;
+use super::capture::{is_desktop_access_lost, output_size};
 use crate::rfb::{CursorShape, Damage, Desktop, Input};
 
 const GENERIC_ALL: u32 = 0x1000_0000;
@@ -81,7 +82,7 @@ fn follow_input_desktop() -> Option<String> {
     }
     let name = name.unwrap();
     if let Err(error) = unsafe { SetThreadDesktop(input) } {
-        eprintln!("UAC: SetThreadDesktop({name}): {error}");
+        crate::log_error!("UAC: SetThreadDesktop({name}): {error}");
         let _ = unsafe { CloseDesktop(input) };
         return None;
     }
@@ -113,14 +114,27 @@ impl SecureCapture {
     pub fn open(view_only: bool, allow_sas: bool, display: Option<u32>) -> io::Result<Self> {
         follow_input_desktop();
         let desktop = thread_desktop_name().unwrap_or_else(|| "Default".into());
-        let capture = Capture::open(view_only, allow_sas, display)?;
+        let (capture, size, frozen) = match Capture::open(view_only, allow_sas, display) {
+            Ok(capture) => {
+                let size = capture.size();
+                (Some(capture), size, Vec::new())
+            }
+            // 接続開始時に UAC やロック画面で取得できない場合も、接続を切らずに黒画面で復帰を待つ。
+            Err(error) if is_desktop_access_lost(&error) => {
+                let size = output_size(display)?;
+                crate::log_error!("UAC: capture unavailable on {desktop}: {error}; waiting");
+                let black = vec![0; usize::from(size.0) * usize::from(size.1)];
+                (None, size, black)
+            }
+            Err(error) => return Err(error),
+        };
         Ok(Self {
-            size: capture.size(),
-            capture: Some(capture),
+            size,
+            capture,
             view_only,
             allow_sas,
             display,
-            frozen: Vec::new(),
+            frozen,
             cursor: None,
             next_check: Instant::now() + CHECK_INTERVAL,
             next_open: Instant::now(),
@@ -135,7 +149,10 @@ impl SecureCapture {
         }
         self.next_check = now + CHECK_INTERVAL;
         if let Some(name) = follow_input_desktop() {
-            eprintln!("UAC: input desktop {} -> {name}; pausing capture", self.desktop);
+            crate::log_error!(
+                "UAC: input desktop {} -> {name}; pausing capture",
+                self.desktop
+            );
             self.desktop = name;
             self.pause(now);
         }
@@ -196,7 +213,7 @@ impl Desktop for SecureCapture {
             }
             match Capture::open(self.view_only, self.allow_sas, self.display) {
                 Ok(capture) if capture.size() == self.size => {
-                    eprintln!("UAC: capture resumed on {}", self.desktop);
+                    crate::log_error!("UAC: capture resumed on {}", self.desktop);
                     self.capture = Some(capture);
                 }
                 Ok(_) => return Err(io::Error::other("the desktop size changed")),
@@ -209,7 +226,7 @@ impl Desktop for SecureCapture {
         match self.capture.as_mut().unwrap().refresh() {
             Ok(changed) => Ok(changed),
             Err(error) => {
-                eprintln!("UAC: capture error on {}: {error}; reopening", self.desktop);
+                crate::log_error!("UAC: capture error on {}: {error}; reopening", self.desktop);
                 self.pause(Instant::now() + Duration::from_millis(100));
                 Ok(false)
             }
@@ -222,7 +239,7 @@ impl Desktop for SecureCapture {
             && let Err(error) = capture.input(event)
         {
             // 切り替え直後の拒否では接続を切らない。
-            eprintln!("UAC: input rejected on {}: {error}", self.desktop);
+            crate::log_error!("UAC: input rejected on {}: {error}", self.desktop);
         }
         Ok(())
     }

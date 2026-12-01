@@ -5,8 +5,8 @@ mod input;
 mod secure;
 pub mod viewer;
 pub use capture::Capture;
-pub use secure::SecureCapture;
 pub use file_dialog::Transfer;
+pub use secure::SecureCapture;
 
 pub fn enable_per_monitor_dpi() {
     use windows::Win32::UI::HiDpi::{

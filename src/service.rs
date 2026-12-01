@@ -368,10 +368,12 @@ fn service_log(parent: &Path, message: &str) {
     if let Ok(mut file) = open_log(parent)
         && file.metadata().is_ok_and(|meta| meta.len() < MAX_LOG)
     {
-        let seconds = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs());
-        let _ = writeln!(file, "[service {seconds}] {message}");
+        let _ = writeln!(
+            file,
+            "{} [service pid {}] {message}",
+            crate::log::timestamp(),
+            std::process::id()
+        );
     }
 }
 
@@ -382,7 +384,10 @@ fn supervise(attempt: Option<&str>) -> io::Result<()> {
     if fs::metadata(&log).is_ok_and(|meta| meta.len() >= MAX_LOG) {
         let _ = fs::remove_file(&log);
     }
-    service_log(parent, concat!("ruVNC ", env!("CARGO_PKG_VERSION"), " service started"));
+    service_log(
+        parent,
+        concat!("ruVNC ", env!("CARGO_PKG_VERSION"), " service started"),
+    );
     let config = fs::read_to_string(parent.join(PRIVATE).join(CONFIG))?;
     let cwd = config
         .lines()
@@ -395,7 +400,10 @@ fn supervise(attempt: Option<&str>) -> io::Result<()> {
         .then(|| crate::update::Policy::read(&pin))
         .transpose()?;
     // --uac 付きで登録したときだけ、ワーカーを SYSTEM トークンで起動し UAC 画面を扱わせる。
-    let secure = config.lines().skip(1).any(|line| line == "--secure-desktop");
+    let secure = config
+        .lines()
+        .skip(1)
+        .any(|line| line == "--secure-desktop");
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
@@ -421,7 +429,11 @@ fn supervise(attempt: Option<&str>) -> io::Result<()> {
                         parent,
                         &format!(
                             "worker started in session {session} as {}",
-                            if secure { "SYSTEM (--uac)" } else { "the console user" }
+                            if secure {
+                                "SYSTEM (--uac)"
+                            } else {
+                                "the console user"
+                            }
                         ),
                     );
                     Some(started)

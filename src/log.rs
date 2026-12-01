@@ -1,0 +1,81 @@
+//! サーバーのログ出力。各行の先頭に現地時刻 (ミリ秒まで) を付ける。
+//!
+//! サービスではワーカーの標準出力・標準エラーが `service.log` に、UAC 補助プロセスでは
+//! `uac.log` に書かれるため、ここで付けた時刻がそのままログに残る。
+
+/// `2026-12-02 08:48:33.123` 形式の現地時刻。
+#[cfg(windows)]
+pub fn timestamp() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+    )
+}
+
+/// Windows 以外では UTC (末尾に `Z`) を使う。
+#[cfg(not(windows))]
+pub fn timestamp() -> String {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let seconds = elapsed.as_secs();
+    let (days, rest) = ((seconds / 86_400) as i64, seconds % 86_400);
+    // Howard Hinnant の civil_from_days。
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}.{:03}Z",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60,
+        elapsed.subsec_millis()
+    )
+}
+
+/// 時刻付きで標準出力に書く。
+#[macro_export]
+macro_rules! log_info {
+    ($($arg:tt)*) => {
+        println!("{} {}", $crate::log::timestamp(), format_args!($($arg)*))
+    };
+}
+
+/// 時刻付きで標準エラーに書く。
+#[macro_export]
+macro_rules! log_error {
+    ($($arg:tt)*) => {
+        eprintln!("{} {}", $crate::log::timestamp(), format_args!($($arg)*))
+    };
+}
+
+/// 接続 1 本の識別表示 `接続元 -> 自分側`。
+pub fn endpoints(peer: std::net::SocketAddr, local: Option<std::net::SocketAddr>) -> String {
+    match local {
+        Some(local) => format!("{peer} -> {local}"),
+        None => peer.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn timestamp_has_date_time_and_milliseconds() {
+        let value = super::timestamp();
+        let bytes = value.as_bytes();
+        assert!(value.len() >= 23, "{value}");
+        assert_eq!(bytes[4], b'-');
+        assert_eq!(bytes[7], b'-');
+        assert_eq!(bytes[10], b' ');
+        assert_eq!(bytes[13], b':');
+        assert_eq!(bytes[16], b':');
+        assert_eq!(bytes[19], b'.');
+    }
+}

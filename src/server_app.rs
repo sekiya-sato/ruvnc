@@ -217,7 +217,7 @@ pub fn run(
 
     let listener = TcpListener::bind((address, port))?;
     ruvnc::update::mark_ready()?;
-    println!(
+    ruvnc::log_info!(
         "RFB {} listening on {}",
         if test_pattern {
             "test screen"
@@ -232,15 +232,19 @@ pub fn run(
     for connection in listener.incoming() {
         let stream = connection?;
         let peer = stream.peer_addr()?;
+        let who = ruvnc::log::endpoints(peer, stream.local_addr().ok());
         let Ok(slot) = slots.clone().try_acquire_owned() else {
+            ruvnc::log_error!("{who}: rejected (too many connections)");
             continue;
         };
+        ruvnc::log_info!("{who}: screen connected (RFB without TLS)");
         let desktop = desktop.clone();
         let password = password.clone();
         std::thread::Builder::new()
             .name("ruvnc-rfb".into())
             .spawn(move || {
                 let _slot = slot;
+                let started = std::time::Instant::now();
                 let mut first = true;
                 let result = ruvnc::rfb::serve(
                     stream,
@@ -248,18 +252,25 @@ pub fn run(
                     || desktop.connect(),
                     || {
                         if first {
-                            println!("{peer}: sent first framebuffer");
+                            ruvnc::log_info!("{who}: sent first framebuffer");
                             first = false;
                         }
                     },
                 );
-                if let Err(error) = result
-                    && !matches!(
-                        error.kind(),
-                        io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
-                    )
-                {
-                    eprintln!("{peer}: {error}");
+                let elapsed = started.elapsed().as_secs_f64();
+                match result {
+                    Ok(()) => ruvnc::log_info!("{who}: screen closed ({elapsed:.1}s)"),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
+                        ) =>
+                    {
+                        ruvnc::log_info!("{who}: screen closed by peer ({elapsed:.1}s)")
+                    }
+                    Err(error) => {
+                        ruvnc::log_error!("{who}: screen failed ({elapsed:.1}s): {error}")
+                    }
                 }
             })?;
     }

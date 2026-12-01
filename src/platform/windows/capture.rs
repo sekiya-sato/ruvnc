@@ -23,6 +23,24 @@ fn desktop_access_lost(error: &windows::core::Error) -> bool {
     matches!(error.code(), DXGI_ERROR_ACCESS_LOST | E_ACCESSDENIED)
 }
 
+/// UAC、ロック画面、画面の切り替え中など、一時的に画面を取得できないエラーか。
+pub(super) fn is_desktop_access_lost(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<windows::core::Error>())
+        .is_some_and(desktop_access_lost)
+}
+
+/// 画面を複製せずに、取得対象の画面サイズだけを返す。
+pub(super) fn output_size(display: Option<u32>) -> io::Result<(u16, u16)> {
+    let (_, _, desc) = select_output(display)?;
+    let bounds = desc.DesktopCoordinates;
+    let width = u16::try_from(bounds.right - bounds.left).map_err(io::Error::other)?;
+    let height = u16::try_from(bounds.bottom - bounds.top).map_err(io::Error::other)?;
+    framebuffer_area(width, height)?;
+    Ok((width, height))
+}
+
 pub struct Capture {
     context: ID3D11DeviceContext,
     duplication: Option<IDXGIOutputDuplication>,
@@ -248,12 +266,7 @@ impl Capture {
                 *self = new;
                 Ok(false)
             }
-            Err(error)
-                if error
-                    .get_ref()
-                    .and_then(|source| source.downcast_ref::<windows::core::Error>())
-                    .is_some_and(desktop_access_lost) =>
-            {
+            Err(error) if is_desktop_access_lost(&error) => {
                 // UAC and the lock screen can temporarily make the output inaccessible.
                 // Keep the RFB request pending and retry at a lower rate.
                 *started = now;
