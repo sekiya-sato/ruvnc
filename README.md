@@ -17,6 +17,16 @@ cargo test --locked
 .\target\release\ruvnc.exe --version
 ```
 
+### ローカルリリース
+
+`Cargo.toml` の `version` を上げて `cargo update -p ruvnc --offline` で `Cargo.lock` を更新し、コミットしてから実行します。
+
+```powershell
+.\scripts\release-local.ps1
+```
+
+テスト、リリースビルド、版番号の確認、`data\update-private.pk8` による更新署名と検証を行います。その後、`ruvnc.exe`、`ruvnc.exe.sig`、`update-public.bin` を `target\release-deploy` にコピーします。既存の EXE は `ruvnc.exe.prev` に退避し、`ruvnc.json` と証明書には触れません。`target\deploy-service-5901` の `client` と `server` の EXE も更新します。配布先は `-Destination` または環境変数 `RUVNC_RELEASE_DESTINATION` で変えられます。`-SkipTests`、`-AllowDirty`、`-NoDeployFolder` で各手順を省略できます。配布先の `ruvnc.exe` が起動中の場合は、終了するよう表示して中止します。
+
 ## JSON 設定ファイル
 
 EXE と同じフォルダーに UTF-8 の `ruvnc.json` を置くと、`client` と `server` が該当する設定を読み込みます。引数なしで EXE を起動すると `client` があれば接続し、`server` だけならサーバーを起動します。両方あればクライアントが優先です。どちらの設定もなければ使い方を表示します。明示した `client`、`server` や起動オプションは JSON より優先されます。設定ファイル内の相対パスは EXE のフォルダーが基準です。CLI で渡す相対パスは実行時の作業フォルダーが基準です。項目を省略すると既定値が適用され、未定義の項目や型の違いがある場合は行・列を表示して終了します。
