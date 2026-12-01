@@ -1,0 +1,229 @@
+//! 入力デスクトップ (Default / UAC の Winlogon) に追従する画面取得。
+//!
+//! LocalSystem の補助プロセスからのみ Winlogon デスクトップを開ける。デスクトップが切り替わったら
+//! 画面取得を止めて最後の画面を保持し、切り替え先で取得を開き直してから全画面を再描画する。
+//! 取得できない間も接続は維持し、静止画のまま復帰を待つ。
+
+use std::{
+    cell::RefCell,
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use windows::Win32::{
+    Foundation::HANDLE,
+    System::{
+        StationsAndDesktops::{
+            CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetThreadDesktop,
+            GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
+        },
+        Threading::GetCurrentThreadId,
+    },
+};
+
+use super::Capture;
+use crate::rfb::{CursorShape, Damage, Desktop, Input};
+
+const GENERIC_ALL: u32 = 0x1000_0000;
+const CHECK_INTERVAL: Duration = Duration::from_millis(100);
+const RETRY_INTERVAL: Duration = Duration::from_millis(250);
+
+struct ThreadDesktop {
+    handle: HDESK,
+    name: String,
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<ThreadDesktop>> = const { RefCell::new(None) };
+}
+
+fn desktop_name(desktop: HDESK) -> Option<String> {
+    let mut buffer = [0u16; 128];
+    unsafe {
+        GetUserObjectInformationW(
+            HANDLE(desktop.0),
+            UOI_NAME,
+            Some(buffer.as_mut_ptr().cast()),
+            (buffer.len() * 2) as u32,
+            None,
+        )
+    }
+    .ok()?;
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..len]))
+}
+
+fn thread_desktop_name() -> Option<String> {
+    CURRENT
+        .with(|current| current.borrow().as_ref().map(|d| d.name.clone()))
+        .or_else(|| {
+            unsafe { GetThreadDesktop(GetCurrentThreadId()) }
+                .ok()
+                .and_then(desktop_name)
+        })
+}
+
+/// 呼び出しスレッドを現在の入力デスクトップへ移す。切り替えたときは新しい名前を返す。
+fn follow_input_desktop() -> Option<String> {
+    let input = unsafe {
+        OpenInputDesktop(
+            DESKTOP_CONTROL_FLAGS(0),
+            false,
+            DESKTOP_ACCESS_FLAGS(GENERIC_ALL),
+        )
+    }
+    .ok()?;
+    let name = desktop_name(input);
+    if name.is_none() || name == thread_desktop_name() {
+        let _ = unsafe { CloseDesktop(input) };
+        return None;
+    }
+    let name = name.unwrap();
+    if let Err(error) = unsafe { SetThreadDesktop(input) } {
+        eprintln!("UAC: SetThreadDesktop({name}): {error}");
+        let _ = unsafe { CloseDesktop(input) };
+        return None;
+    }
+    CURRENT.with(|current| {
+        if let Some(old) = current.borrow_mut().replace(ThreadDesktop {
+            handle: input,
+            name: name.clone(),
+        }) {
+            let _ = unsafe { CloseDesktop(old.handle) };
+        }
+    });
+    Some(name)
+}
+
+pub struct SecureCapture {
+    capture: Option<Capture>,
+    view_only: bool,
+    allow_sas: bool,
+    display: Option<u32>,
+    size: (u16, u16),
+    frozen: Vec<u32>,
+    cursor: Option<Arc<CursorShape>>,
+    next_check: Instant,
+    next_open: Instant,
+    desktop: String,
+}
+
+impl SecureCapture {
+    pub fn open(view_only: bool, allow_sas: bool, display: Option<u32>) -> io::Result<Self> {
+        follow_input_desktop();
+        let desktop = thread_desktop_name().unwrap_or_else(|| "Default".into());
+        let capture = Capture::open(view_only, allow_sas, display)?;
+        Ok(Self {
+            size: capture.size(),
+            capture: Some(capture),
+            view_only,
+            allow_sas,
+            display,
+            frozen: Vec::new(),
+            cursor: None,
+            next_check: Instant::now() + CHECK_INTERVAL,
+            next_open: Instant::now(),
+            desktop,
+        })
+    }
+
+    fn check_desktop(&mut self) {
+        let now = Instant::now();
+        if now < self.next_check {
+            return;
+        }
+        self.next_check = now + CHECK_INTERVAL;
+        if let Some(name) = follow_input_desktop() {
+            eprintln!("UAC: input desktop {} -> {name}; pausing capture", self.desktop);
+            self.desktop = name;
+            self.pause(now);
+        }
+    }
+
+    fn pause(&mut self, resume_at: Instant) {
+        if let Some(capture) = self.capture.take() {
+            if !capture.pixels().is_empty() {
+                self.frozen = capture.pixels().to_vec();
+            }
+            if let Some(cursor) = capture.cursor() {
+                self.cursor = Some(cursor.clone());
+            }
+        }
+        self.next_open = resume_at;
+    }
+}
+
+impl Desktop for SecureCapture {
+    fn release_input(&mut self) {
+        if let Some(capture) = &mut self.capture {
+            capture.release_input();
+        }
+    }
+
+    fn size(&self) -> (u16, u16) {
+        self.size
+    }
+
+    fn name(&self) -> &str {
+        concat!("ruVNC Desktop ", env!("CARGO_PKG_VERSION"))
+    }
+
+    fn pixels(&self) -> &[u32] {
+        match &self.capture {
+            Some(capture) if !capture.pixels().is_empty() => capture.pixels(),
+            _ => &self.frozen,
+        }
+    }
+
+    fn damage(&self) -> Option<&Damage> {
+        self.capture.as_ref().and_then(Capture::damage)
+    }
+
+    fn cursor(&self) -> Option<&Arc<CursorShape>> {
+        self.capture
+            .as_ref()
+            .and_then(Capture::cursor)
+            .or(self.cursor.as_ref())
+    }
+
+    fn refresh(&mut self) -> io::Result<bool> {
+        self.check_desktop();
+        if self.capture.is_none() {
+            let now = Instant::now();
+            if now < self.next_open {
+                return Ok(false);
+            }
+            match Capture::open(self.view_only, self.allow_sas, self.display) {
+                Ok(capture) if capture.size() == self.size => {
+                    eprintln!("UAC: capture resumed on {}", self.desktop);
+                    self.capture = Some(capture);
+                }
+                Ok(_) => return Err(io::Error::other("the desktop size changed")),
+                Err(_) => {
+                    self.next_open = now + RETRY_INTERVAL;
+                    return Ok(false);
+                }
+            }
+        }
+        match self.capture.as_mut().unwrap().refresh() {
+            Ok(changed) => Ok(changed),
+            Err(error) => {
+                eprintln!("UAC: capture error on {}: {error}; reopening", self.desktop);
+                self.pause(Instant::now() + Duration::from_millis(100));
+                Ok(false)
+            }
+        }
+    }
+
+    fn input(&mut self, event: Input) -> io::Result<()> {
+        self.check_desktop();
+        if let Some(capture) = &mut self.capture
+            && let Err(error) = capture.input(event)
+        {
+            // 切り替え直後の拒否では接続を切らない。
+            eprintln!("UAC: input rejected on {}: {error}", self.desktop);
+        }
+        Ok(())
+    }
+}

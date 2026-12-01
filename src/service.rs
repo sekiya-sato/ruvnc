@@ -365,6 +365,8 @@ fn supervise(attempt: Option<&str>) -> io::Result<()> {
         .is_file()
         .then(|| crate::update::Policy::read(&pin))
         .transpose()?;
+    // --uac 付きで登録したときだけ、ワーカーを SYSTEM トークンで起動し UAC 画面を扱わせる。
+    let secure = config.lines().skip(1).any(|line| line == "--secure-desktop");
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
@@ -378,7 +380,7 @@ fn supervise(attempt: Option<&str>) -> io::Result<()> {
             worker = None;
         }
         if worker.is_none() && session != u32::MAX && Instant::now() >= next_start {
-            worker = launch_worker(&exe, Path::new(cwd), session, port).ok();
+            worker = launch_worker(&exe, Path::new(cwd), session, port, secure).ok();
             next_start = Instant::now() + Duration::from_secs(2);
         }
         if let Some(worker) = &worker
@@ -401,10 +403,20 @@ fn supervise(attempt: Option<&str>) -> io::Result<()> {
     Ok(())
 }
 
-fn launch_worker(exe: &Path, cwd: &Path, session: u32, port: u16) -> io::Result<Worker> {
-    let mut user = HANDLE::default();
-    unsafe { WTSQueryUserToken(session, &mut user) }.map_err(other)?;
-    let user = Handle(user);
+fn launch_worker(
+    exe: &Path,
+    cwd: &Path,
+    session: u32,
+    port: u16,
+    secure: bool,
+) -> io::Result<Worker> {
+    let user = if secure {
+        Handle(crate::uac::system_token(session)?)
+    } else {
+        let mut user = HANDLE::default();
+        unsafe { WTSQueryUserToken(session, &mut user) }.map_err(other)?;
+        Handle(user)
+    };
     let mut token = [0u8; 32];
     getrandom::fill(&mut token).map_err(io::Error::other)?;
     let secret: String = token.iter().map(|byte| format!("{byte:02x}")).collect();

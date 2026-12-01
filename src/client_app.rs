@@ -351,7 +351,7 @@ fn window(
     struct Frame {
         width: u16,
         height: u16,
-        pixels: Vec<u32>,
+        pixels: Arc<Vec<u32>>,
         cursor: Option<Arc<CursorShape>>,
         sequence: u64,
         encodings: [u64; 6],
@@ -361,17 +361,18 @@ fn window(
     let mut current = Frame {
         width: client.width,
         height: client.height,
-        pixels,
+        pixels: Arc::new(pixels),
         cursor: client.cursor(),
         sequence: 0,
         encodings: client.encoding_counts(),
         encoding: client.image_encoding(),
     };
     enable_per_monitor_dpi();
+    // Open a provisional window so the monitor and menu can be measured.
     let mut window = Window::new(
         &versions,
-        usize::from(current.width).min(1280),
-        usize::from(current.height).min(720),
+        usize::from(current.width).min(800),
+        usize::from(current.height).min(600),
         WindowOptions {
             resize: true,
             scale_mode: ScaleMode::AspectRatioStretch,
@@ -390,7 +391,7 @@ fn window(
     let traffic = client.traffic();
     let mut cursor = RemoteCursor::install(&window)?;
     cursor.show(current.cursor.clone())?;
-    fit_to_work_area(&window)?;
+    fit_to_work_area(&window, current.width, current.height)?;
     window.set_target_fps(60);
     sync_framebuffer_viewport(&window);
     window.update_with_buffer(
@@ -414,13 +415,14 @@ fn window(
                     let mut pixels = next
                         .take()
                         .and_then(Result::ok)
-                        .map_or_else(Vec::new, |frame| frame.pixels);
+                        .and_then(|frame| Arc::try_unwrap(frame.pixels).ok())
+                        .unwrap_or_default();
                     pixels.clear();
                     pixels.extend_from_slice(image);
                     *next = Some(Ok(Frame {
                         width: client.width,
                         height: client.height,
-                        pixels,
+                        pixels: Arc::new(pixels),
                         cursor: client.cursor(),
                         sequence,
                         encodings: client.encoding_counts(),
@@ -446,32 +448,40 @@ fn window(
     let mut speed = 0.0;
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let (mut start, mut presented, mut last_sequence) = (Instant::now(), 0_u64, 0_u64);
+        let mut last_viewport = None;
         while window.is_open() {
-            sync_framebuffer_viewport(&window);
-            let next = pending.lock().unwrap().take();
-            if let Some(next) = next {
-                let image = match next {
-                    Ok(image) => image,
-                    Err(error) if updating.is_some() => {
-                        connection_error = Some(error);
-                        continue;
-                    }
-                    Err(error) => return Err(error.into()),
-                };
+            let next = match pending.lock().unwrap().take() {
+                Some(Ok(image)) => Some(image),
+                Some(Err(error)) if updating.is_some() => {
+                    connection_error = Some(error);
+                    None
+                }
+                Some(Err(error)) => return Err(error.into()),
+                None => None,
+            };
+            if let Some(image) = &next {
                 if (image.width, image.height) != (current.width, current.height) {
                     controls.resize(&remote, image.width, image.height);
                 }
                 cursor.show(image.cursor.clone())?;
+            }
+            let frame = next.as_ref().unwrap_or(&current);
+            let viewport = controls.update_viewport(&frame.pixels)?;
+            sync_framebuffer_viewport(&window);
+            if next.is_some() || viewport != last_viewport {
                 window.update_with_buffer(
-                    &image.pixels,
-                    usize::from(image.width),
-                    usize::from(image.height),
+                    &frame.pixels,
+                    usize::from(frame.width),
+                    usize::from(frame.height),
                 )?;
-                current = image; // Retain the old painting buffer until minifb switches to the new one.
+                last_viewport = viewport;
                 presented += 1;
                 sample_draws += 1;
             } else {
                 window.update();
+            }
+            if let Some(image) = next {
+                current = image;
             }
             let (sent, received) = traffic.bytes();
             let elapsed = sample.elapsed().as_secs_f64();

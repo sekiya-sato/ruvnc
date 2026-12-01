@@ -21,6 +21,8 @@ pub fn run(
     let mut file_transfer = config.enable_file_transfer;
     let mut audio_port = config.audio_port;
     let mut update_key = config.update_key;
+    let mut uac = false;
+    let mut secure_desktop = false;
 
     while let Some(argument) = args.next() {
         match argument.as_str() {
@@ -57,11 +59,14 @@ pub fn run(
             "--no-test-pattern" => test_pattern = false,
             "--service" => service = true,
             "--service-uninstall" => service_uninstall = true,
+            "--uac" => uac = true,
+            // 内部用: LocalSystem の補助プロセスが入力デスクトップに追従する。
+            "--secure-desktop" => secure_desktop = true,
             "--allow-sas" => allow_sas = true,
             "--no-sas" => allow_sas = false,
             "-h" | "--help" => {
                 println!(
-                    "ruvnc server [--listen IP] [--port PORT] [--display NUMBER] [--password PASSWORD] [--view-only] [--test-pattern] [--allow-sas] [--service | --service-uninstall]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE --allow-client CERT [--enable-audio [--audio-port PORT]] [--update-key FILE] [--enable-file-transfer]\nShares the Windows primary display via DXGI. Defaults: 127.0.0.1:5900."
+                    "ruvnc server [--listen IP] [--port PORT] [--display NUMBER] [--password PASSWORD] [--view-only] [--test-pattern] [--allow-sas] [--uac] [--service | --service-uninstall]\n--uac: run from an administrator console so the viewer can answer UAC prompts (with --service: the installed service does)\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE --allow-client CERT [--enable-audio [--audio-port PORT]] [--update-key FILE] [--enable-file-transfer]\nShares the Windows primary display via DXGI. Defaults: 127.0.0.1:5900."
                 );
                 return Ok(());
             }
@@ -82,6 +87,16 @@ pub fn run(
     }
     if port == 0 {
         return Err("port must be between 1 and 65535".into());
+    }
+    if (uac || secure_desktop) && test_pattern {
+        return Err("--uac requires a live desktop".into());
+    }
+    if (uac || secure_desktop) && file_transfer {
+        // SYSTEM の補助プロセスでファイル保存ダイアログを開くと、利用者が SYSTEM 権限で書き込めてしまう。
+        return Err("--uac cannot be combined with --enable-file-transfer".into());
+    }
+    if uac && !service && update_key.is_some() {
+        return Err("--uac without --service does not support remote updates".into());
     }
     if allow_sas && (test_pattern || view_only) {
         return Err("--allow-sas requires an interactive desktop session".into());
@@ -107,9 +122,20 @@ pub fn run(
         None => rpassword::prompt_password("VNC password: ")?,
     };
     let vnc_password = ruvnc::rfb::Password::new(password.as_bytes())?;
-    if service {
+    if service || uac {
         #[cfg(windows)]
         {
+            // サービスは実行ファイルの隣のファイルだけを、UAC 補助プロセスは絶対パスを使う。
+            let file = |path: &std::path::Path| -> io::Result<String> {
+                if service {
+                    ruvnc::service::adjacent_file(path)
+                } else {
+                    std::path::absolute(path)?
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| io::Error::other("path is not Unicode"))
+                }
+            };
             let mut options = vec![
                 "--listen".into(),
                 address.to_string(),
@@ -124,6 +150,7 @@ pub fn run(
                 (view_only, "--view-only"),
                 (test_pattern, "--test-pattern"),
                 (allow_sas, "--allow-sas"),
+                (uac || secure_desktop, "--secure-desktop"),
             ] {
                 if enabled {
                     options.push(flag.into());
@@ -142,14 +169,14 @@ pub fn run(
                 ("--update-key", update_key.as_deref()),
             ] {
                 if let Some(path) = path {
-                    options.extend([flag.into(), ruvnc::service::adjacent_file(path)?]);
+                    options.extend([flag.into(), file(path)?]);
                 }
             }
             for path in &allowed {
-                options.extend([
-                    "--allow-client".into(),
-                    ruvnc::service::adjacent_file(path)?,
-                ]);
+                options.extend(["--allow-client".into(), file(path)?]);
+            }
+            if !service {
+                return Ok(ruvnc::uac::run_console(options)?);
             }
             return Ok(ruvnc::service::install(options, update_key.as_deref())?);
         }
@@ -161,7 +188,7 @@ pub fn run(
         if test_pattern {
             Ok(ruvnc::rfb::test_desktop())
         } else {
-            open_desktop(view_only, allow_sas, display)
+            open_desktop(view_only, allow_sas, display, secure_desktop)
         }
     });
     if tls.configured() {
@@ -242,16 +269,22 @@ fn open_desktop(
     view_only: bool,
     allow_sas: bool,
     display: Option<u32>,
+    secure_desktop: bool,
 ) -> io::Result<Box<dyn ruvnc::rfb::Desktop + Send>> {
     #[cfg(windows)]
     {
+        if secure_desktop {
+            return Ok(Box::new(ruvnc::platform::windows::SecureCapture::open(
+                view_only, allow_sas, display,
+            )?));
+        }
         Ok(Box::new(ruvnc::platform::windows::Capture::open(
             view_only, allow_sas, display,
         )?))
     }
     #[cfg(not(windows))]
     {
-        let _ = (view_only, allow_sas, display);
+        let _ = (view_only, allow_sas, display, secure_desktop);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "DXGI requires Windows",

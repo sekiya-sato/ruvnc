@@ -14,4 +14,6 @@ pub mod platform;
 #[cfg(windows)]
 pub mod service;
 pub mod transfer;
+#[cfg(windows)]
+pub mod uac;
 pub mod update;

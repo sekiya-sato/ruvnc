@@ -131,6 +131,8 @@ CA 証明書、接続先の IP または DNS 名を SAN に持つサーバー証
 
 サーバーの `--display 1` や `--display 2` で、Windows が割り当てた `DISPLAY1` や `DISPLAY2` を選べます。クライアントのウィンドウは手元の任意の画面へ移動できます。
 
+接続時は、接続先の画面を縦横比を保ったまま Windows の作業領域に収めます。メニューの **原寸表示 (100%)** を選ぶと、接続先の1ピクセルを手元の1ピクセルで表示し、見切れる部分はスクロールバーで移動できます。もう一度選ぶとウィンドウに合わせて表示します。
+
 ### Windows サービスとしてインストールする
 
 サーバー PC の `%ProgramFiles%\ruVNC` に `ruvnc.exe`、`ca.pem`、`server.pem`、`server-key.pem`、`client.pem`、`update-public.bin` を配置します。起動に指定する証明書・鍵は EXE と同じフォルダーに置きます。サーバー秘密鍵の読み取りは管理者、SYSTEM、実際にサーバーを使う Windows ユーザーに限定してください。既存の手動起動サーバーを終了し、管理者 PowerShell で実行します。
@@ -150,6 +152,22 @@ Get-Service ruVNC
 ```
 
 Windows サービス登録とサービスの起動設定を削除します。EXE と証明書はフォルダーに残ります。
+
+### UAC の確認画面を接続元から操作する (`--uac`)
+
+通常のサーバーでは、接続先に UAC の確認画面が出ると画面取得と入力が拒否されます。`--uac` を付けると、RustDesk と同じ方式で LocalSystem の補助プロセスがコンソールセッションの画面取得と入力を担当します。UAC 表示中は描画をいったん止め、確認画面 (Winlogon デスクトップ) に切り替えて描画を再開します。「はい」「いいえ」のどちらでも、閉じると通常画面へ戻り、再接続は不要です。
+
+管理者の許可は次のどちらかの形で与えます。
+
+- **管理者コンソールで待ち受ける**: その画面を開いている間だけ有効です。Enter または Ctrl+C で終了すると、一時サービス `ruVNC-UAC` の登録を削除します。コンソールを閉じた場合も、補助プロセスは自動で停止します。
+
+  ```powershell
+  .\ruvnc.exe server --uac --listen 0.0.0.0 --port 5901 --tls-ca ca.pem --tls-cert server.pem --tls-key server-key.pem --allow-client client.pem
+  ```
+
+- **Windows サービスとしてインストールする**: 上記の `--service` に `--uac` を加えて登録します。サービスはワーカーを SYSTEM 権限でコンソールセッションに起動します。
+
+`--uac` は SYSTEM 権限で動作するため、`--enable-file-transfer` と併用できません。管理者コンソールでの待受は、遠隔更新 (`--update-key`) に対応していません。補助プロセスの実行ファイルと設定は `%ProgramFiles%\ruVNC-UAC` に置かれ、設定とログは SYSTEM と管理者だけが読めます。
 
 ## TLS 証明書の期限確認と更新
 

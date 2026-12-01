@@ -39,6 +39,18 @@ fn main() -> AppResult {
         #[cfg(windows)]
         Some("run-service") => Ok(ruvnc::service::dispatch()?),
         #[cfg(windows)]
+        Some("uac-service") => Ok(ruvnc::uac::dispatch()?),
+        #[cfg(windows)]
+        Some("uac-helper") => {
+            if args.next().is_some() {
+                return Err("invalid helper arguments".into());
+            }
+            server_app::run(
+                ruvnc::uac::helper_arguments()?.into_iter(),
+                config::ServerConfig::default(),
+            )
+        }
+        #[cfg(windows)]
         Some("service-worker") => {
             let port = args
                 .next()

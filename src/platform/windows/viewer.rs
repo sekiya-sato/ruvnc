@@ -1,15 +1,21 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::sync::Arc;
 
 use minifb::Window;
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, DIB_RGB_COLORS, EndPaint,
+        FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MonitorFromWindow, PAINTSTRUCT, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, SRCCOPY,
+        ScreenToClient, StretchDIBits,
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
+        Controls::{SetScrollInfo, ShowScrollBar},
+        HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, GetCapture, GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY,
             VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RWIN, VK_SCROLL, VK_TAB,
@@ -30,6 +36,7 @@ const UPDATE_COMMAND: usize = 100;
 const STATUS_COMMAND: usize = 101;
 const FILE_COMMAND: usize = 102;
 const ABOUT_COMMAND: usize = 103;
+const ORIGINAL_COMMAND: usize = 104;
 
 pub enum Command {
     Update,
@@ -65,6 +72,10 @@ pub struct Controls {
 struct State {
     width: u16,
     height: u16,
+    original: bool,
+    pan: [usize; 2],
+    viewport: Option<OriginalViewport>,
+    original_pixels: Option<Arc<Vec<u32>>>,
     scroll_lock: bool,
     keys: HashMap<(u16, u32, bool), u32>,
     buttons: u8,
@@ -73,6 +84,83 @@ struct State {
     pending: Vec<Input>,
     input_enabled: bool,
     command: Option<Command>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct OriginalViewport {
+    size: [usize; 2],
+    visible: [usize; 2],
+    margin: [usize; 2],
+    pan: [usize; 2],
+    remote: [usize; 2],
+}
+
+impl OriginalViewport {
+    fn new(size: [usize; 2], remote: [usize; 2], pan: [usize; 2]) -> Self {
+        let visible = std::array::from_fn(|i| size[i].min(remote[i]));
+        Self {
+            size,
+            visible,
+            margin: std::array::from_fn(|i| (size[i] - visible[i]) / 2),
+            pan: std::array::from_fn(|i| pan[i].min(remote[i] - visible[i])),
+            remote,
+        }
+    }
+
+    fn paint(self, hwnd: HWND, pixels: &[u32]) {
+        let [width, height] = self.remote.map(|length| length as i32);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut paint = PAINTSTRUCT::default();
+        let dc = unsafe { BeginPaint(hwnd, &mut paint) };
+        if self.visible != self.size {
+            let brush = unsafe { GetStockObject(BLACK_BRUSH) };
+            unsafe { FillRect(dc, &paint.rcPaint, HBRUSH(brush.0)) };
+        }
+        // Equal source and destination sizes preserve one physical pixel per pixel.
+        // The paint DC clips the unused portion of the remote framebuffer.
+        unsafe {
+            StretchDIBits(
+                dc,
+                self.margin[0] as i32 - self.pan[0] as i32,
+                self.margin[1] as i32 - self.pan[1] as i32,
+                width,
+                height,
+                0,
+                0,
+                width,
+                height,
+                Some(pixels.as_ptr().cast()),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+            let _ = EndPaint(hwnd, &paint);
+        }
+    }
+
+    fn remote_point(self, point: POINT, clamp: bool) -> Option<(u16, u16)> {
+        let x = point.x - self.margin[0] as i32;
+        let y = point.y - self.margin[1] as i32;
+        let [width, height] = self.visible.map(|length| length as i32);
+        if !clamp && (x < 0 || y < 0 || x >= width || y >= height) {
+            return None;
+        }
+        Some((
+            (self.pan[0] + x.clamp(0, width - 1) as usize) as u16,
+            (self.pan[1] + y.clamp(0, height - 1) as usize) as u16,
+        ))
+    }
 }
 
 pub fn choose_connection(labels: &[String]) -> io::Result<Option<usize>> {
@@ -146,10 +234,12 @@ pub fn set_application_icon(window: &Window) -> io::Result<()> {
 
 // Fit the outer window after attaching the command menu so the taskbar can never
 // overlap the initial display.
-pub fn fit_to_work_area(window: &Window) -> io::Result<()> {
+pub fn fit_to_work_area(window: &Window, width: u16, height: u16) -> io::Result<()> {
     let hwnd = HWND(window.get_window_handle());
     let mut bounds = RECT::default();
+    let mut client = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut bounds) }.map_err(io::Error::other)?;
+    unsafe { GetClientRect(hwnd, &mut client) }.map_err(io::Error::other)?;
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
@@ -159,8 +249,16 @@ pub fn fit_to_work_area(window: &Window) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let work = info.rcWork;
-    let width = (bounds.right - bounds.left).min(work.right - work.left);
-    let height = (bounds.bottom - bounds.top).min(work.bottom - work.top);
+    let work_width = work.right - work.left;
+    let work_height = work.bottom - work.top;
+    let frame_width = bounds.right - bounds.left - client.right;
+    let frame_height = bounds.bottom - bounds.top - client.bottom;
+    let [client_width, client_height] = fit_client_size(
+        [width, height],
+        [work_width - frame_width, work_height - frame_height],
+    );
+    let width = (client_width + frame_width).clamp(1, work_width);
+    let height = (client_height + frame_height).clamp(1, work_height);
     let left = bounds.left.clamp(work.left, work.right - width);
     let top = bounds.top.clamp(work.top, work.bottom - height);
     unsafe {
@@ -175,6 +273,17 @@ pub fn fit_to_work_area(window: &Window) -> io::Result<()> {
         )
     }
     .map_err(io::Error::other)
+}
+
+fn fit_client_size(remote: [u16; 2], available: [i32; 2]) -> [i32; 2] {
+    let [width, height] = remote.map(f64::from);
+    let scale = (f64::from(available[0]) / width)
+        .min(f64::from(available[1]) / height)
+        .clamp(0.0, 1.0);
+    [
+        (width * scale).round() as i32,
+        (height * scale).round() as i32,
+    ]
 }
 
 pub fn sync_framebuffer_viewport(window: &Window) {
@@ -216,6 +325,10 @@ impl Controls {
         let mut state = Box::new(State {
             width,
             height,
+            original: false,
+            pan: [0; 2],
+            viewport: None,
+            original_pixels: None,
             scroll_lock: unsafe { GetKeyState(i32::from(VK_SCROLL.0)) } & 1 != 0,
             keys: HashMap::new(),
             buttons: 0,
@@ -233,6 +346,7 @@ impl Controls {
                 }
             }
             unsafe {
+                AppendMenuW(menu, MF_STRING, ORIGINAL_COMMAND, w!("原寸表示 (100%)"))?;
                 if updates {
                     AppendMenuW(menu, MF_STRING, UPDATE_COMMAND, w!("サーバ更新"))?;
                 }
@@ -303,6 +417,76 @@ impl Controls {
 
     pub fn take_command(&mut self) -> Option<Command> {
         self.state.command.take()
+    }
+
+    pub fn update_viewport(
+        &mut self,
+        pixels: &Arc<Vec<u32>>,
+    ) -> io::Result<Option<OriginalViewport>> {
+        if !self.state.original && self.state.viewport.is_none() {
+            return Ok(None);
+        }
+        let hwnd = self.hwnd;
+        if unsafe { IsIconic(hwnd) }.as_bool() {
+            return Ok(None);
+        }
+        let remote = [
+            usize::from(self.state.width),
+            usize::from(self.state.height),
+        ];
+        let mut client = RECT::default();
+        unsafe { GetClientRect(hwnd, &mut client) }.map_err(io::Error::other)?;
+        let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+        let shown = [style & WS_HSCROLL.0 != 0, style & WS_VSCROLL.0 != 0];
+        let mut bars = [false; 2];
+        if self.state.original {
+            let dpi = unsafe { GetDpiForWindow(hwnd) };
+            let bar_width = unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) };
+            let bar_height = unsafe { GetSystemMetricsForDpi(SM_CYHSCROLL, dpi) };
+            let full_width = client.right + if shown[1] { bar_width } else { 0 };
+            let full_height = client.bottom + if shown[0] { bar_height } else { 0 };
+            let [width, height] = remote.map(|length| length as i32);
+            bars[0] = width > full_width || height > full_height && width > full_width - bar_width;
+            bars[1] =
+                height > full_height || width > full_width && height > full_height - bar_height;
+        }
+        let axes = [SB_HORZ, SB_VERT];
+        for i in 0..2 {
+            if shown[i] != bars[i] {
+                unsafe { ShowScrollBar(hwnd, axes[i], bars[i]) }.map_err(io::Error::other)?;
+            }
+        }
+        if shown != bars {
+            unsafe { GetClientRect(hwnd, &mut client) }.map_err(io::Error::other)?;
+        }
+        let viewport = (self.state.original && client.right > 0 && client.bottom > 0).then(|| {
+            OriginalViewport::new(
+                [client.right as usize, client.bottom as usize],
+                remote,
+                self.state.pan,
+            )
+        });
+        if let Some(viewport) = viewport {
+            self.state.pan = viewport.pan;
+            if self.state.viewport != Some(viewport) || shown != bars {
+                for i in 0..2 {
+                    if bars[i] {
+                        let info = SCROLLINFO {
+                            cbSize: size_of::<SCROLLINFO>() as u32,
+                            fMask: SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
+                            nMax: remote[i] as i32 - 1,
+                            nPage: viewport.visible[i] as u32,
+                            nPos: viewport.pan[i] as i32,
+                            ..Default::default()
+                        };
+                        unsafe { SetScrollInfo(hwnd, axes[i], &info, true) };
+                    }
+                }
+            }
+        }
+        self.state.original_pixels = viewport.map(|_| Arc::clone(pixels));
+        self.state.viewport = viewport;
+        Ok(viewport)
     }
 
     pub fn show_info(&self, title: &str, message: &str) {
@@ -420,6 +604,13 @@ impl State {
     }
 
     fn move_pointer(&mut self, window: HWND, point: POINT, clamp: bool) -> bool {
+        if let Some(viewport) = self.viewport {
+            if let Some(position) = viewport.remote_point(point, clamp) {
+                self.last_position = position;
+                return true;
+            }
+            return false;
+        }
         let mut client = RECT::default();
         if unsafe { GetClientRect(window, &mut client) }.is_err() {
             return false;
@@ -445,6 +636,45 @@ impl State {
             y.clamp(0.0, f64::from(self.height - 1)) as u16,
         );
         true
+    }
+
+    fn scroll(&mut self, hwnd: HWND, axis: usize, wparam: WPARAM) -> Option<SCROLLINFO> {
+        let mut viewport = self.viewport?;
+        let page = viewport.visible[axis] as i32;
+        let limit = (viewport.remote[axis] - viewport.visible[axis]) as i32;
+        let position = self.pan[axis] as i32;
+        let next = match SCROLLBAR_COMMAND(i32::from(wparam.0 as u16)) {
+            SB_LINEUP => position - 32,
+            SB_LINEDOWN => position + 32,
+            SB_PAGEUP => position - page,
+            SB_PAGEDOWN => position + page,
+            SB_TOP => 0,
+            SB_BOTTOM => limit,
+            SB_THUMBPOSITION => i32::from((wparam.0 >> 16) as u16),
+            SB_THUMBTRACK => {
+                let mut info = SCROLLINFO {
+                    cbSize: size_of::<SCROLLINFO>() as u32,
+                    fMask: SIF_TRACKPOS,
+                    ..Default::default()
+                };
+                unsafe { GetScrollInfo(hwnd, [SB_HORZ, SB_VERT][axis], &mut info) }.ok()?;
+                info.nTrackPos
+            }
+            _ => return None,
+        };
+        let next = next.clamp(0, limit);
+        if next == position {
+            return None;
+        }
+        self.pan[axis] = next as usize;
+        viewport.pan = self.pan;
+        self.viewport = Some(viewport);
+        Some(SCROLLINFO {
+            cbSize: size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_POS,
+            nPos: next,
+            ..Default::default()
+        })
     }
 
     fn release(&mut self) {
@@ -480,6 +710,37 @@ fn point(lparam: LPARAM) -> POINT {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{OriginalViewport, POINT, fit_client_size};
+
+    #[test]
+    fn initial_fit_uses_the_limiting_axis_and_keeps_native_size_when_possible() {
+        assert_eq!(fit_client_size([3840, 2160], [1904, 980]), [1742, 980]);
+        assert_eq!(fit_client_size([3840, 2160], [1200, 1500]), [1200, 675]);
+        assert_eq!(fit_client_size([1024, 768], [1904, 980]), [1024, 768]);
+    }
+
+    #[test]
+    fn original_viewport_maps_scrolled_pixels_and_ignores_letterboxing() {
+        let viewport = OriginalViewport::new([400, 400], [800, 300], [600, 600]);
+        assert_eq!(viewport.pan, [400, 0]);
+        assert_eq!(
+            viewport.remote_point(POINT { x: 0, y: 50 }, false),
+            Some((400, 0))
+        );
+        assert_eq!(
+            viewport.remote_point(POINT { x: 399, y: 349 }, false),
+            Some((799, 299))
+        );
+        assert_eq!(viewport.remote_point(POINT { x: 0, y: 49 }, false), None);
+        assert_eq!(
+            viewport.remote_point(POINT { x: 400, y: 350 }, true),
+            Some((799, 299))
+        );
+    }
+}
+
 unsafe extern "system" fn callback(
     hwnd: HWND,
     message: u32,
@@ -490,9 +751,34 @@ unsafe extern "system" fn callback(
 ) -> LRESULT {
     // Windows invokes this on the viewer's UI thread. The subclass is removed before State is freed.
     let state = unsafe { &mut *(reference as *mut State) };
-    if message == WM_KILLFOCUS || message == WM_ENTERMENULOOP {
+    if message == WM_PAINT {
+        if let Some((viewport, pixels)) = state.viewport.zip(state.original_pixels.clone()) {
+            viewport.paint(hwnd, &pixels);
+            return LRESULT(0);
+        }
+    } else if message == WM_KILLFOCUS || message == WM_ENTERMENULOOP {
         state.release();
+    } else if matches!(message, WM_HSCROLL | WM_VSCROLL) && lparam.0 == 0 {
+        let axis = usize::from(message == WM_VSCROLL);
+        if let Some(info) = state.scroll(hwnd, axis, wparam) {
+            unsafe {
+                SetScrollInfo(hwnd, [SB_HORZ, SB_VERT][axis], &info, true);
+                let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+            }
+        }
+        return LRESULT(0);
     } else if message == WM_COMMAND {
+        if wparam.0 & 0xffff == ORIGINAL_COMMAND {
+            state.original = !state.original;
+            state.pan = [0; 2];
+            let flags = if state.original {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            unsafe { CheckMenuItem(GetMenu(hwnd), ORIGINAL_COMMAND as u32, flags.0) };
+            return LRESULT(0);
+        }
         if let Some(command) = match wparam.0 & 0xffff {
             UPDATE_COMMAND => Some(Command::Update),
             STATUS_COMMAND => Some(Command::Status),

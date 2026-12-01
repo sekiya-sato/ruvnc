@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::{
-    Foundation::{HMODULE, RECT},
+    Foundation::{E_ACCESSDENIED, HMODULE, RECT},
     Graphics::{
         Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
         Direct3D11::*,
@@ -19,9 +19,13 @@ use crate::rfb::{
 
 use super::input::Injector;
 
+fn desktop_access_lost(error: &windows::core::Error) -> bool {
+    matches!(error.code(), DXGI_ERROR_ACCESS_LOST | E_ACCESSDENIED)
+}
+
 pub struct Capture {
     context: ID3D11DeviceContext,
-    duplication: IDXGIOutputDuplication,
+    duplication: Option<IDXGIOutputDuplication>,
     staging: ID3D11Texture2D,
     source_width: usize,
     source_height: usize,
@@ -97,7 +101,7 @@ impl Capture {
 
         Ok(Self {
             context,
-            duplication,
+            duplication: Some(duplication),
             staging: staging.ok_or_else(|| io::Error::other("missing staging texture"))?,
             source_width: usize::from(source_width),
             source_height: usize::from(source_height),
@@ -117,6 +121,12 @@ impl Capture {
                 .then(|| Injector::new(bounds, allow_sas))
                 .transpose()?,
         })
+    }
+
+    fn active_duplication(&self) -> &IDXGIOutputDuplication {
+        self.duplication
+            .as_ref()
+            .expect("active capture owns desktop duplication")
     }
 
     fn collect_damage(&self, metadata_size: u32) -> Option<Damage> {
@@ -139,10 +149,10 @@ impl Capture {
         let mut move_bytes = 0;
         let mut dirty_bytes = 0;
         unsafe {
-            self.duplication
+            self.active_duplication()
                 .GetFrameMoveRects(metadata_size, moved.as_mut_ptr(), &mut move_bytes)
                 .ok()?;
-            self.duplication
+            self.active_duplication()
                 .GetFrameDirtyRects(metadata_size, dirty.as_mut_ptr(), &mut dirty_bytes)
                 .ok()?;
         }
@@ -202,7 +212,7 @@ impl Capture {
             let mut info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
             let mut used = 0;
             let result = unsafe {
-                self.duplication.GetFramePointerShape(
+                self.active_duplication().GetFramePointerShape(
                     frame.PointerShapeBufferSize,
                     bytes.as_mut_ptr().cast(),
                     &mut used,
@@ -238,9 +248,28 @@ impl Capture {
                 *self = new;
                 Ok(false)
             }
+            Err(error)
+                if error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<windows::core::Error>())
+                    .is_some_and(desktop_access_lost) =>
+            {
+                // UAC and the lock screen can temporarily make the output inaccessible.
+                // Keep the RFB request pending and retry at a lower rate.
+                *started = now;
+                *next_try = now + Duration::from_millis(250);
+                Ok(false)
+            }
             Err(error) if now.duration_since(*started) >= Duration::from_secs(3) => Err(error),
             Err(_) => Ok(false),
         }
+    }
+
+    fn reset_duplication(&mut self) -> io::Result<bool> {
+        self.injector = None;
+        self.duplication = None;
+        self.pixels.clear();
+        self.reopen()
     }
 
     fn copy_texture(&mut self, resource: IDXGIResource) -> io::Result<()> {
@@ -394,16 +423,12 @@ impl Desktop for Capture {
         let mut frame = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
         match unsafe {
-            self.duplication
+            self.active_duplication()
                 .AcquireNextFrame(0, &mut frame, &mut resource)
         } {
             Ok(()) => (),
             Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(false),
-            Err(error) if error.code() == DXGI_ERROR_ACCESS_LOST => {
-                self.injector = None;
-                self.pixels.clear();
-                return self.reopen();
-            }
+            Err(error) if desktop_access_lost(&error) => return self.reset_duplication(),
             Err(error) => return Err(io::Error::other(error)),
         }
 
@@ -418,16 +443,17 @@ impl Desktop for Capture {
         } else {
             Ok(())
         };
-        let release = unsafe { self.duplication.ReleaseFrame() }.map_err(io::Error::other);
+        let release = unsafe { self.active_duplication().ReleaseFrame() };
         if result
             .as_ref()
             .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+            || release.as_ref().is_err_and(desktop_access_lost)
         {
-            self.injector = None;
-            self.pixels.clear();
-            return self.reopen();
+            return self.reset_duplication();
         }
-        result.and(release).map(|()| updated)
+        result
+            .and(release.map_err(io::Error::other))
+            .map(|()| updated)
     }
 
     fn input(&mut self, event: Input) -> io::Result<()> {
