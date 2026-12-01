@@ -6,23 +6,48 @@ use std::time::Duration;
 
 use ruvnc::rfb::{Client, ClientOptions};
 
-pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::error::Error>> {
-    let target = args.next().unwrap_or_else(|| "127.0.0.1".to_owned());
+pub fn run(
+    args: impl Iterator<Item = String>,
+    config: crate::config::ClientConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = args.peekable();
+    let target = if args
+        .peek()
+        .is_some_and(|arg| !arg.starts_with('-') || matches!(arg.as_str(), "--help" | "-h"))
+    {
+        args.next().unwrap()
+    } else {
+        config.target.unwrap_or_else(|| "127.0.0.1".to_owned())
+    };
     if matches!(target.as_str(), "-h" | "--help") {
         println!(
-            "ruvnc client [host[:display] | host::port] [--encoding auto|raw|zrle|tight] [--quality 0-9 | --lossless] [--stats] [--password PASSWORD] [--view-only] [--snapshot FILE.ppm]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--audio [--audio-port PORT]] [--update-signature FILE | --update-server]"
+            "ruvnc client [host[:display] | host::port] [--encoding auto|raw|zrle|tight] [--quality 0-9 | --lossless] [--stats|--no-stats] [--password PASSWORD] [--view-only|--no-view-only] [--snapshot FILE.ppm]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--audio [--audio-port PORT] | --no-audio] [--update-signature FILE | --update-server]"
         );
         return Ok(());
     }
     let mut snapshot = None;
-    let mut view_only = false;
-    let mut options = ClientOptions::default();
-    let mut stats = false;
-    let mut password = None;
-    let mut tls = ruvnc::session::TlsFiles::default();
-    let mut audio = false;
-    let mut audio_port = None;
-    let mut signature = None;
+    let mut view_only = config.view_only;
+    let mut options = ClientOptions {
+        encoding: config
+            .encoding
+            .map(|value| value.parse())
+            .transpose()?
+            .unwrap_or_default(),
+        quality: if config.lossless {
+            None
+        } else {
+            config.quality.or(ClientOptions::default().quality)
+        },
+    };
+    if options.quality.is_some_and(|value| value > 9) {
+        return Err("quality must be 0–9".into());
+    }
+    let mut stats = config.stats;
+    let mut password = config.password;
+    let mut tls = ruvnc::session::TlsFiles::from(config.tls);
+    let mut audio = config.audio;
+    let mut audio_port = config.audio_port;
+    let mut signature = config.update_signature;
     let mut update_now = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -32,17 +57,23 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
             }
             "--lossless" => options.quality = None,
             "--stats" => stats = true,
+            "--no-stats" => stats = false,
             "--password" => password = Some(args.next().ok_or("missing VNC password")?),
             "--tls-ca" => tls.ca = Some(args.next().ok_or("missing TLS CA")?.into()),
             "--tls-cert" => tls.cert = Some(args.next().ok_or("missing TLS certificate")?.into()),
             "--tls-key" => tls.key = Some(args.next().ok_or("missing TLS key")?.into()),
             "--audio" => audio = true,
+            "--no-audio" => {
+                audio = false;
+                audio_port = None;
+            }
             "--audio-port" => audio_port = Some(args.next().ok_or("missing audio port")?.parse()?),
             "--update-signature" => {
                 signature = Some(args.next().ok_or("missing release signature")?.into())
             }
             "--update-server" => update_now = true,
             "--view-only" => view_only = true,
+            "--no-view-only" => view_only = false,
             "--snapshot" => snapshot = Some(args.next().ok_or("missing snapshot path")?),
             other => return Err(format!("unknown argument: {other}").into()),
         }

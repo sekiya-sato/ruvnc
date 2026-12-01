@@ -3,6 +3,8 @@ mod client;
 mod codec;
 mod pixel;
 mod server;
+mod shared;
+pub use shared::{MAX_CONNECTIONS, SharedDesktop};
 
 pub use auth::Password;
 pub use client::{Client, ClientOptions, CursorShape, Encoding, MAX_CURSOR_SIDE, Traffic};

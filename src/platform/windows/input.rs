@@ -190,8 +190,8 @@ const BUTTONS: [(u8, MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS); 3] = [
     (4, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
 ];
 
-impl Drop for Injector {
-    fn drop(&mut self) {
+impl Injector {
+    pub fn release(&mut self) {
         for (_, key, _) in self.keys.drain(..).rev() {
             let _ = send_key(key, false);
         }
@@ -200,6 +200,13 @@ impl Drop for Injector {
                 let _ = send_mouse(release, 0, 0, 0);
             }
         }
+        self.buttons = 0;
+    }
+}
+
+impl Drop for Injector {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 

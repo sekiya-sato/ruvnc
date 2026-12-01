@@ -1,22 +1,26 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 
-pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::error::Error>> {
-    let mut address = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    let mut port = 5900_u16;
-    let mut display = None::<u32>;
-    let mut password = None;
-    let mut view_only = false;
-    let mut test_pattern = false;
-    let mut allow_sas = false;
-    let mut tls = ruvnc::session::TlsFiles::default();
-    let mut allowed = Vec::<std::path::PathBuf>::new();
-    let mut audio = false;
+pub fn run(
+    mut args: impl Iterator<Item = String>,
+    config: crate::config::ServerConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut address = config.listen.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let mut port = config.port.unwrap_or(5900);
+    let mut display = config.display;
+    let mut password = config.password;
+    let mut view_only = config.view_only;
+    let mut test_pattern = config.test_pattern;
+    let mut allow_sas = config.allow_sas;
+    let mut tls = ruvnc::session::TlsFiles::from(config.tls);
+    let mut allowed = config.allow_client;
+    let mut explicit_clients = false;
+    let mut audio = config.enable_audio;
     let mut service = false;
     let mut service_uninstall = false;
-    let mut file_transfer = false;
-    let mut audio_port = None;
-    let mut update_key = None;
+    let mut file_transfer = config.enable_file_transfer;
+    let mut audio_port = config.audio_port;
+    let mut update_key = config.update_key;
 
     while let Some(argument) = args.next() {
         match argument.as_str() {
@@ -25,14 +29,24 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
             "--display" => display = Some(args.next().ok_or("missing display number")?.parse()?),
             "--password" => password = Some(args.next().ok_or("missing VNC password")?),
             "--view-only" => view_only = true,
+            "--no-view-only" => view_only = false,
             "--tls-ca" => tls.ca = Some(args.next().ok_or("missing TLS CA")?.into()),
             "--tls-cert" => tls.cert = Some(args.next().ok_or("missing TLS certificate")?.into()),
             "--tls-key" => tls.key = Some(args.next().ok_or("missing TLS key")?.into()),
             "--allow-client" => {
+                if !explicit_clients {
+                    allowed.clear();
+                    explicit_clients = true;
+                }
                 allowed.push(args.next().ok_or("missing client certificate")?.into())
             }
             "--enable-audio" => audio = true,
+            "--no-audio" => {
+                audio = false;
+                audio_port = None;
+            }
             "--enable-file-transfer" => file_transfer = true,
+            "--no-file-transfer" => file_transfer = false,
             "--audio-port" => audio_port = Some(args.next().ok_or("missing audio port")?.parse()?),
             "--update-key" => {
                 update_key = Some(std::path::PathBuf::from(
@@ -40,9 +54,11 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
                 ))
             }
             "--test-pattern" => test_pattern = true,
+            "--no-test-pattern" => test_pattern = false,
             "--service" => service = true,
             "--service-uninstall" => service_uninstall = true,
             "--allow-sas" => allow_sas = true,
+            "--no-sas" => allow_sas = false,
             "-h" | "--help" => {
                 println!(
                     "ruvnc server [--listen IP] [--port PORT] [--display NUMBER] [--password PASSWORD] [--view-only] [--test-pattern] [--allow-sas] [--service | --service-uninstall]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE --allow-client CERT [--enable-audio [--audio-port PORT]] [--update-key FILE] [--enable-file-transfer]\nShares the Windows primary display via DXGI. Defaults: 127.0.0.1:5900."
@@ -141,6 +157,13 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
         return Err("Windows service mode requires Windows".into());
     }
     let password = vnc_password;
+    let desktop = ruvnc::rfb::SharedDesktop::new(move || {
+        if test_pattern {
+            Ok(ruvnc::rfb::test_desktop())
+        } else {
+            open_desktop(view_only, allow_sas, display)
+        }
+    });
     if tls.configured() {
         let policy = update_key
             .as_deref()
@@ -157,13 +180,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
                 password,
                 update: policy,
             },
-            move || {
-                if test_pattern {
-                    Ok(ruvnc::rfb::test_desktop())
-                } else {
-                    open_desktop(view_only, allow_sas, display)
-                }
-            },
+            move || desktop.connect(),
         )?);
     }
     if audio || update_key.is_some() || !allowed.is_empty() {
@@ -181,34 +198,42 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
         },
         listener.local_addr()?
     );
+    let desktop = std::sync::Arc::new(desktop);
+    let password = std::sync::Arc::new(password);
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(ruvnc::rfb::MAX_CONNECTIONS));
     for connection in listener.incoming() {
         let stream = connection?;
         let peer = stream.peer_addr()?;
-        let mut first_update = true;
-        let on_update = || {
-            if first_update {
-                println!("{peer}: sent first framebuffer");
-                first_update = false;
-            }
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
         };
-        let result = if test_pattern {
-            ruvnc::rfb::serve_test_screen(stream, &password, on_update)
-        } else {
-            ruvnc::rfb::serve(
-                stream,
-                &password,
-                || open_desktop(view_only, allow_sas, display),
-                on_update,
-            )
-        };
-        if let Err(error) = result
-            && !matches!(
-                error.kind(),
-                io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
-            )
-        {
-            eprintln!("{peer}: {error}");
-        }
+        let desktop = desktop.clone();
+        let password = password.clone();
+        std::thread::Builder::new()
+            .name("ruvnc-rfb".into())
+            .spawn(move || {
+                let _slot = slot;
+                let mut first = true;
+                let result = ruvnc::rfb::serve(
+                    stream,
+                    &password,
+                    || desktop.connect(),
+                    || {
+                        if first {
+                            println!("{peer}: sent first framebuffer");
+                            first = false;
+                        }
+                    },
+                );
+                if let Err(error) = result
+                    && !matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
+                    )
+                {
+                    eprintln!("{peer}: {error}");
+                }
+            })?;
     }
     Ok(())
 }
@@ -217,7 +242,7 @@ fn open_desktop(
     view_only: bool,
     allow_sas: bool,
     display: Option<u32>,
-) -> io::Result<Box<dyn ruvnc::rfb::Desktop>> {
+) -> io::Result<Box<dyn ruvnc::rfb::Desktop + Send>> {
     #[cfg(windows)]
     {
         Ok(Box::new(ruvnc::platform::windows::Capture::open(

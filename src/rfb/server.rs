@@ -29,13 +29,14 @@ impl MoveRect {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Damage {
     pub rectangles: Vec<Rect>,
     pub moves: Vec<MoveRect>,
 }
 
 pub trait Desktop {
+    fn release_input(&mut self) {}
     fn size(&self) -> (u16, u16);
     fn name(&self) -> &str;
     fn pixels(&self) -> &[u32];
@@ -468,7 +469,7 @@ pub fn serve_test_screen(
 const TEST_WIDTH: u16 = 640;
 const TEST_HEIGHT: u16 = 360;
 
-pub fn test_desktop() -> Box<dyn Desktop> {
+pub fn test_desktop() -> Box<dyn Desktop + Send> {
     Box::new(TestScreen::new())
 }
 

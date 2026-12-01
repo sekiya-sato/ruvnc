@@ -17,6 +17,57 @@ cargo test --locked
 .\target\release\ruvnc.exe --version
 ```
 
+## JSON 設定ファイル
+
+EXE と同じフォルダーに UTF-8 の `ruvnc.json` を置くと、`client` と `server` が該当する設定を読み込みます。ファイルがない場合は従来どおりです。設定ファイル内の相対パスは EXE のフォルダーが基準です。CLI で渡す相対パスは実行時の作業フォルダーが基準です。項目を省略すると既定値が適用され、未定義の項目や型の違いがある場合は行・列を表示して終了します。
+
+### クライアントの例
+
+```json
+{
+  "client": {
+    "target": "192.0.2.10::5901",
+    "encoding": "auto",
+    "audio": true,
+    "tls": {
+      "ca": "ca.pem",
+      "cert": "client.pem",
+      "key": "client-key.pem"
+    }
+  }
+}
+```
+
+`target` は `host`、`host:display`、`host::port` の形式で、既定は `127.0.0.1` です。`encoding` は `auto`、`raw`、`zrle`、`tight`、`quality` は 0～9 の整数で既定は 6、`lossless` は真偽値です。同時指定時は `lossless: true` が優先されます。`audio`、`view_only`、`stats` は真偽値で既定は `false` です。`audio_port` は番号で、音声有効時の既定は画面と同じポートです。`update_signature` は EXE の更新署名ファイルのパスです。
+
+### サーバーの例
+
+```json
+{
+  "server": {
+    "listen": "0.0.0.0",
+    "port": 5901,
+    "enable_audio": true,
+    "enable_file_transfer": true,
+    "tls": {
+      "ca": "ca.pem",
+      "cert": "server.pem",
+      "key": "server-key.pem"
+    },
+    "allow_client": ["client.pem"],
+    "update_key": "update-public.bin"
+  }
+}
+```
+
+`listen` は IP アドレスで既定は `127.0.0.1`、`port` は待受ポート番号で既定は 5900 です。`display` は Windows の画面番号で、省略時は主画面です。`view_only`、`test_pattern`、`allow_sas`、`enable_audio`、`enable_file_transfer` は真偽値で既定は `false` です。`audio_port` は音声用ポート番号、`allow_client` は許可するクライアント証明書のパスの配列、`update_key` は更新用公開鍵のパスです。
+
+両モードの `tls` は `ca`、`cert`、`key` のパスを指定します。TLS を使う場合は3つすべて指定します。`password` は省略可能な文字列です。省略時は従来どおり入力を求めます。クライアントは入力前に `RUVNC_PASSWORD` も確認します。`password` を書くとファイルに平文で保存されます。
+
+同じ設定については CLI が優先されます。サーバーの `--allow-client` を1つでも指定すると JSON の許可リストを全体で置き換えます。JSON で有効にした項目は `--no-audio`、`--no-view-only`、クライアントの `--no-stats`、サーバーの `--no-test-pattern`、`--no-sas`、`--no-file-transfer` で無効にできます。たとえば、設定を使ってサーバー更新だけ実行する場合は `.\ruvnc.exe client --no-audio --update-server` とします。
+
+Windows サービスでは `server --service` で登録した時点の設定を保存します。その後 JSON の値をサービスに反映するには、サービスを削除してから再登録します。
+
 ## 起動引数
 
 ### UltraVNC 互換モード
@@ -87,11 +138,11 @@ openssl x509 -in client.pem -noout -dates -checkend 2592000
 
 CA 秘密鍵を保管している PC のリポジトリ直下で実行します。次の例では、サーバー・クライアントの証明書と秘密鍵を新しく作ります。接続先が異なる場合は `subjectAltName` を実際の接続先に合わせてください。DNS 名で接続する場合は `DNS:vnc.example.com` のように指定します。
 
-通常は `$renewCa = $false` のまま、現在の CA で発行します。CA も更新するときは `$true` にします。新しい証明書の有効期間は、端末用が `$leafDays`、新しい CA が `$caDays` です。現在の CA の残り期間が端末証明書の発行期間より短い場合は、先に CA を更新してください。
+`$currentCa` は現在運用中の発行用 CA フォルダーに合わせます。通常は `$renewCa = $false` のまま、現在の CA で発行します。CA も更新するときは `$true` にします。新しい証明書の有効期間は、端末用が `$leafDays`、新しい CA が `$caDays` です。現在の CA の残り期間が端末証明書の発行期間より短い場合は、先に CA を更新してください。
 
 ```powershell
 $openssl = 'openssl' # PATH にない場合は openssl.exe の絶対パス
-$currentCa = (Resolve-Path data/tls-5901).Path
+$currentCa = (Resolve-Path '既存の CA フォルダー').Path
 $renewCa = $false
 $leafDays = 90
 $caDays = 365

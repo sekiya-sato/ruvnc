@@ -362,6 +362,11 @@ impl Capture {
 }
 
 impl Desktop for Capture {
+    fn release_input(&mut self) {
+        if let Some(injector) = &mut self.injector {
+            injector.release();
+        }
+    }
     fn size(&self) -> (u16, u16) {
         (self.width, self.height)
     }

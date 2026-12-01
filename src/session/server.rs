@@ -32,7 +32,7 @@ struct Service<F> {
     audio: bool,
     file_transfer: bool,
     password: rfb::Password,
-    active: Mutex<Option<Arc<Active>>>,
+    active: Mutex<Vec<Arc<Active>>>,
     update: Option<update::Policy>,
     restart: watch::Sender<bool>,
 }
@@ -48,11 +48,14 @@ struct Active {
     close: watch::Sender<bool>,
 }
 
-struct Screen<'a>(&'a Mutex<Option<Arc<Active>>>, Arc<Active>);
+struct Screen<'a>(&'a Mutex<Vec<Arc<Active>>>, Arc<Active>);
 impl Drop for Screen<'_> {
     fn drop(&mut self) {
         self.1.close.send_replace(true);
-        self.0.lock().unwrap().take();
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|entry| !Arc::ptr_eq(entry, &self.1));
     }
 }
 
@@ -91,7 +94,7 @@ pub fn serve(
         audio: options.audio,
         file_transfer: options.file_transfer,
         password: options.password,
-        active: Mutex::new(None),
+        active: Mutex::new(Vec::new()),
         update: options.update,
         restart,
     });
@@ -104,7 +107,7 @@ pub fn serve(
         update::mark_ready()?;
         println!("TLS RFB listening on {}", primary.local_addr()?);
         if let Some(listener) = &secondary { println!("TLS audio listening on {}", listener.local_addr()?); }
-        let slots = Arc::new(Semaphore::new(16));
+        let slots = Arc::new(Semaphore::new(rfb::MAX_CONNECTIONS * 6));
         let main_acceptor = TlsAcceptor::from(Arc::new(main_config));
         let audio_acceptor = TlsAcceptor::from(Arc::new(audio_config));
         loop {
@@ -208,8 +211,8 @@ where
         self.active
             .lock()
             .unwrap()
-            .as_ref()
-            .filter(|active| {
+            .iter()
+            .find(|active| {
                 ticket != &EMPTY_TICKET
                     && active.ready.load(Ordering::Acquire)
                     && &active.cert == cert
@@ -240,10 +243,10 @@ where
         });
         {
             let mut current = self.active.lock().unwrap();
-            if current.is_some() {
-                return Err(io::Error::other("screen session is already active"));
+            if current.len() >= rfb::MAX_CONNECTIONS {
+                return Err(io::Error::other("too many screen connections"));
             }
-            *current = Some(active.clone());
+            current.push(active.clone());
         }
         let _screen = Screen(&self.active, active.clone());
         tokio::time::timeout(TIMEOUT, async {

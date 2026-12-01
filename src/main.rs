@@ -1,4 +1,5 @@
 mod client_app;
+mod config;
 mod server_app;
 
 use ruvnc::update;
@@ -9,8 +10,31 @@ fn main() -> AppResult {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next();
     match mode.as_deref().and_then(|value| value.to_str()) {
-        Some("client") => client_app::run(text_arguments(args)?),
-        Some("server") => server_app::run(text_arguments(args)?),
+        Some("client") => {
+            let args = text_arguments(args)?;
+            let config = if args
+                .as_slice()
+                .first()
+                .is_some_and(|arg| matches!(arg.as_str(), "-h" | "--help"))
+            {
+                config::ClientConfig::default()
+            } else {
+                config::Config::load()?.client
+            };
+            client_app::run(args, config)
+        }
+        Some("server") => {
+            let args = text_arguments(args)?;
+            let config =
+                if args.as_slice().first().is_some_and(|arg| {
+                    matches!(arg.as_str(), "-h" | "--help" | "--service-uninstall")
+                }) {
+                    config::ServerConfig::default()
+                } else {
+                    config::Config::load()?.server
+                };
+            server_app::run(args, config)
+        }
         Some("apply-update") => Ok(update::apply(args)?),
         #[cfg(windows)]
         Some("run-service") => Ok(ruvnc::service::dispatch()?),
@@ -27,7 +51,10 @@ fn main() -> AppResult {
             if args.next().is_some() {
                 return Err("invalid worker arguments".into());
             }
-            server_app::run(ruvnc::service::worker_configuration(port, &secret)?.into_iter())
+            server_app::run(
+                ruvnc::service::worker_configuration(port, &secret)?.into_iter(),
+                config::ServerConfig::default(),
+            )
         }
         Some("update-keygen") => {
             let directory = args.next().unwrap_or_else(|| "data".into());
