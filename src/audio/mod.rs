@@ -18,6 +18,9 @@ use crate::session::{AudioPeer, TIMEOUT};
 const FRAMES: usize = 960;
 const SAMPLES: usize = FRAMES * 2;
 const MAX_PAYLOAD: usize = 1275;
+/// Encoded 20 ms packets waiting for the network: absorbs a stalled TLS writer for
+/// 320 ms instead of dropping packets as soon as one send is late.
+const SEND_QUEUE: usize = 16;
 
 struct Packet {
     seq: u32,
@@ -66,7 +69,7 @@ pub(crate) async fn transmit(
     mut closed: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let stop = Stop(Arc::new(AtomicBool::new(false)));
-    let (packets, mut receiver) = watch::channel(None::<Arc<Packet>>);
+    let (packets, mut receiver) = tokio::sync::mpsc::channel::<Packet>(SEND_QUEUE);
     let (ready, started) = tokio::sync::oneshot::channel();
     let flag = stop.0.clone();
     std::thread::Builder::new()
@@ -95,16 +98,16 @@ pub(crate) async fn transmit(
     stream.flush().await?;
     initialized?;
     loop {
+        let packet = tokio::select! {
+            _ = closed.wait_for(|value| *value) => return Ok(()),
+            packet = receiver.recv() => match packet {
+                Some(packet) => packet,
+                None => return Ok(()), // The capture thread stopped and logged why.
+            },
+        };
         tokio::select! {
             _ = closed.wait_for(|value| *value) => return Ok(()),
-            change = receiver.changed() => change.map_err(io::Error::other)?,
-        }
-        let packet = receiver.borrow_and_update().clone();
-        if let Some(packet) = packet {
-            tokio::select! {
-                _ = closed.wait_for(|value| *value) => return Ok(()),
-                sent = tokio::time::timeout(TIMEOUT, send_packet(stream, &packet)) => sent??,
-            }
+            sent = tokio::time::timeout(TIMEOUT, send_packet(stream, &packet)) => sent??,
         }
     }
 }
@@ -179,12 +182,14 @@ async fn receive(peer: &AudioPeer) -> io::Result<()> {
         let mut decoder = rusty_opus::OpusDecoder::new(48_000, 2).map_err(io::Error::other)?;
         let mut samples = [0.0; SAMPLES];
         let mut expected = None::<u32>;
+        let mut losses = Losses::default();
         loop {
             let next = tokio::select! {
                 result = &mut finished => return result.map_err(io::Error::other)?,
                 packet = tokio::time::timeout(TIMEOUT, receive_packet(&mut stream)) => packet??,
             };
             let gap = expected.map_or(0, |value| next.seq.wrapping_sub(value));
+            losses.record(gap);
             if gap > 3 {
                 queue.lock().unwrap().clear();
                 decoder = rusty_opus::OpusDecoder::new(48_000, 2).map_err(io::Error::other)?;
@@ -204,6 +209,48 @@ async fn receive(peer: &AudioPeer) -> io::Result<()> {
         io::ErrorKind::Unsupported,
         "WASAPI requires Windows",
     ))
+}
+
+/// Missing packets seen by the viewer, logged at most once a minute so that audio
+/// dropouts can be told apart from causes outside ruVNC.
+#[cfg(windows)]
+struct Losses {
+    concealed: u32,
+    resets: u32,
+    since: std::time::Instant,
+}
+
+#[cfg(windows)]
+impl Default for Losses {
+    fn default() -> Self {
+        Self {
+            concealed: 0,
+            resets: 0,
+            since: std::time::Instant::now(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Losses {
+    fn record(&mut self, gap: u32) {
+        match gap {
+            0 => (),
+            1..=3 => self.concealed += gap,
+            _ => self.resets += 1,
+        }
+        if self.since.elapsed() >= std::time::Duration::from_secs(60) {
+            if self.concealed != 0 || self.resets != 0 {
+                crate::log_info!(
+                    "Audio: {} lost packets concealed, {} longer gaps restarted playback in the last {} s",
+                    self.concealed,
+                    self.resets,
+                    self.since.elapsed().as_secs()
+                );
+            }
+            *self = Self::default();
+        }
+    }
 }
 
 #[cfg(windows)]

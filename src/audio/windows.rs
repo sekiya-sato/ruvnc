@@ -9,7 +9,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 use wasapi::{AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
 type Queue = Arc<Mutex<VecDeque<f32>>>;
@@ -90,7 +90,7 @@ impl Drop for Endpoint {
 
 pub(super) fn capture(
     stop: Arc<AtomicBool>,
-    packets: watch::Sender<Option<Arc<Packet>>>,
+    packets: mpsc::Sender<Packet>,
     ready: oneshot::Sender<io::Result<()>>,
 ) -> io::Result<()> {
     let started = (|| {
@@ -120,12 +120,29 @@ pub(super) fn capture(
         }
     };
     let origin = Instant::now();
-    let mut deadline = origin + PERIOD;
+    let mut last_data = origin;
+    let mut next_silence = origin + PERIOD;
     let mut seq = 0u32;
     let mut raw = Vec::new();
     let mut pcm = VecDeque::new();
     let mut samples = [0.0; SAMPLES];
     let mut compressed = [0; MAX_PAYLOAD];
+    let mut send = |samples: &[f32], seq: &mut u32| -> io::Result<bool> {
+        let len = encoder
+            .encode(samples, FRAMES, &mut compressed)
+            .map_err(io::Error::other)?;
+        let packet = Packet {
+            seq: *seq,
+            capture_us: origin.elapsed().as_micros() as u64,
+            bytes: compressed[..len].to_vec(),
+        };
+        *seq = seq.wrapping_add(1);
+        match packets.try_send(packet) {
+            // A full queue means the network stalled for 320 ms; this packet is lost.
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(true),
+            Err(mpsc::error::TrySendError::Closed(_)) => Ok(false),
+        }
+    };
     while !stop.load(Ordering::Acquire) {
         endpoint.check_default()?;
         while let Some(count) = capture.get_next_packet_size().map_err(io::Error::other)? {
@@ -136,6 +153,9 @@ pub(super) fn capture(
             let (read, _) = capture
                 .read_from_device(&mut raw)
                 .map_err(io::Error::other)?;
+            if read > 0 {
+                last_data = Instant::now();
+            }
             pcm.extend(
                 raw[..read as usize * 8]
                     .as_chunks::<4>()
@@ -154,27 +174,32 @@ pub(super) fn capture(
                 pcm.drain(..pcm.len() - SAMPLES * 3);
             }
         }
+        // The device clock paces the packets: encode only complete 20 ms frames, so
+        // drift against the system clock never pads a frame with silence.
+        while pcm.len() >= SAMPLES {
+            for (sample, value) in samples.iter_mut().zip(pcm.drain(..SAMPLES)) {
+                *sample = value;
+            }
+            if !send(&samples, &mut seq)? {
+                return Ok(());
+            }
+        }
+        // Loopback capture delivers nothing while no sound plays. Keep the stream
+        // going with silence (and the tail of the last sound) on the system clock.
         let now = Instant::now();
-        if now >= deadline {
-            deadline += PERIOD;
-            if now >= deadline {
-                deadline = now + PERIOD;
+        if now.duration_since(last_data) < PERIOD * 2 {
+            next_silence = now + PERIOD;
+        } else if now >= next_silence {
+            next_silence += PERIOD;
+            if now >= next_silence {
+                next_silence = now + PERIOD;
             }
             for sample in &mut samples {
                 *sample = pcm.pop_front().unwrap_or(0.0);
             }
-            let len = encoder
-                .encode(&samples, FRAMES, &mut compressed)
-                .map_err(io::Error::other)?;
-            let packet = Packet {
-                seq,
-                capture_us: origin.elapsed().as_micros() as u64,
-                bytes: compressed[..len].to_vec(),
-            };
-            if packets.send(Some(Arc::new(packet))).is_err() {
-                break;
+            if !send(&samples, &mut seq)? {
+                return Ok(());
             }
-            seq = seq.wrapping_add(1);
         }
         thread::sleep(POLL);
     }
