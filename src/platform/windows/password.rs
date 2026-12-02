@@ -201,3 +201,18 @@ pub fn show_error(message: &str) {
         );
     }
 }
+
+/// はい/いいえの確認。「はい」なら true。
+pub fn confirm(message: &str) -> bool {
+    let title: Vec<_> = "ruVNC".encode_utf16().chain(Some(0)).collect();
+    let message: Vec<_> = message.encode_utf16().chain(Some(0)).collect();
+    let answer = unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(message.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+        )
+    };
+    answer == IDYES
+}

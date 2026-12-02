@@ -131,6 +131,27 @@ pub fn run(
     if service || uac {
         #[cfg(windows)]
         {
+            if service {
+                // 別のフォルダーから実行したときは、EXE と参照ファイルを %ProgramFiles%\ruVNC へ配置し、
+                // 以降はインストール先のファイル名で登録する。
+                let mut paths: Vec<&mut std::path::PathBuf> = [
+                    tls.ca.as_mut(),
+                    tls.cert.as_mut(),
+                    tls.key.as_mut(),
+                    update_key.as_mut(),
+                ]
+                .into_iter()
+                .flatten()
+                .chain(allowed.iter_mut())
+                .collect();
+                let sources: Vec<std::path::PathBuf> =
+                    paths.iter().map(|p| p.to_path_buf()).collect();
+                let sources: Vec<&std::path::Path> = sources.iter().map(|p| p.as_path()).collect();
+                let names = ruvnc::service::stage(&sources)?;
+                for (path, name) in paths.iter_mut().zip(names) {
+                    **path = name;
+                }
+            }
             // サービスは実行ファイルの隣のファイルだけを、UAC 補助プロセスは絶対パスを使う。
             let file = |path: &std::path::Path| -> io::Result<String> {
                 if service {

@@ -187,6 +187,8 @@ CA 証明書、接続先の IP または DNS 名を SAN に持つサーバー証
 
 サーバー PC の `%ProgramFiles%\ruVNC` に `ruvnc.exe`、`ruvnc.json`、`ca.pem`、`server.pem`、`server-key.pem`、`client.pem`、`update-public.bin` を配置します。起動に指定する証明書・鍵は EXE と同じフォルダーに置きます。サーバー秘密鍵の読み取りは管理者、SYSTEM、実際にサーバーを使う Windows ユーザーに限定してください。既存の手動起動サーバーを終了し、管理者 PowerShell で実行します。
 
+別のフォルダー (例: `target\release-deploy`) の `ruvnc.exe` から管理者として `server --service` を実行すると、その EXE と設定が参照する証明書・鍵 (`tls`、`allow_client`、`update_key`) を `%ProgramFiles%\ruVNC` にコピーしてから登録します。`ruvnc.json` はコピーしません (サービスの設定は登録時の値を保護フォルダーに保存します)。インストール先に内容の異なる同名ファイルがある場合は、上書きしてよいか確認します。登録済みのサービスが動いていて EXE を上書きできない場合は、先に `--service-uninstall` で削除してください。
+
 ```powershell
 Set-Location (Join-Path $env:ProgramFiles 'ruVNC')
 .\ruvnc.exe server --service

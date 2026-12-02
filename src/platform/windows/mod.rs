@@ -8,7 +8,7 @@ mod secure;
 pub mod viewer;
 pub use capture::Capture;
 pub use file_dialog::Transfer;
-pub use password::{prompt_password, show_error};
+pub use password::{confirm, prompt_password, show_error};
 pub use secure::SecureCapture;
 
 pub fn enable_per_monitor_dpi() {

@@ -157,6 +157,137 @@ pub fn uninstall() -> io::Result<()> {
     Ok(())
 }
 
+fn same_content(a: &Path, b: &Path) -> io::Result<bool> {
+    let (left, right) = (fs::metadata(a)?, fs::metadata(b)?);
+    Ok(left.len() == right.len() && fs::read(a)? == fs::read(b)?)
+}
+
+fn copy_error(error: io::Error, destination: &Path) -> io::Error {
+    match error.raw_os_error() {
+        Some(5) => io::Error::new(
+            error.kind(),
+            format!(
+                "{} に書き込めません。管理者として実行してください。",
+                destination.display()
+            ),
+        ),
+        Some(32) => io::Error::new(
+            error.kind(),
+            format!(
+                "{} が使用中です。登録済みのサービスを ruvnc.exe server --service-uninstall で削除してから、再度実行してください。",
+                destination.display()
+            ),
+        ),
+        _ => io::Error::new(error.kind(), format!("{}: {error}", destination.display())),
+    }
+}
+
+/// サービス登録の前に、実行中の EXE と参照するファイルを `%ProgramFiles%\ruVNC` へ配置する。
+///
+/// サービスは SYSTEM 権限で動くため、一般ユーザーが書き換えられる場所の EXE は登録しない。
+/// 別のフォルダーから `--service` を実行したときは、ここで保護されたフォルダーへコピーする。
+/// 既存のファイルと内容が異なる場合は、上書きしてよいか確認する。
+/// 戻り値は配置後にインストール先で使うファイル名 (`sources` と同じ順)。
+pub fn stage(sources: &[&Path]) -> io::Result<Vec<PathBuf>> {
+    let exe = installed_path()?;
+    let directory = exe.parent().unwrap().to_path_buf();
+    let current = std::env::current_exe()?;
+    let mut plan: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut names = Vec::new();
+    let mut add = |source: PathBuf, name: &OsStr| -> io::Result<PathBuf> {
+        let destination = directory.join(name);
+        if let Some((existing, _)) = plan.iter().find(|(_, d)| *d == destination) {
+            if fs::canonicalize(existing)? != fs::canonicalize(&source)?
+                && !same_content(existing, &source)?
+            {
+                return Err(io::Error::other(format!(
+                    "同じ名前の別のファイルがあります: {} と {}",
+                    existing.display(),
+                    source.display()
+                )));
+            }
+        } else {
+            plan.push((source, destination));
+        }
+        Ok(PathBuf::from(name))
+    };
+    add(current, OsStr::new("ruvnc.exe"))?;
+    for source in sources {
+        let name = source.file_name().ok_or_else(|| {
+            io::Error::other(format!("ファイル名がありません: {}", source.display()))
+        })?;
+        if !source.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("ファイルが見つかりません: {}", source.display()),
+            ));
+        }
+        names.push(add(source.to_path_buf(), name)?);
+    }
+
+    // すでにインストール先にあるファイルは、そのまま使う。
+    let pending: Vec<_> = plan
+        .into_iter()
+        .filter(|(source, destination)| {
+            !matches!(
+                (fs::canonicalize(source), fs::canonicalize(destination)),
+                (Ok(a), Ok(b)) if a == b
+            )
+        })
+        .collect();
+    let mut replaced = Vec::new();
+    let mut copies = Vec::new();
+    for (source, destination) in pending {
+        if destination.exists() {
+            if same_content(&source, &destination)? {
+                continue;
+            }
+            replaced.push(
+                destination
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        copies.push((source, destination));
+    }
+    if copies.is_empty() {
+        return Ok(names);
+    }
+    if !replaced.is_empty() {
+        let message = format!(
+            "{} にある次のファイルを上書きします。よろしいですか？
+
+{}",
+            directory.display(),
+            replaced.join(
+                "
+"
+            )
+        );
+        if !crate::platform::windows::confirm(&message) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "上書きを取り消したため、サービスを登録しませんでした",
+            ));
+        }
+    }
+    fs::create_dir_all(&directory).map_err(|error| copy_error(error, &directory))?;
+    const REPARSE_POINT: u32 = 0x400;
+    if fs::symlink_metadata(&directory)?.file_attributes() & REPARSE_POINT != 0 {
+        return Err(io::Error::other(format!(
+            "{} がリンクのため配置できません",
+            directory.display()
+        )));
+    }
+    for (source, destination) in copies {
+        fs::copy(&source, &destination).map_err(|error| copy_error(error, &destination))?;
+        crate::log_info!("配置: {} -> {}", source.display(), destination.display());
+    }
+    Ok(names)
+}
+
 pub fn install(args: Vec<String>, update_key: Option<&Path>) -> io::Result<()> {
     use std::os::windows::process::CommandExt;
     let exe = installed_path()?;
@@ -164,7 +295,7 @@ pub fn install(args: Vec<String>, update_key: Option<&Path>) -> io::Result<()> {
     const REPARSE_POINT: u32 = 0x400;
     if fs::symlink_metadata(parent)?.file_attributes() & REPARSE_POINT != 0
         || fs::symlink_metadata(&exe)?.file_attributes() & REPARSE_POINT != 0
-        || fs::canonicalize(std::env::current_exe()?)? != fs::canonicalize(&exe)?
+        || !same_content(&std::env::current_exe()?, &exe)?
     {
         return Err(io::Error::other(format!(
             "install the executable at {} before registering the service",
