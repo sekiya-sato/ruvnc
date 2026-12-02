@@ -15,6 +15,7 @@ pub fn run(
     let mut view_only = config.view_only;
     let mut test_pattern = config.test_pattern;
     let mut allow_sas = config.allow_sas;
+    let mut prevent_sleep = config.prevent_sleep;
     let mut tls = ruvnc::session::TlsFiles::from(config.tls);
     let mut allowed = config.allow_client;
     let mut explicit_clients = false;
@@ -62,21 +63,28 @@ pub fn run(
             "--no-test-pattern" => test_pattern = false,
             "--service" => service = true,
             "--service-uninstall" => service_uninstall = true,
-            "--uac" => uac = true,
-            "--no-uac" => uac = false,
+            "--uac" => uac = Some(true),
+            "--no-uac" => uac = Some(false),
             // 内部用: LocalSystem の補助プロセスが入力デスクトップに追従する。
             "--secure-desktop" => secure_desktop = true,
             "--allow-sas" => allow_sas = true,
             "--no-sas" => allow_sas = false,
+            "--prevent-sleep" => prevent_sleep = true,
+            "--no-prevent-sleep" => prevent_sleep = false,
             "-h" | "--help" => {
                 println!(
-                    "ruvnc server [--listen IP] [--port PORT] [--display NUMBER] [--password PASSWORD] [--view-only] [--test-pattern] [--allow-sas] [--uac|--no-uac] [--service | --service-uninstall]\n--uac: run from an administrator console so the viewer can answer UAC prompts (with --service: the installed service does)\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE --allow-client CERT [--enable-audio [--audio-port PORT]] [--update-key FILE] [--enable-file-transfer]\nShares the Windows primary display via DXGI. Defaults: 127.0.0.1:5900."
+                    "ruvnc server [--listen IP] [--port PORT] [--display NUMBER] [--password PASSWORD] [--view-only] [--test-pattern] [--allow-sas] [--prevent-sleep] [--uac|--no-uac] [--service | --service-uninstall]\n--prevent-sleep: keep the PC from sleeping while listening so clients can connect
+--uac: run from an administrator console so the viewer can answer UAC prompts (--service uses this by default, like UltraVNC; --no-uac runs the worker as the signed-in user)\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE --allow-client CERT [--enable-audio [--audio-port PORT]] [--update-key FILE] [--enable-file-transfer]\nShares the Windows primary display via DXGI. Defaults: 127.0.0.1:5900."
                 );
                 return Ok(());
             }
             _ => return Err(format!("unknown argument: {argument}").into()),
         }
     }
+    // サービスは既定で UltraVNC と同じく SYSTEM 権限でワーカーを動かす。
+    // 利用者の権限で動くプロセスは、省電力の待機 (モダンスタンバイ) 中に Windows が一時停止させるため、
+    // 待機中のサーバーへ接続できなくなる。--no-uac で従来どおり利用者の権限にできる。
+    let uac = uac.unwrap_or(service && !test_pattern);
     if service && service_uninstall {
         return Err("choose either --service or --service-uninstall".into());
     }
@@ -173,6 +181,7 @@ pub fn run(
                 (view_only, "--view-only"),
                 (test_pattern, "--test-pattern"),
                 (allow_sas, "--allow-sas"),
+                (prevent_sleep, "--prevent-sleep"),
                 (uac || secure_desktop, "--secure-desktop"),
             ] {
                 if enabled {
@@ -207,9 +216,11 @@ pub fn run(
         return Err("Windows service mode requires Windows".into());
     }
     let password = vnc_password;
-    // 待ち受け中に PC がスリープすると接続できなくなるため、スリープだけを防ぐ。
+    // 待ち受け中に PC がスリープすると接続できなくなる。指定時だけスリープを防ぐ (モニターの消灯は止めない)。
     #[cfg(windows)]
-    ruvnc::platform::windows::keep_system_awake();
+    if prevent_sleep && !test_pattern {
+        ruvnc::platform::windows::keep_system_awake();
+    }
     let desktop = ruvnc::rfb::SharedDesktop::new(move || {
         if test_pattern {
             Ok(ruvnc::rfb::test_desktop())

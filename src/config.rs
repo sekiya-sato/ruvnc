@@ -74,13 +74,16 @@ pub struct ServerConfig {
     pub view_only: bool,
     pub test_pattern: bool,
     pub allow_sas: bool,
+    /// 待ち受け中に PC のスリープを防ぐ。スリープ中は接続できないため。
+    pub prevent_sleep: bool,
     pub tls: TlsConfig,
     pub allow_client: Vec<PathBuf>,
     pub enable_audio: bool,
     pub audio_port: Option<u16>,
     pub enable_file_transfer: bool,
     pub update_key: Option<PathBuf>,
-    pub uac: bool,
+    /// 省略時は `--service` で登録するときだけ有効 (UltraVNC と同じく SYSTEM でワーカーを動かす)。
+    pub uac: Option<bool>,
 }
 
 impl Config {
