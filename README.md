@@ -34,7 +34,7 @@ Windows の `ruvnc.exe` は GUI アプリとしてビルドしているため、
 .\scripts\release-local.ps1
 ```
 
-テスト、リリースビルド、版番号の確認、`data\update-private.pk8` による更新署名と検証を行います。その後、`ruvnc.exe`、`ruvnc.exe.sig`、`update-public.bin` を `target\release-deploy` にコピーします。既存の EXE は `ruvnc.exe.prev` に退避し、`ruvnc.json` と証明書には触れません。`target\deploy-service-5901` の `client` と `server` の EXE も更新します。配布先は `-Destination` または環境変数 `RUVNC_RELEASE_DESTINATION` で変えられます。`-SkipTests`、`-AllowDirty`、`-NoDeployFolder` で各手順を省略できます。配布先の `ruvnc.exe` が起動中の場合は、終了するよう表示して中止します。
+テスト、リリースビルド、版番号の確認、`data\update-private.pk8` による更新署名と検証を行います。その後、`ruvnc.exe`、`ruvnc.exe.sig`、`update-public.bin` を `target\release-deploy` にコピーします。既存の EXE は `ruvnc.exe.prev` に退避し、`ruvnc.json` と証明書には触れません。`target\deploy-service-5901` の `client` と `server`、`target\commonclient` の EXE も更新します。配布先は `-Destination` または環境変数 `RUVNC_RELEASE_DESTINATION` で変えられます。`-SkipTests`、`-AllowDirty`、`-NoDeployFolder` で各手順を省略できます。配布先の `ruvnc.exe` が起動中の場合は、終了するよう表示して中止します。
 
 ## JSON 設定ファイル
 
@@ -345,6 +345,10 @@ CA 秘密鍵 `ca-key.pem` は発行用 PC に保管します。サーバーに�
 - 更新用公開鍵 `update-public.bin` をサーバーに配置し、`--update-key` で指定します。秘密鍵 `update-private.pk8` は署名する PC だけに保存します。`update-keygen` は既存の鍵を再利用します。
 - 新版の `ruvnc.exe` と、その署名 `ruvnc.exe.sig` をクライアント側の同じフォルダーに配置します。署名を別の場所に置く場合はクライアントに `--update-signature FILE` を指定します。
 - 相互 TLS で接続後、メニューの **サーバ更新** を選ぶと、サーバーが署名と版番号を確認します。稼働中の EXE を一時コピーしたプロセスが、終了を待ってからインストール先の `ruvnc.exe` を差し替えます。起動引数、作業フォルダー、環境、VNC パスワードを引き継いで待ち受けを再開し、成功時は旧 EXE を削除します。新版が待受を開始できなければ、旧 EXE を復元して起動します。プロンプトで入力したパスワードは更新時にプロセス間で引き継ぎます。
-- `data/`、`target/`、更新用一時フォルダーは Git 管理外です。試験用の証明書や鍵は配布先ごとに必要なものだけをコピーしてください。
+- `data/`、`target/`、更新用一時フォルダーは Git 管理外です。各ファイルの用途は「Git 管理外のファイル」を参照し、配布先ごとに必要なものだけをコピーしてください。
+
+## Git 管理外のファイル
+
+鍵・証明書・署名や接続設定は Git 管理外の `data/` などに保管します。秘密鍵やパスワードを含むファイルは、関係者だけが読めるようにしてください。ビルド出力の `target/` も Git 管理外で、`cargo clean` で削除されます。
 
 [基本設計](docs/基本設計.md)

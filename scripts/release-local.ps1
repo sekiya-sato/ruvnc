@@ -10,7 +10,7 @@
     5. data\update-private.pk8 で署名し data\ruvnc.exe.sig を作成、data\update-public.bin で検証
     6. ruvnc.exe / ruvnc.exe.sig / update-public.bin を配布先へコピー
        (既存の ruvnc.exe は ruvnc.exe.prev に退避。ruvnc.json と証明書には触れない)
-    7. target\deploy-service-5901 の client / server も同じ EXE に更新 (-NoDeployFolder で省略)
+    7. target\deploy-service-5901 の client / server と target\commonclient も同じ EXE に更新 (-NoDeployFolder で省略)
     8. 配布先の EXE で署名を再検証
 
     版番号は事前に Cargo.toml で上げ、Cargo.lock を更新してコミットしておく。
@@ -113,12 +113,17 @@ try {
     }
 
     if (-not $NoDeployFolder) {
-        $deploy = Join-Path $repo 'target\deploy-service-5901'
-        foreach ($side in 'client', 'server') {
-            $folder = Join-Path $deploy $side
+        # 署名も配るのはクライアント用フォルダーだけ (サーバーは update-public.bin で検証する)。
+        $folders = @(
+            @{ Path = 'target\deploy-service-5901\client'; Client = $true },
+            @{ Path = 'target\deploy-service-5901\server'; Client = $false },
+            @{ Path = 'target\commonclient'; Client = $true }
+        )
+        foreach ($entry in $folders) {
+            $folder = Join-Path $repo $entry.Path
             if (Test-Path $folder) {
                 Copy-Item $exe (Join-Path $folder 'ruvnc.exe') -Force
-                if ($side -eq 'client') {
+                if ($entry.Client) {
                     Copy-Item $signature (Join-Path $folder 'ruvnc.exe.sig') -Force
                 }
                 Write-Host "更新: $folder"
