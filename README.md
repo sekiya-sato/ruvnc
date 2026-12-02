@@ -347,6 +347,56 @@ CA 秘密鍵 `ca-key.pem` は発行用 PC に保管します。サーバーに�
 - 相互 TLS で接続後、メニューの **サーバ更新** を選ぶと、サーバーが署名と版番号を確認します。稼働中の EXE を一時コピーしたプロセスが、終了を待ってからインストール先の `ruvnc.exe` を差し替えます。起動引数、作業フォルダー、環境、VNC パスワードを引き継いで待ち受けを再開し、成功時は旧 EXE を削除します。新版が待受を開始できなければ、旧 EXE を復元して起動します。プロンプトで入力したパスワードは更新時にプロセス間で引き継ぎます。
 - `data/`、`target/`、更新用一時フォルダーは Git 管理外です。各ファイルの用途は「Git 管理外のファイル」を参照し、配布先ごとに必要なものだけをコピーしてください。
 
+### サーバー PC で EXE を手動で差し替える
+
+クライアントの **サーバ更新** を使わずに、サーバー PC 上で `ruvnc.exe` を入れ替える手順です。次のような場合に使います。
+
+- 署名鍵や `update_key` を設定していない
+- 旧版の更新機能に不具合がある、または相互 TLS で接続できない
+- 版番号を下げて旧版に戻す (サーバ更新は同じ版以下を受け付けません)
+
+手動で差し替える場合、`ruvnc.exe.sig` による署名の確認は行いません。新しい EXE は、`release-local.ps1` の配布先 (`target\release-deploy` など) や `target\release` から、信頼できる経路でサーバー PC にコピーしてください。差し替えると接続中のクライアントは切断されるため、待受の再開後に再接続します。
+
+#### Windows サービスで動かしている場合
+
+管理者 PowerShell で実行します。`$new` には、サーバー PC にコピーした新しい EXE のパスを指定します。
+
+```powershell
+$new = 'C:\Users\Public\ruvnc.exe'
+Set-Location (Join-Path $env:ProgramFiles 'ruVNC')
+Stop-Service ruVNC
+Copy-Item .\ruvnc.exe .\ruvnc.exe.prev -Force
+Copy-Item $new .\ruvnc.exe -Force
+Start-Service ruVNC
+Get-Content .\service-config\service.log -Tail 5
+```
+
+- サービスの登録をやり直す必要はありません。登録時の引数、VNC パスワード、更新用公開鍵は `service-config\` に保存されており、そのまま引き継がれます。登録内容は `"%ProgramFiles%\ruVNC\ruvnc.exe" run-service` を起動するだけなので、同じパスの EXE を差し替えれば新版が起動します。
+- `Stop-Service` でサービスとワーカーの両方が終了します。`ruvnc.exe` を上書きできない場合は、タスクマネージャーなどで `ruvnc.exe` が残っていないか確認してください。
+- `service.log` に `ruVNC <新しい版番号> service started` と `worker started in session ...` が出れば起動しています。待受アドレスは、続く `TLS RFB listening on ...` の行で確認します。
+- Windows ファイアウォールの規則は EXE のパスで許可しているため、変更不要です。
+- 旧版に戻す場合は、同じ手順で `ruvnc.exe.prev` を `ruvnc.exe` にコピーします。
+
+証明書・鍵や `update-public.bin` も入れ替える場合は、サービスの停止中に同じフォルダーへ上書きします。同じファイル名で置けば登録はそのままで使えます。待受ポート、`uac`、ファイル転送などの設定を変える場合は、EXE の差し替えでは反映されないため、`.\ruvnc.exe server --service-uninstall` で削除してから `server --service` で登録し直します。
+
+#### 前面のコンソールや `--uac` の管理者コンソールで動かしている場合
+
+1. サーバーを終了します (Ctrl+C。`--uac` の管理者コンソールでは Enter でも終了します)。
+2. 起動に使っているフォルダーの `ruvnc.exe` を、必要なら `ruvnc.exe.prev` に退避してから新しい EXE で上書きします。
+3. 同じ引数で起動し直します。
+
+`--uac` の管理者コンソールでは、起動のたびに `ruvnc.exe` を `%ProgramFiles%\ruVNC-UAC` にコピーして補助プロセスを登録します。そのため、このフォルダーを手で更新する必要はありません。
+
+#### 版を確認する
+
+差し替えた EXE の版は、同じフォルダーで次のように確認できます。
+
+```powershell
+.\ruvnc.exe --version | Out-Host
+```
+
+クライアントとサーバーの版が違っても接続はできます。ただし、次回以降に **サーバ更新** を使う場合は、クライアント側に置く EXE がサーバーより新しい版である必要があります。
+
 ## Git 管理外のファイル
 
 鍵・証明書・署名や接続設定は Git 管理外の `data/` などに保管します。秘密鍵やパスワードを含むファイルは、関係者だけが読めるようにしてください。ビルド出力の `target/` も Git 管理外で、`cargo clean` で削除されます。
