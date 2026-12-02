@@ -18,6 +18,7 @@ jpeg-encoder = { version = "0.6.1", features = ["simd"] }
 des = { version = "0.8.1", features = ["zeroize"] }
 getrandom = { version = "0.3.4", features = ["std"] }
 subtle = "2.6"
+socket2 = "0.6.5"
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.28"

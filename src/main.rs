@@ -68,17 +68,7 @@ fn run() -> AppResult {
         }
         #[cfg(windows)]
         Some("service-worker") => {
-            let port = args
-                .next()
-                .and_then(|arg| arg.to_str()?.parse().ok())
-                .ok_or("invalid worker port")?;
-            let secret = args
-                .next()
-                .and_then(|arg| arg.into_string().ok())
-                .ok_or("missing worker secret")?;
-            if args.next().is_some() {
-                return Err("invalid worker arguments".into());
-            }
+            let (port, secret) = worker_link(args, "worker")?;
             server_app::run(
                 ruvnc::service::worker_configuration(port, &secret)?.into_iter(),
                 config::ServerConfig::default(),
@@ -86,17 +76,7 @@ fn run() -> AppResult {
         }
         #[cfg(windows)]
         Some("file-worker") => {
-            let port = args
-                .next()
-                .and_then(|arg| arg.to_str()?.parse().ok())
-                .ok_or("invalid file worker port")?;
-            let secret = args
-                .next()
-                .and_then(|arg| arg.into_string().ok())
-                .ok_or("missing file worker secret")?;
-            if args.next().is_some() {
-                return Err("invalid file worker arguments".into());
-            }
+            let (port, secret) = worker_link(args, "file worker")?;
             // 画面のない子プロセスなので、通信の失敗をダイアログで表示しない。中継側がログに残す。
             let _ = ruvnc::transfer::run_user_worker(port, &secret);
             Ok(())
@@ -158,6 +138,26 @@ fn run_configured(args: std::vec::IntoIter<String>) -> AppResult {
     } else {
         Err("choose client or server, or set a mode in ruvnc.json".into())
     }
+}
+
+/// 内部用の子プロセスの引数 `PORT SECRET`。親プロセスとの接続先と合言葉。
+#[cfg(windows)]
+fn worker_link(
+    mut args: impl Iterator<Item = OsString>,
+    name: &str,
+) -> Result<(u16, String), Box<dyn std::error::Error>> {
+    let port = args
+        .next()
+        .and_then(|arg| arg.to_str()?.parse().ok())
+        .ok_or(format!("invalid {name} port"))?;
+    let secret = args
+        .next()
+        .and_then(|arg| arg.into_string().ok())
+        .ok_or(format!("missing {name} secret"))?;
+    if args.next().is_some() {
+        return Err(format!("invalid {name} arguments").into());
+    }
+    Ok((port, secret))
 }
 
 fn usage() {

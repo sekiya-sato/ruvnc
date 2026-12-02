@@ -82,6 +82,7 @@ impl Decoder {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct EncodeOptions {
     pub encoding: i32,
     pub quality: Option<u8>,

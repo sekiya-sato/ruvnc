@@ -1,3 +1,4 @@
+use super::process::wide;
 use crate::transfer::{FilePeer, with_separator};
 use std::{ffi::OsString, io, os::windows::ffi::OsStringExt, path::PathBuf};
 use windows::{
@@ -140,10 +141,6 @@ fn remote_path(hwnd: HWND, peer: &FilePeer, folder: bool) -> io::Result<Option<S
             }
         }
     }
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(Some(0)).collect()
 }
 
 fn dialog(hwnd: HWND, heading: &str, content: &str, choices: &[(i32, String)]) -> io::Result<i32> {

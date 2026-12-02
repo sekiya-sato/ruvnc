@@ -1,12 +1,12 @@
+use crate::platform::windows::process::{
+    Handle, ServiceHandle, set_service_status, spawn_as, wide, win_error,
+};
 use std::{
     ffi::OsStr,
     fs,
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
-    os::windows::{
-        ffi::{OsStrExt, OsStringExt},
-        fs::MetadataExt,
-    },
+    os::windows::{ffi::OsStringExt, fs::MetadataExt},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -19,18 +19,13 @@ use std::{
 use subtle::ConstantTimeEq;
 use windows::{
     Win32::{
-        Foundation::{
-            CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
-        },
+        Foundation::{HANDLE, WAIT_OBJECT_0},
         System::{
             Com::CoTaskMemFree,
-            Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
             RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken},
             Services::*,
             Threading::{
-                CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-                GetExitCodeProcess, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
-                TerminateProcess, WaitForSingleObject,
+                CREATE_NO_WINDOW, GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
             },
         },
         UI::Shell::{FOLDERID_ProgramFiles, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath},
@@ -51,20 +46,6 @@ const MAX_CONFIG: usize = 65_536;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 static STOP: AtomicBool = AtomicBool::new(false);
 static LINK: OnceLock<Link> = OnceLock::new();
-
-struct ServiceHandle(SC_HANDLE);
-impl Drop for ServiceHandle {
-    fn drop(&mut self) {
-        let _ = unsafe { CloseServiceHandle(self.0) };
-    }
-}
-
-struct Handle(HANDLE);
-impl Drop for Handle {
-    fn drop(&mut self) {
-        let _ = unsafe { CloseHandle(self.0) };
-    }
-}
 
 struct Worker {
     process: Handle,
@@ -88,17 +69,9 @@ struct Link {
     token: [u8; 32],
 }
 
-fn other(error: windows::core::Error) -> io::Error {
-    io::Error::other(error)
-}
-
-fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
-    value.as_ref().encode_wide().chain(Some(0)).collect()
-}
-
 fn installed_path() -> io::Result<PathBuf> {
     let path = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KNOWN_FOLDER_FLAG(0), None) }
-        .map_err(other)?;
+        .map_err(win_error)?;
     let directory = unsafe { std::ffi::OsString::from_wide(path.as_wide()) };
     unsafe { CoTaskMemFree(Some(path.0.cast())) };
     Ok(PathBuf::from(directory).join("ruVNC").join("ruvnc.exe"))
@@ -128,7 +101,7 @@ pub fn adjacent_file(path: &Path) -> io::Result<String> {
 pub fn uninstall() -> io::Result<()> {
     let manager = ServiceHandle(
         unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
-            .map_err(other)?,
+            .map_err(win_error)?,
     );
     let service = ServiceHandle(
         unsafe {
@@ -138,10 +111,10 @@ pub fn uninstall() -> io::Result<()> {
                 SERVICE_STOP | SERVICE_QUERY_STATUS | windows::Win32::Storage::FileSystem::DELETE.0,
             )
         }
-        .map_err(other)?,
+        .map_err(win_error)?,
     );
     wait_stopped(&service)?;
-    unsafe { DeleteService(service.0) }.map_err(other)?;
+    unsafe { DeleteService(service.0) }.map_err(win_error)?;
     let exe = installed_path()?;
     let directory = exe.parent().unwrap().join(PRIVATE);
     for file in [CONFIG, PIN, LOG] {
@@ -304,7 +277,7 @@ pub fn install(args: Vec<String>, update_key: Option<&Path>) -> io::Result<()> {
     }
     let manager = ServiceHandle(
         unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CREATE_SERVICE) }
-            .map_err(other)?,
+            .map_err(win_error)?,
     );
     let directory = exe.parent().unwrap().join(PRIVATE);
     let cwd = exe.parent().unwrap();
@@ -375,10 +348,10 @@ pub fn install(args: Vec<String>, update_key: Option<&Path>) -> io::Result<()> {
                     PCWSTR::null(),
                 )
             }
-            .map_err(other)?,
+            .map_err(win_error)?,
         );
         files_created = false; // SCM now owns the persisted configuration.
-        unsafe { StartServiceW(service.0, None) }.map_err(other)
+        unsafe { StartServiceW(service.0, None) }.map_err(win_error)
     })();
     if files_created {
         for file in [CONFIG, PIN] {
@@ -397,7 +370,7 @@ pub fn dispatch() -> io::Result<()> {
         },
         SERVICE_TABLE_ENTRYW::default(),
     ];
-    unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }.map_err(other)
+    unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }.map_err(win_error)
 }
 
 unsafe extern "system" fn control(code: u32) {
@@ -417,27 +390,8 @@ unsafe extern "system" fn service_main(count: u32, values: *mut PWSTR) {
         None
     };
     let result =
-        set_status(status, SERVICE_RUNNING, 0).and_then(|()| supervise(attempt.as_deref()));
-    let _ = set_status(status, SERVICE_STOPPED, u32::from(result.is_err()));
-}
-
-fn set_status(
-    handle: SERVICE_STATUS_HANDLE,
-    state: SERVICE_STATUS_CURRENT_STATE,
-    code: u32,
-) -> io::Result<()> {
-    let status = SERVICE_STATUS {
-        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
-        dwCurrentState: state,
-        dwControlsAccepted: if state == SERVICE_RUNNING {
-            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
-        } else {
-            0
-        },
-        dwWin32ExitCode: code,
-        ..Default::default()
-    };
-    unsafe { SetServiceStatus(handle, &status) }.map_err(other)
+        set_service_status(status, SERVICE_RUNNING, 0).and_then(|()| supervise(attempt.as_deref()));
+    let _ = set_service_status(status, SERVICE_STOPPED, u32::from(result.is_err()));
 }
 
 fn valid_stage(name: &str) -> bool {
@@ -451,22 +405,22 @@ pub(crate) fn start(attempt: &str) -> io::Result<()> {
     }
     let manager = ServiceHandle(
         unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
-            .map_err(other)?,
+            .map_err(win_error)?,
     );
     let service =
-        ServiceHandle(unsafe { OpenServiceW(manager.0, NAME, SERVICE_START) }.map_err(other)?);
+        ServiceHandle(unsafe { OpenServiceW(manager.0, NAME, SERVICE_START) }.map_err(win_error)?);
     let argument = wide(attempt);
-    unsafe { StartServiceW(service.0, Some(&[PCWSTR(argument.as_ptr())])) }.map_err(other)
+    unsafe { StartServiceW(service.0, Some(&[PCWSTR(argument.as_ptr())])) }.map_err(win_error)
 }
 
 pub(crate) fn stop() -> io::Result<()> {
     let manager = ServiceHandle(
         unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
-            .map_err(other)?,
+            .map_err(win_error)?,
     );
     let service = ServiceHandle(
         unsafe { OpenServiceW(manager.0, NAME, SERVICE_STOP | SERVICE_QUERY_STATUS) }
-            .map_err(other)?,
+            .map_err(win_error)?,
     );
     wait_stopped(&service)
 }
@@ -476,7 +430,7 @@ fn wait_stopped(service: &ServiceHandle) -> io::Result<()> {
     let _ = unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) };
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        unsafe { QueryServiceStatus(service.0, &mut status) }.map_err(other)?;
+        unsafe { QueryServiceStatus(service.0, &mut status) }.map_err(win_error)?;
         if status.dwCurrentState == SERVICE_STOPPED {
             return Ok(());
         }
@@ -607,55 +561,23 @@ fn launch_worker(
         Handle(crate::uac::system_token(session)?)
     } else {
         let mut user = HANDLE::default();
-        unsafe { WTSQueryUserToken(session, &mut user) }.map_err(other)?;
+        unsafe { WTSQueryUserToken(session, &mut user) }.map_err(win_error)?;
         Handle(user)
     };
     let mut token = [0u8; 32];
     getrandom::fill(&mut token).map_err(io::Error::other)?;
     let secret: String = token.iter().map(|byte| format!("{byte:02x}")).collect();
-    let binary = wide(exe);
-    let directory = wide(cwd);
-    let mut command = wide(format!(
-        "\"{}\" service-worker {port} {secret}",
-        exe.display()
-    ));
     // ワーカーの標準出力とエラー出力をサービスのログへ渡す。
     let log = open_log(exe.parent().unwrap())?;
-    let log_handle = HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&log));
-    unsafe { SetHandleInformation(log_handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
-        .map_err(other)?;
-    let startup = STARTUPINFOW {
-        cb: size_of::<STARTUPINFOW>() as u32,
-        lpDesktop: PWSTR(w!("winsta0\\default").0.cast_mut()),
-        dwFlags: STARTF_USESTDHANDLES,
-        hStdOutput: log_handle,
-        hStdError: log_handle,
-        ..Default::default()
-    };
-    let mut info = PROCESS_INFORMATION::default();
-    let mut environment = std::ptr::null_mut();
-    unsafe { CreateEnvironmentBlock(&mut environment, Some(user.0), false) }.map_err(other)?;
-    let result = unsafe {
-        CreateProcessAsUserW(
-            Some(user.0),
-            PCWSTR(binary.as_ptr()),
-            Some(PWSTR(command.as_mut_ptr())),
-            None,
-            None,
-            true,
-            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
-            Some(environment),
-            PCWSTR(directory.as_ptr()),
-            &startup,
-            &mut info,
-        )
-    };
-    let _ = unsafe { DestroyEnvironmentBlock(environment) };
-    drop(log);
-    result.map_err(other)?;
-    drop(Handle(info.hThread));
+    let process = spawn_as(
+        user.0,
+        exe,
+        &format!("service-worker {port} {secret}"),
+        cwd,
+        Some(&log),
+    )?;
     Ok(Worker {
-        process: Handle(info.hProcess),
+        process,
         session,
         token,
     })

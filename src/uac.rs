@@ -6,10 +6,9 @@
 //! 管理者コンソールが終了すると、サービスは補助プロセスを止めて自身も停止し、登録は削除される。
 
 use std::{
-    ffi::OsStr,
     fs,
     io::{self, BufRead, Read, Seek, SeekFrom, Write},
-    os::windows::{ffi::OsStrExt, io::AsRawHandle, process::CommandExt},
+    os::windows::process::CommandExt,
     path::PathBuf,
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
@@ -17,11 +16,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::platform::windows::process::{
+    Handle, ServiceHandle, set_service_status, spawn_as, wide, win_error,
+};
 use windows::{
     Win32::{
-        Foundation::{
-            CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
-        },
+        Foundation::{HANDLE, WAIT_OBJECT_0},
         Security::{
             DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TOKEN_ALL_ACCESS,
             TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary, TokenSessionId,
@@ -29,14 +29,11 @@ use windows::{
         Storage::FileSystem::DELETE,
         System::{
             Console::SetConsoleCtrlHandler,
-            Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
             RemoteDesktop::WTSGetActiveConsoleSessionId,
             Services::*,
             Threading::{
-                CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-                GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
-                PROCESS_SYNCHRONIZE, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
-                WaitForSingleObject,
+                CREATE_NO_WINDOW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+                PROCESS_SYNCHRONIZE, TerminateProcess, WaitForSingleObject,
             },
         },
     },
@@ -50,28 +47,6 @@ const CONFIG: &str = "server-arguments";
 const LOG: &str = "uac.log";
 static STOP: AtomicBool = AtomicBool::new(false);
 static CONSOLE_DONE: AtomicBool = AtomicBool::new(false);
-
-struct Handle(HANDLE);
-impl Drop for Handle {
-    fn drop(&mut self) {
-        let _ = unsafe { CloseHandle(self.0) };
-    }
-}
-
-struct Sc(SC_HANDLE);
-impl Drop for Sc {
-    fn drop(&mut self) {
-        let _ = unsafe { CloseServiceHandle(self.0) };
-    }
-}
-
-fn other(error: windows::core::Error) -> io::Error {
-    io::Error::other(error)
-}
-
-fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
-    value.as_ref().encode_wide().chain(Some(0)).collect()
-}
 
 fn install_dir() -> PathBuf {
     let root = std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
@@ -109,7 +84,7 @@ pub fn run_console(arguments: Vec<String>) -> io::Result<()> {
     let manager = match unsafe {
         OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CREATE_SERVICE)
     } {
-        Ok(handle) => Sc(handle),
+        Ok(handle) => ServiceHandle(handle),
         Err(_) => {
             return Err(io::Error::other(
                 "--uac は管理者として起動したコンソールで実行してください",
@@ -156,26 +131,28 @@ pub fn run_console(arguments: Vec<String>) -> io::Result<()> {
 
     let result = (|| {
         let command = wide(format!("\"{}\" uac-service", exe.display()));
-        let service = Sc(unsafe {
-            CreateServiceW(
-                manager.0,
-                SERVICE,
-                w!("ruVNC UAC helper"),
-                SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS,
-                SERVICE_WIN32_OWN_PROCESS,
-                SERVICE_DEMAND_START,
-                SERVICE_ERROR_NORMAL,
-                PCWSTR(command.as_ptr()),
-                PCWSTR::null(),
-                None,
-                PCWSTR::null(),
-                PCWSTR::null(), // LocalSystem
-                PCWSTR::null(),
-            )
-        }
-        .map_err(other)?);
+        let service = ServiceHandle(
+            unsafe {
+                CreateServiceW(
+                    manager.0,
+                    SERVICE,
+                    w!("ruVNC UAC helper"),
+                    SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_DEMAND_START,
+                    SERVICE_ERROR_NORMAL,
+                    PCWSTR(command.as_ptr()),
+                    PCWSTR::null(),
+                    None,
+                    PCWSTR::null(),
+                    PCWSTR::null(), // LocalSystem
+                    PCWSTR::null(),
+                )
+            }
+            .map_err(win_error)?,
+        );
         let pid = wide(std::process::id().to_string());
-        unsafe { StartServiceW(service.0, Some(&[PCWSTR(pid.as_ptr())])) }.map_err(other)?;
+        unsafe { StartServiceW(service.0, Some(&[PCWSTR(pid.as_ptr())])) }.map_err(win_error)?;
         drop(service);
         let _ = unsafe { SetConsoleCtrlHandler(Some(console_control), true) };
 
@@ -211,9 +188,9 @@ pub fn run_console(arguments: Vec<String>) -> io::Result<()> {
 
 /// 補助サービスを停止して登録を削除する。登録がなければ何もしない。
 pub fn remove_service() -> io::Result<()> {
-    let manager = Sc(
+    let manager = ServiceHandle(
         unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
-            .map_err(other)?,
+            .map_err(win_error)?,
     );
     let Ok(service) = (unsafe {
         OpenServiceW(
@@ -224,7 +201,7 @@ pub fn remove_service() -> io::Result<()> {
     }) else {
         return Ok(());
     };
-    let service = Sc(service);
+    let service = ServiceHandle(service);
     let mut status = SERVICE_STATUS::default();
     let _ = unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) };
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -234,7 +211,7 @@ pub fn remove_service() -> io::Result<()> {
     {
         thread::sleep(Duration::from_millis(150));
     }
-    unsafe { DeleteService(service.0) }.map_err(other)
+    unsafe { DeleteService(service.0) }.map_err(win_error)
 }
 
 // ---------- LocalSystem サービス ----------
@@ -247,7 +224,7 @@ pub fn dispatch() -> io::Result<()> {
         },
         SERVICE_TABLE_ENTRYW::default(),
     ];
-    unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }.map_err(other)
+    unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }.map_err(win_error)
 }
 
 unsafe extern "system" fn control(code: u32) {
@@ -256,26 +233,11 @@ unsafe extern "system" fn control(code: u32) {
     }
 }
 
-fn set_status(handle: SERVICE_STATUS_HANDLE, state: SERVICE_STATUS_CURRENT_STATE, code: u32) {
-    let status = SERVICE_STATUS {
-        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
-        dwCurrentState: state,
-        dwControlsAccepted: if state == SERVICE_RUNNING {
-            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
-        } else {
-            0
-        },
-        dwWin32ExitCode: code,
-        ..Default::default()
-    };
-    let _ = unsafe { SetServiceStatus(handle, &status) };
-}
-
 unsafe extern "system" fn service_main(count: u32, values: *mut PWSTR) {
     let Ok(status) = (unsafe { RegisterServiceCtrlHandlerW(SERVICE, Some(control)) }) else {
         return;
     };
-    set_status(status, SERVICE_RUNNING, 0);
+    let _ = set_service_status(status, SERVICE_RUNNING, 0);
     // 起動した管理者コンソールのプロセスが生きている間だけ動く。
     let console = (count == 2 && !values.is_null())
         .then(|| unsafe { (*values.add(1)).to_string() }.ok())
@@ -290,7 +252,7 @@ unsafe extern "system" fn service_main(count: u32, values: *mut PWSTR) {
     if let Err(error) = &result {
         service_log(error.to_string());
     }
-    set_status(status, SERVICE_STOPPED, u32::from(result.is_err()));
+    let _ = set_service_status(status, SERVICE_STOPPED, u32::from(result.is_err()));
 }
 
 struct Helper {
@@ -350,7 +312,7 @@ pub(crate) fn system_token(session: u32) -> io::Result<HANDLE> {
             &mut own,
         )
     }
-    .map_err(other)?;
+    .map_err(win_error)?;
     let own = Handle(own);
     let mut token = HANDLE::default();
     unsafe {
@@ -363,7 +325,7 @@ pub(crate) fn system_token(session: u32) -> io::Result<HANDLE> {
             &mut token,
         )
     }
-    .map_err(other)?;
+    .map_err(win_error)?;
     let token = Handle(token);
     unsafe {
         SetTokenInformation(
@@ -373,7 +335,7 @@ pub(crate) fn system_token(session: u32) -> io::Result<HANDLE> {
             size_of::<u32>() as u32,
         )
     }
-    .map_err(other)?;
+    .map_err(win_error)?;
     let handle = token.0;
     std::mem::forget(token);
     Ok(handle)
@@ -388,48 +350,9 @@ fn launch_helper(session: u32) -> io::Result<Helper> {
         .create(true)
         .append(true)
         .open(private_dir().join(LOG))?;
-    let log_handle = HANDLE(log.as_raw_handle());
-    unsafe { SetHandleInformation(log_handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
-        .map_err(other)?;
-
     let exe = install_dir().join(EXE);
-    let binary = wide(&exe);
-    let mut command = wide(format!("\"{}\" uac-helper", exe.display()));
-    let directory = wide(install_dir());
-    let startup = STARTUPINFOW {
-        cb: size_of::<STARTUPINFOW>() as u32,
-        lpDesktop: PWSTR(w!("winsta0\\default").0.cast_mut()),
-        dwFlags: STARTF_USESTDHANDLES,
-        hStdOutput: log_handle,
-        hStdError: log_handle,
-        ..Default::default()
-    };
-    let mut info = PROCESS_INFORMATION::default();
-    let mut environment = std::ptr::null_mut();
-    unsafe { CreateEnvironmentBlock(&mut environment, Some(token.0), false) }.map_err(other)?;
-    let result = unsafe {
-        CreateProcessAsUserW(
-            Some(token.0),
-            PCWSTR(binary.as_ptr()),
-            Some(PWSTR(command.as_mut_ptr())),
-            None,
-            None,
-            true,
-            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
-            Some(environment),
-            PCWSTR(directory.as_ptr()),
-            &startup,
-            &mut info,
-        )
-    };
-    let _ = unsafe { DestroyEnvironmentBlock(environment) };
-    drop(log);
-    result.map_err(other)?;
-    drop(Handle(info.hThread));
-    Ok(Helper {
-        process: Handle(info.hProcess),
-        session,
-    })
+    let process = spawn_as(token.0, &exe, "uac-helper", &install_dir(), Some(&log))?;
+    Ok(Helper { process, session })
 }
 
 // ---------- 補助プロセス ----------
@@ -460,7 +383,7 @@ pub(crate) fn launch_as_session_user(arguments: &str) -> io::Result<UserProcess>
         Threading::GetCurrentProcessId,
     };
     let mut session = 0;
-    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }.map_err(other)?;
+    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }.map_err(win_error)?;
     let mut user = HANDLE::default();
     unsafe { WTSQueryUserToken(session, &mut user) }.map_err(|error| {
         io::Error::other(format!(
@@ -469,35 +392,9 @@ pub(crate) fn launch_as_session_user(arguments: &str) -> io::Result<UserProcess>
     })?;
     let user = Handle(user);
     let exe = std::env::current_exe()?;
-    let binary = wide(&exe);
-    let mut command = wide(format!("\"{}\" {arguments}", exe.display()));
     // 利用者が読めるインストール先を作業フォルダーにする。
-    let directory = wide(exe.parent().unwrap_or(&exe));
-    let startup = STARTUPINFOW {
-        cb: size_of::<STARTUPINFOW>() as u32,
-        lpDesktop: PWSTR(w!(r"winsta0\default").0.cast_mut()),
-        ..Default::default()
-    };
-    let mut info = PROCESS_INFORMATION::default();
-    let mut environment = std::ptr::null_mut();
-    unsafe { CreateEnvironmentBlock(&mut environment, Some(user.0), false) }.map_err(other)?;
-    let result = unsafe {
-        CreateProcessAsUserW(
-            Some(user.0),
-            PCWSTR(binary.as_ptr()),
-            Some(PWSTR(command.as_mut_ptr())),
-            None,
-            None,
-            false,
-            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
-            Some(environment),
-            PCWSTR(directory.as_ptr()),
-            &startup,
-            &mut info,
-        )
-    };
-    let _ = unsafe { DestroyEnvironmentBlock(environment) };
-    result.map_err(other)?;
-    drop(Handle(info.hThread));
-    Ok(UserProcess(Handle(info.hProcess)))
+    let directory = exe.parent().unwrap_or(&exe);
+    Ok(UserProcess(spawn_as(
+        user.0, &exe, arguments, directory, None,
+    )?))
 }

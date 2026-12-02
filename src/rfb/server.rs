@@ -7,7 +7,7 @@ use std::time::Duration;
 use super::codec::*;
 use super::{
     CursorShape, IO_TIMEOUT, Input, MAX_RECTANGLES, Password, PixelFormat, Rect, Version, auth,
-    configure, framebuffer_area, invalid, read_array, read_text, read_u32,
+    configure, framebuffer_area, invalid, read_array, read_u32, skip_text,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -163,8 +163,9 @@ fn read_message(stream: &mut TcpStream) -> io::Result<Option<Message>> {
             })
         }
         6 => {
+            // ClientCutText: the clipboard is not shared.
             read_array::<3>(stream)?;
-            read_text(stream)?;
+            skip_text(stream)?;
             Message::Ignore
         }
         251 => {
@@ -186,162 +187,12 @@ fn send_updates(
     receiver: &Receiver<io::Result<Message>>,
     mut on_update: impl FnMut(),
 ) -> io::Result<()> {
-    let (mut width, mut height) = desktop.size();
-    let mut format = PixelFormat::RGB;
-    let mut encodings = Encodings::default();
-    let mut pending: Option<Rect> = None;
-    let mut synced = false;
-    let mut force = false;
-    let mut resizing = false;
-    let mut cursor_sent = None;
-    let mut encoder = Encoder::default();
-    let mut writer = io::BufWriter::with_capacity(64 * 1024, stream);
-    let mut mirror = Mirror::default();
-
+    let mut session = UpdateSession::new(desktop, stream);
     loop {
-        if let Some(rect) = pending {
-            let changed = desktop.refresh()?;
-            if desktop.size() != (width, height) {
-                (width, height) = desktop.size();
-                framebuffer_area(width, height)?;
-                let encoding = if encodings.extended_size {
-                    EXTENDED_DESKTOP_SIZE
-                } else if encodings.desktop_size {
-                    DESKTOP_SIZE
-                } else {
-                    return Err(invalid("viewer requires reconnection for desktop resize"));
-                };
-                write_size(&mut writer, width, height, encoding, 0, 0)?;
-                pending = None;
-                synced = false;
-                force = false;
-                resizing = true;
-                cursor_sent = None;
-                mirror.valid = false;
-            } else {
-                let cursor = desktop
-                    .cursor()
-                    .filter(|shape| {
-                        encodings.cursor
-                            && cursor_sent
-                                .as_ref()
-                                .is_none_or(|last| !Arc::ptr_eq(last, shape))
-                    })
-                    .cloned();
-                let pixels = desktop.pixels();
-                let have_pixels = pixels.len() == usize::from(width) * usize::from(height);
-                let full =
-                    rect.x == 0 && rect.y == 0 && rect.width == width && rect.height == height;
-
-                // A cursor-only update must not satisfy the first full request while the source
-                // is still waiting for an initial image.
-                if have_pixels && (changed || force || cursor.is_some()) {
-                    'send: {
-                        let mut moves = Vec::new();
-                        let mut dirty = Vec::new();
-                        if force || changed && (!full || !synced) {
-                            dirty.push(rect);
-                        } else if changed {
-                            if let Some(damage) = desktop.damage() {
-                                if damage.moves.len() == 1
-                                    && encodings.copy_rect
-                                    && damage.moves[0].fits(width, height)
-                                {
-                                    moves.push(damage.moves[0]);
-                                } else {
-                                    dirty
-                                        .extend(damage.moves.iter().map(|entry| entry.destination));
-                                }
-                                dirty.extend_from_slice(&damage.rectangles);
-                                if dirty.is_empty() && moves.is_empty() {
-                                    dirty.push(rect);
-                                }
-                                if dirty.len() > 64
-                                    || dirty.iter().any(|candidate| !candidate.fits(width, height))
-                                    || dirty
-                                        .iter()
-                                        .map(|candidate| candidate.area())
-                                        .sum::<usize>()
-                                        >= rect.area() * 3 / 4
-                                {
-                                    moves.clear();
-                                    dirty.clear();
-                                    dirty.push(rect);
-                                }
-                            } else {
-                                dirty.push(rect);
-                            }
-                        }
-                        let cached_full = full && (changed || force);
-                        let stride = usize::from(width);
-                        let covers_all = dirty.iter().any(|entry| {
-                            (entry.x, entry.y, entry.width, entry.height) == (0, 0, width, height)
-                        });
-                        mirror.apply_moves(&moves, stride);
-                        let rectangles: Vec<_> = if mirror.valid && !force {
-                            // Capture damage is often far coarser than the change: drop the tiles
-                            // the viewer already shows.
-                            dirty
-                                .iter()
-                                .flat_map(|rect| rect.tiles(256, 64))
-                                .filter(|tile| mirror.differs(*tile, stride, pixels))
-                                .collect()
-                        } else if encodings.pixels == TIGHT {
-                            // Small enough tiles isolate photo and video areas, which then qualify
-                            // for JPEG (16,384 pixels or more). On a busy 1920x1080 desktop this
-                            // sent 6% less than 1024x256 tiles at the default quality. The largest
-                            // framebuffer stays near 2,000 tiles.
-                            dirty.iter().flat_map(|rect| rect.tiles(256, 64)).collect()
-                        } else {
-                            dirty
-                        };
-                        if rectangles.is_empty() && moves.is_empty() && cursor.is_none() && !force {
-                            // Nothing visible changed: keep the request pending.
-                            break 'send;
-                        }
-                        let count = rectangles.len() + moves.len() + usize::from(cursor.is_some());
-                        if count > usize::from(MAX_RECTANGLES) {
-                            return Err(invalid("too many capture rectangles"));
-                        }
-                        write_header(&mut writer, count as u16)?;
-                        if let Some(shape) = cursor {
-                            write_cursor(&mut writer, format, &shape)?;
-                            cursor_sent = Some(shape);
-                        }
-                        for entry in moves {
-                            writer.write_all(&entry.destination.encode())?;
-                            writer.write_all(&COPY_RECT.to_be_bytes())?;
-                            writer.write_all(&entry.source_x.to_be_bytes())?;
-                            writer.write_all(&entry.source_y.to_be_bytes())?;
-                        }
-                        for &rect in &rectangles {
-                            encoder.rectangle(
-                                &mut writer,
-                                EncodeOptions {
-                                    encoding: encodings.pixels,
-                                    quality: encodings.quality,
-                                    format,
-                                },
-                                rect,
-                                usize::from(width),
-                                pixels,
-                            )?;
-                        }
-                        writer.flush()?;
-                        mirror.record(&rectangles, stride, pixels, covers_all);
-                        if changed || force {
-                            synced = cached_full;
-                            resizing = false;
-                        }
-                        pending = None;
-                        force = false;
-                        on_update();
-                    }
-                }
-            }
+        if session.pending.is_some() && session.try_send()? {
+            on_update();
         }
-
-        let message = if pending.is_some() {
+        let message = if session.pending.is_some() {
             match receiver.recv_timeout(Duration::from_millis(5)) {
                 Ok(message) => message?,
                 Err(RecvTimeoutError::Timeout) => continue,
@@ -353,42 +204,290 @@ fn send_updates(
                 Err(_) => return Ok(()),
             }
         };
+        session.handle(message)?;
+    }
+}
+
+/// Per-viewer state of the update loop: what the viewer asked for and what it already has.
+struct UpdateSession<'a, W: Write> {
+    desktop: &'a mut dyn Desktop,
+    writer: io::BufWriter<W>,
+    width: u16,
+    height: u16,
+    format: PixelFormat,
+    encodings: Encodings,
+    /// The union of the requested areas not answered yet.
+    pending: Option<Rect>,
+    /// The viewer shows the complete framebuffer as of the last change.
+    synced: bool,
+    /// The pending area must be sent even if nothing changed (non-incremental request).
+    force: bool,
+    /// Input is dropped until the first update after a resize, so clicks use the new layout.
+    resizing: bool,
+    cursor_sent: Option<Arc<CursorShape>>,
+    encoder: Encoder,
+    mirror: Mirror,
+}
+
+/// How the desktop changed since the viewer's last update.
+#[derive(Clone, Copy)]
+struct Change {
+    changed: bool,
+    force: bool,
+    synced: bool,
+}
+
+impl<'a, W: Write> UpdateSession<'a, W> {
+    fn new(desktop: &'a mut dyn Desktop, stream: W) -> Self {
+        let (width, height) = desktop.size();
+        Self {
+            desktop,
+            writer: io::BufWriter::with_capacity(64 * 1024, stream),
+            width,
+            height,
+            format: PixelFormat::RGB,
+            encodings: Encodings::default(),
+            pending: None,
+            synced: false,
+            force: false,
+            resizing: false,
+            cursor_sent: None,
+            encoder: Encoder::default(),
+            mirror: Mirror::default(),
+        }
+    }
+
+    fn handle(&mut self, message: Message) -> io::Result<()> {
         match message {
-            Message::PixelFormat(new_format) => {
-                format = new_format;
-                synced = false;
-                force |= pending.is_some();
-                cursor_sent = None;
+            Message::PixelFormat(format) => {
+                self.format = format;
+                self.synced = false;
+                self.force |= self.pending.is_some();
+                self.cursor_sent = None;
             }
-            Message::Encodings(new_encodings) => {
-                encodings = new_encodings;
-                cursor_sent = None;
+            Message::Encodings(encodings) => {
+                self.encodings = encodings;
+                self.cursor_sent = None;
             }
             Message::Resize => {
-                if encodings.extended_size {
-                    write_size(&mut writer, width, height, EXTENDED_DESKTOP_SIZE, 1, 1)?;
+                // The server's display layout is protected: refuse with reason 1, status 1.
+                if self.encodings.extended_size {
+                    write_size(
+                        &mut self.writer,
+                        self.width,
+                        self.height,
+                        EXTENDED_DESKTOP_SIZE,
+                        1,
+                        1,
+                    )?;
                 }
             }
             Message::Request {
                 mut rect,
                 incremental,
             } => {
-                rect.width = rect.width.min(width.saturating_sub(rect.x));
-                rect.height = rect.height.min(height.saturating_sub(rect.y));
+                rect.width = rect.width.min(self.width.saturating_sub(rect.x));
+                rect.height = rect.height.min(self.height.saturating_sub(rect.y));
                 if rect.width == 0 || rect.height == 0 {
-                    if pending.is_none() {
-                        write_header(&mut writer, 0)?;
-                        writer.flush()?;
+                    if self.pending.is_none() {
+                        write_header(&mut self.writer, 0)?;
+                        self.writer.flush()?;
                     }
                 } else {
-                    pending = Some(pending.map_or(rect, |previous| previous.union(rect)));
-                    force |= !incremental || !synced;
+                    self.pending = Some(self.pending.map_or(rect, |previous| previous.union(rect)));
+                    self.force |= !incremental || !self.synced;
                 }
             }
-            Message::Input(event) if !resizing => desktop.input(event)?,
+            Message::Input(event) if !self.resizing => self.desktop.input(event)?,
             Message::Input(_) | Message::Ignore => (),
         }
+        Ok(())
     }
+
+    /// Answers the pending request if there is something to send. Returns whether an update
+    /// with pixels or a cursor went out; otherwise the request stays pending.
+    fn try_send(&mut self) -> io::Result<bool> {
+        let Some(rect) = self.pending else {
+            return Ok(false);
+        };
+        let changed = self.desktop.refresh()?;
+        if self.desktop.size() != (self.width, self.height) {
+            self.announce_resize()?;
+            return Ok(false);
+        }
+        let (width, height) = (self.width, self.height);
+        let cursor = self
+            .desktop
+            .cursor()
+            .filter(|shape| {
+                self.encodings.cursor
+                    && self
+                        .cursor_sent
+                        .as_ref()
+                        .is_none_or(|last| !Arc::ptr_eq(last, shape))
+            })
+            .cloned();
+        let pixels = self.desktop.pixels();
+        // A cursor-only update must not satisfy the first full request while the source is
+        // still waiting for an initial image.
+        let have_pixels = pixels.len() == usize::from(width) * usize::from(height);
+        if !have_pixels || !(changed || self.force || cursor.is_some()) {
+            return Ok(false);
+        }
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let full = (rect.x, rect.y, rect.width, rect.height) == (0, 0, width, height);
+        let change = Change {
+            changed,
+            force: self.force,
+            synced: self.synced,
+        };
+        let (moves, dirty) = plan_damage(
+            rect,
+            whole,
+            change,
+            self.desktop.damage(),
+            self.encodings.copy_rect,
+        );
+        let covers_all = dirty
+            .iter()
+            .any(|entry| (entry.x, entry.y, entry.width, entry.height) == (0, 0, width, height));
+        let stride = usize::from(width);
+        self.mirror.apply_moves(&moves, stride);
+        let rectangles: Vec<_> = if self.mirror.valid && !self.force {
+            // Capture damage is often far coarser than the change: drop the tiles the viewer
+            // already shows.
+            dirty
+                .iter()
+                .flat_map(|rect| rect.tiles(256, 64))
+                .filter(|tile| self.mirror.differs(*tile, stride, pixels))
+                .collect()
+        } else if self.encodings.pixels == TIGHT {
+            // Small enough tiles isolate photo and video areas, which then qualify for JPEG
+            // (16,384 pixels or more). On a busy 1920x1080 desktop this sent 6% less than
+            // 1024x256 tiles at the default quality. The largest framebuffer stays near
+            // 2,000 tiles.
+            dirty.iter().flat_map(|rect| rect.tiles(256, 64)).collect()
+        } else {
+            dirty
+        };
+        if rectangles.is_empty() && moves.is_empty() && cursor.is_none() && !self.force {
+            // Nothing visible changed: keep the request pending.
+            return Ok(false);
+        }
+        let count = rectangles.len() + moves.len() + usize::from(cursor.is_some());
+        if count > usize::from(MAX_RECTANGLES) {
+            return Err(invalid("too many capture rectangles"));
+        }
+        write_header(&mut self.writer, count as u16)?;
+        if let Some(shape) = cursor {
+            write_cursor(&mut self.writer, self.format, &shape)?;
+            self.cursor_sent = Some(shape);
+        }
+        for entry in moves {
+            self.writer.write_all(&entry.destination.encode())?;
+            self.writer.write_all(&COPY_RECT.to_be_bytes())?;
+            self.writer.write_all(&entry.source_x.to_be_bytes())?;
+            self.writer.write_all(&entry.source_y.to_be_bytes())?;
+        }
+        let options = EncodeOptions {
+            encoding: self.encodings.pixels,
+            quality: self.encodings.quality,
+            format: self.format,
+        };
+        for &rect in &rectangles {
+            self.encoder
+                .rectangle(&mut self.writer, options, rect, stride, pixels)?;
+        }
+        self.writer.flush()?;
+        self.mirror.record(&rectangles, stride, pixels, covers_all);
+        if changed || self.force {
+            self.synced = full;
+            self.resizing = false;
+        }
+        self.pending = None;
+        self.force = false;
+        Ok(true)
+    }
+
+    /// Tells the viewer about a new desktop size; it requests the new framebuffer afterwards.
+    fn announce_resize(&mut self) -> io::Result<()> {
+        (self.width, self.height) = self.desktop.size();
+        framebuffer_area(self.width, self.height)?;
+        let encoding = if self.encodings.extended_size {
+            EXTENDED_DESKTOP_SIZE
+        } else if self.encodings.desktop_size {
+            DESKTOP_SIZE
+        } else {
+            return Err(invalid("viewer requires reconnection for desktop resize"));
+        };
+        write_size(&mut self.writer, self.width, self.height, encoding, 0, 0)?;
+        self.pending = None;
+        self.synced = false;
+        self.force = false;
+        self.resizing = true;
+        self.cursor_sent = None;
+        self.mirror.valid = false;
+        Ok(())
+    }
+}
+
+/// Chooses the CopyRect moves and dirty rectangles that answer a request for `rect`.
+///
+/// Damage only describes the change from the previous frame, so it is used only when the
+/// viewer already has that frame in full. A single move becomes CopyRect; when the damage is
+/// fragmented, out of bounds or covers most of the request, the whole request is sent.
+fn plan_damage(
+    rect: Rect,
+    whole: Rect,
+    change: Change,
+    damage: Option<&Damage>,
+    copy_rect: bool,
+) -> (Vec<MoveRect>, Vec<Rect>) {
+    let Change {
+        changed,
+        force,
+        synced,
+    } = change;
+    let full =
+        (rect.x, rect.y, rect.width, rect.height) == (whole.x, whole.y, whole.width, whole.height);
+    if force || changed && (!full || !synced) {
+        return (Vec::new(), vec![rect]);
+    }
+    if !changed {
+        return (Vec::new(), Vec::new()); // Cursor only.
+    }
+    let Some(damage) = damage else {
+        return (Vec::new(), vec![rect]);
+    };
+    let mut moves = Vec::new();
+    let mut dirty = Vec::new();
+    if damage.moves.len() == 1 && copy_rect && damage.moves[0].fits(whole.width, whole.height) {
+        moves.push(damage.moves[0]);
+    } else {
+        dirty.extend(damage.moves.iter().map(|entry| entry.destination));
+    }
+    dirty.extend_from_slice(&damage.rectangles);
+    if dirty.is_empty() && moves.is_empty() {
+        dirty.push(rect);
+    }
+    if dirty.len() > 64
+        || dirty
+            .iter()
+            .any(|candidate| !candidate.fits(whole.width, whole.height))
+        || dirty
+            .iter()
+            .map(|candidate| candidate.area())
+            .sum::<usize>()
+            >= rect.area() * 3 / 4
+    {
+        return (Vec::new(), vec![rect]);
+    }
+    (moves, dirty)
 }
 
 /// The framebuffer as the viewer has it, so unchanged tiles can be left out.
@@ -599,5 +698,104 @@ impl Desktop for TestScreen {
 
     fn refresh(&mut self) -> io::Result<bool> {
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    const WHOLE: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: 1000,
+        height: 1000,
+    };
+
+    fn rect(x: u16, y: u16, width: u16, height: u16) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn synced(changed: bool) -> Change {
+        Change {
+            changed,
+            force: false,
+            synced: true,
+        }
+    }
+
+    #[test]
+    fn unsynced_or_forced_requests_send_the_whole_area() {
+        let damage = Damage {
+            rectangles: vec![rect(0, 0, 10, 10)],
+            moves: vec![],
+        };
+        let unsynced = Change {
+            changed: true,
+            force: false,
+            synced: false,
+        };
+        let (moves, dirty) = plan_damage(WHOLE, WHOLE, unsynced, Some(&damage), true);
+        assert!(moves.is_empty());
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty[0].area(), WHOLE.area());
+        let forced = Change {
+            force: true,
+            ..synced(false)
+        };
+        let (_, dirty) = plan_damage(WHOLE, WHOLE, forced, None, true);
+        assert_eq!(dirty[0].area(), WHOLE.area());
+    }
+
+    #[test]
+    fn cursor_only_updates_have_no_rectangles() {
+        let (moves, dirty) = plan_damage(WHOLE, WHOLE, synced(false), None, true);
+        assert!(moves.is_empty() && dirty.is_empty());
+    }
+
+    #[test]
+    fn a_single_move_becomes_copy_rect() {
+        let damage = Damage {
+            rectangles: vec![rect(0, 900, 1000, 100)],
+            moves: vec![MoveRect {
+                source_x: 0,
+                source_y: 100,
+                destination: rect(0, 0, 1000, 800),
+            }],
+        };
+        let (moves, dirty) = plan_damage(WHOLE, WHOLE, synced(true), Some(&damage), true);
+        assert_eq!(moves.len(), 1);
+        assert_eq!(dirty.len(), 1);
+        // Without CopyRect the destination counts as dirty, which now covers most of the area.
+        let (moves, dirty) = plan_damage(WHOLE, WHOLE, synced(true), Some(&damage), false);
+        assert!(moves.is_empty());
+        assert_eq!(dirty[0].area(), WHOLE.area());
+    }
+
+    #[test]
+    fn fragmented_or_invalid_damage_falls_back_to_the_request() {
+        let many = Damage {
+            rectangles: (0..65).map(|i| rect(i, 0, 1, 1)).collect(),
+            moves: vec![],
+        };
+        let (_, dirty) = plan_damage(WHOLE, WHOLE, synced(true), Some(&many), true);
+        assert_eq!(dirty.len(), 1);
+        let outside = Damage {
+            rectangles: vec![rect(990, 0, 20, 20)],
+            moves: vec![],
+        };
+        let (_, dirty) = plan_damage(WHOLE, WHOLE, synced(true), Some(&outside), true);
+        assert_eq!(dirty[0].area(), WHOLE.area());
+        let small = Damage {
+            rectangles: vec![rect(10, 10, 20, 20)],
+            moves: vec![],
+        };
+        let (_, dirty) = plan_damage(WHOLE, WHOLE, synced(true), Some(&small), true);
+        assert_eq!(dirty[0].area(), 400);
     }
 }

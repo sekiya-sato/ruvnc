@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use super::codec::*;
 use super::{
     IO_TIMEOUT, InputSender, MAX_RECTANGLES, Password, PixelFormat, Rect, Version, auth, configure,
-    framebuffer_area, invalid, read_array, read_text, read_u32,
+    framebuffer_area, invalid, read_array, read_text, read_u32, skip_text,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -334,9 +334,10 @@ impl Client {
                 }
                 2 => (), // Bell.
                 3 => {
+                    // ServerCutText: the clipboard is not shared.
                     self.socket().set_read_timeout(Some(IO_TIMEOUT))?;
                     read_array::<3>(&mut self.stream)?;
-                    read_text(&mut self.stream)?;
+                    skip_text(&mut self.stream)?;
                 }
                 kind => return Err(invalid(format!("unsupported RFB server message: {kind}"))),
             }

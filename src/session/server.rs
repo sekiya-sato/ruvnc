@@ -136,14 +136,7 @@ pub fn serve(
                 let started = std::time::Instant::now();
                 let mut channel = "TLS";
                 let result = service.handle(socket, acceptor, &who, &mut channel).await;
-                let elapsed = started.elapsed().as_secs_f64();
-                match result {
-                    Ok(()) => crate::log_info!("{who}: {channel} closed ({elapsed:.1}s)"),
-                    Err(error) if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => {
-                        crate::log_info!("{who}: {channel} closed by peer ({elapsed:.1}s)")
-                    }
-                    Err(error) => crate::log_error!("{who}: {channel} failed ({elapsed:.1}s): {error}"),
-                }
+                crate::log::closed(&who, channel, started, &result);
             });
         }
         Ok(())
@@ -162,6 +155,7 @@ where
         channel: &mut &'static str,
     ) -> io::Result<()> {
         socket.set_nodelay(true)?;
+        rfb::enable_keepalive(&socket)?;
         let mut tls = tokio::time::timeout(TIMEOUT, acceptor.accept(socket)).await??;
         let session = tls.get_ref().1;
         let alpn = session.alpn_protocol();

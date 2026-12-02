@@ -1,3 +1,4 @@
+use crate::platform::windows::process::Handle;
 use std::{
     ffi::{OsStr, OsString},
     fs,
@@ -8,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
+    Foundation::WAIT_OBJECT_0,
     System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
 };
 
@@ -17,13 +18,6 @@ const PASSWORD: &str = "RUVNC_RESTART_PASSWORD";
 const EXE: &str = "ruvnc.exe";
 const PREFIX: &str = "ruvnc-update-";
 const START_TIMEOUT: Duration = Duration::from_secs(10);
-
-struct Process(HANDLE);
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = unsafe { CloseHandle(self.0) };
-    }
-}
 
 pub(super) fn stage(exe: &[u8], password: Option<&str>) -> io::Result<()> {
     let running = std::env::current_exe()?;
@@ -113,7 +107,7 @@ pub(super) fn apply(mut args: impl Iterator<Item = OsString>) -> io::Result<()> 
     let running = directory.parent().unwrap().join(EXE);
     let backup = directory.join("old.exe");
     let ready = directory.join("ready");
-    let parent = Process(
+    let parent = Handle(
         unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, parent) }.map_err(io::Error::other)?,
     );
     fs::File::create_new(directory.join("armed"))?;

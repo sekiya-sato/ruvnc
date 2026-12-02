@@ -804,44 +804,6 @@ fn point(lparam: LPARAM) -> POINT {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{OriginalViewport, POINT, fit_client_size, scale_percent};
-
-    #[test]
-    fn scale_percent_uses_the_limiting_axis() {
-        assert_eq!(scale_percent([960, 1080], [1920, 1080]), Some(50));
-        assert_eq!(scale_percent([2304, 1296], [1920, 1080]), Some(120));
-        assert_eq!(scale_percent([0, 600], [1920, 1080]), None);
-    }
-
-    #[test]
-    fn initial_fit_uses_the_limiting_axis_and_keeps_native_size_when_possible() {
-        assert_eq!(fit_client_size([3840, 2160], [1904, 980]), [1742, 980]);
-        assert_eq!(fit_client_size([3840, 2160], [1200, 1500]), [1200, 675]);
-        assert_eq!(fit_client_size([1024, 768], [1904, 980]), [1024, 768]);
-    }
-
-    #[test]
-    fn original_viewport_maps_scrolled_pixels_and_ignores_letterboxing() {
-        let viewport = OriginalViewport::new([400, 400], [800, 300], [600, 600]);
-        assert_eq!(viewport.pan, [400, 0]);
-        assert_eq!(
-            viewport.remote_point(POINT { x: 0, y: 50 }, false),
-            Some((400, 0))
-        );
-        assert_eq!(
-            viewport.remote_point(POINT { x: 399, y: 349 }, false),
-            Some((799, 299))
-        );
-        assert_eq!(viewport.remote_point(POINT { x: 0, y: 49 }, false), None);
-        assert_eq!(
-            viewport.remote_point(POINT { x: 400, y: 350 }, true),
-            Some((799, 299))
-        );
-    }
-}
-
 unsafe extern "system" fn callback(
     hwnd: HWND,
     message: u32,
@@ -1041,4 +1003,42 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OriginalViewport, POINT, fit_client_size, scale_percent};
+
+    #[test]
+    fn scale_percent_uses_the_limiting_axis() {
+        assert_eq!(scale_percent([960, 1080], [1920, 1080]), Some(50));
+        assert_eq!(scale_percent([2304, 1296], [1920, 1080]), Some(120));
+        assert_eq!(scale_percent([0, 600], [1920, 1080]), None);
+    }
+
+    #[test]
+    fn initial_fit_uses_the_limiting_axis_and_keeps_native_size_when_possible() {
+        assert_eq!(fit_client_size([3840, 2160], [1904, 980]), [1742, 980]);
+        assert_eq!(fit_client_size([3840, 2160], [1200, 1500]), [1200, 675]);
+        assert_eq!(fit_client_size([1024, 768], [1904, 980]), [1024, 768]);
+    }
+
+    #[test]
+    fn original_viewport_maps_scrolled_pixels_and_ignores_letterboxing() {
+        let viewport = OriginalViewport::new([400, 400], [800, 300], [600, 600]);
+        assert_eq!(viewport.pan, [400, 0]);
+        assert_eq!(
+            viewport.remote_point(POINT { x: 0, y: 50 }, false),
+            Some((400, 0))
+        );
+        assert_eq!(
+            viewport.remote_point(POINT { x: 399, y: 349 }, false),
+            Some((799, 299))
+        );
+        assert_eq!(viewport.remote_point(POINT { x: 0, y: 49 }, false), None);
+        assert_eq!(
+            viewport.remote_point(POINT { x: 400, y: 350 }, true),
+            Some((799, 299))
+        );
+    }
 }

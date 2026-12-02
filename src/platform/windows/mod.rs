@@ -4,6 +4,7 @@ pub mod cursor;
 mod file_dialog;
 mod input;
 mod password;
+pub(crate) mod process;
 mod secure;
 pub mod viewer;
 pub use capture::Capture;

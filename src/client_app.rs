@@ -366,17 +366,24 @@ fn window(
         quality: Option<u8>,
     }
 
-    let mut current = Frame {
-        width: client.width,
-        height: client.height,
-        pixels: Arc::new(pixels),
-        cursor: client.cursor(),
-        sequence: 0,
-        encodings: client.encoding_counts(),
-        encoding: client.image_encoding(),
-        link_kbps: client.link_kbps(),
-        quality: client.quality(),
-    };
+    impl Frame {
+        /// The client's state after an update, with its pixels already copied out.
+        fn snapshot(client: &Client, pixels: Vec<u32>, sequence: u64) -> Self {
+            Self {
+                width: client.width,
+                height: client.height,
+                pixels: Arc::new(pixels),
+                cursor: client.cursor(),
+                sequence,
+                encodings: client.encoding_counts(),
+                encoding: client.image_encoding(),
+                link_kbps: client.link_kbps(),
+                quality: client.quality(),
+            }
+        }
+    }
+
+    let mut current = Frame::snapshot(&client, pixels, 0);
     enable_per_monitor_dpi();
     // Open a provisional window so the monitor and menu can be measured.
     let mut window = Window::new(
@@ -430,17 +437,7 @@ fn window(
                         .unwrap_or_default();
                     pixels.clear();
                     pixels.extend_from_slice(image);
-                    *next = Some(Ok(Frame {
-                        width: client.width,
-                        height: client.height,
-                        pixels: Arc::new(pixels),
-                        cursor: client.cursor(),
-                        sequence,
-                        encodings: client.encoding_counts(),
-                        encoding: client.image_encoding(),
-                        link_kbps: client.link_kbps(),
-                        quality: client.quality(),
-                    }));
+                    *next = Some(Ok(Frame::snapshot(&client, pixels, sequence)));
                 }
                 Err(error) => {
                     *producer.lock().unwrap() = Some(Err(error));

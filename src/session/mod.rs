@@ -189,23 +189,30 @@ pub fn connect_screen(
     let mut config = files.client_config()?;
     let name = ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
     config.alpn_protocols = vec![RFB_V2_ALPN.to_vec(), RFB_ALPN.to_vec()];
-    let mut audio_config = config.clone();
-    audio_config.alpn_protocols = vec![AUDIO_ALPN.to_vec()];
-    let mut update_config = config.clone();
-    update_config.alpn_protocols = vec![UPDATE_ALPN.to_vec()];
-    let mut file_config = config.clone();
-    file_config.alpn_protocols = vec![FILE_ALPN.to_vec()];
+    let endpoint = |port: u16, alpn: &[u8]| {
+        let mut config = config.clone();
+        config.alpn_protocols = vec![alpn.to_vec()];
+        Endpoint {
+            host: host.to_owned(),
+            port,
+            name: name.clone(),
+            config: Arc::new(config),
+        }
+    };
+    let audio = endpoint(audio_port.unwrap_or(port), AUDIO_ALPN);
+    let update = endpoint(port, UPDATE_ALPN);
+    let transfer = endpoint(port, FILE_ALPN);
     let (local, bridge) = local_pair()?;
     let (notify, accepted) = std::sync::mpsc::sync_channel(1);
     let remote_host = host.to_owned();
-    let endpoint = name.clone();
+    let server_name = name.clone();
     std::thread::Builder::new()
         .name("ruvnc-screen-tls".to_owned())
         .spawn(move || {
             let result = runtime().and_then(|runtime| {
                 runtime.block_on(async {
                     let mut tunnel =
-                        connect_tls(&remote_host, port, endpoint, Arc::new(config)).await?;
+                        connect_tls(&remote_host, port, server_name, Arc::new(config)).await?;
                     let mut ticket = EMPTY_TICKET;
                     tokio::time::timeout(TIMEOUT, tunnel.read_exact(&mut ticket)).await??;
                     let mut update_ticket = EMPTY_TICKET;
@@ -253,30 +260,15 @@ pub fn connect_screen(
         .map_err(io::Error::other)??;
     let client = Client::with_options(local, password, options)?;
     let audio = (ticket != EMPTY_TICKET).then(|| AudioPeer {
-        endpoint: Endpoint {
-            host: host.to_owned(),
-            port: audio_port.unwrap_or(port),
-            name: name.clone(),
-            config: Arc::new(audio_config),
-        },
+        endpoint: audio,
         ticket,
     });
     let transfer = (file_ticket != EMPTY_TICKET).then(|| crate::transfer::FilePeer {
-        endpoint: Endpoint {
-            host: host.to_owned(),
-            port,
-            name: name.clone(),
-            config: Arc::new(file_config),
-        },
+        endpoint: transfer,
         ticket: file_ticket,
     });
     let update = (update_ticket != EMPTY_TICKET).then(|| crate::update::UpdatePeer {
-        endpoint: Endpoint {
-            host: host.to_owned(),
-            port,
-            name,
-            config: Arc::new(update_config),
-        },
+        endpoint: update,
         ticket: update_ticket,
         signature: None,
     });
@@ -314,5 +306,6 @@ async fn connect_tls(
 ) -> io::Result<TlsStream<tokio::net::TcpStream>> {
     let tcp = tokio::time::timeout(TIMEOUT, tokio::net::TcpStream::connect((host, port))).await??;
     tcp.set_nodelay(true)?;
+    crate::rfb::enable_keepalive(&tcp)?;
     tokio::time::timeout(TIMEOUT, TlsConnector::from(config).connect(name, tcp)).await?
 }

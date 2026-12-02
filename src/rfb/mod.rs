@@ -170,8 +170,26 @@ pub fn framebuffer_area(width: u16, height: u16) -> io::Result<usize> {
     Ok(area)
 }
 
+/// Idle time before TCP keepalive probes start, and the time between probes (UltraVNC uses
+/// the same values). Without them a half-open connection, such as after a Wi-Fi drop, holds a
+/// connection slot and the input control as long as the screen stays still.
+const KEEPALIVE_TIME: Duration = Duration::from_secs(10);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Detects dead peers on an idle connection with TCP keepalive.
+pub(crate) fn enable_keepalive<S>(socket: &S) -> io::Result<()>
+where
+    for<'s> socket2::SockRef<'s>: From<&'s S>,
+{
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(KEEPALIVE_TIME)
+        .with_interval(KEEPALIVE_INTERVAL);
+    socket2::SockRef::from(socket).set_tcp_keepalive(&keepalive)
+}
+
 fn configure(stream: &TcpStream) -> io::Result<()> {
     stream.set_nodelay(true)?;
+    enable_keepalive(stream)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))
 }
@@ -194,6 +212,18 @@ fn read_text(stream: &mut impl Read) -> io::Result<String> {
     let mut bytes = vec![0; length];
     stream.read_exact(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Discards a length-prefixed text such as cut text, which ruVNC does not use. Unlike
+/// `read_text` it has no size limit: the bytes are read and dropped, never stored, so a
+/// large clipboard on the other side does not end the session.
+fn skip_text(stream: &mut impl Read) -> io::Result<()> {
+    let length = u64::from(read_u32(stream)?);
+    let skipped = io::copy(&mut stream.take(length), &mut io::sink())?;
+    if skipped != length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {

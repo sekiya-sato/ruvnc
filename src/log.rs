@@ -64,6 +64,24 @@ pub fn endpoints(peer: std::net::SocketAddr, local: Option<std::net::SocketAddr>
     }
 }
 
+/// 接続 1 本の終了をログに残す。相手からの切断はエラーにしない。
+pub fn closed(who: &str, channel: &str, started: std::time::Instant, result: &std::io::Result<()>) {
+    use std::io::ErrorKind;
+    let elapsed = started.elapsed().as_secs_f64();
+    match result {
+        Ok(()) => crate::log_info!("{who}: {channel} closed ({elapsed:.1}s)"),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
+            ) =>
+        {
+            crate::log_info!("{who}: {channel} closed by peer ({elapsed:.1}s)")
+        }
+        Err(error) => crate::log_error!("{who}: {channel} failed ({elapsed:.1}s): {error}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

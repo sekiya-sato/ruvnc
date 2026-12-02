@@ -19,7 +19,7 @@ use windows::Win32::{
         Input::KeyboardAndMouse::*,
         WindowsAndMessaging::{
             GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, SM_CXVIRTUALSCREEN,
-            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+            SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
         },
     },
 };
@@ -222,7 +222,7 @@ impl Injector {
             )?;
         }
 
-        for (bit, press, release) in BUTTONS {
+        for (bit, press, release) in buttons_for_desktop() {
             if self.buttons & bit != 0 && buttons & bit == 0 {
                 send_mouse(release, 0, 0, 0)?;
                 self.buttons &= !bit;
@@ -254,12 +254,26 @@ const BUTTONS: [(u8, MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS); 3] = [
     (4, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
 ];
 
+/// RFB のボタン 1 (主ボタン) と 3 を、サーバーの左右入れ替え設定に合わせた物理ボタンにする。
+/// `SendInput` は物理ボタンとして扱われ、左利き設定では Windows が左右を入れ替えるため
+/// (UltraVNC も `SM_SWAPBUTTON` を見て入れ替える)。
+fn buttons_for_desktop() -> [(u8, MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS); 3] {
+    let mut buttons = BUTTONS;
+    if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+        buttons[0].1 = MOUSEEVENTF_RIGHTDOWN;
+        buttons[0].2 = MOUSEEVENTF_RIGHTUP;
+        buttons[2].1 = MOUSEEVENTF_LEFTDOWN;
+        buttons[2].2 = MOUSEEVENTF_LEFTUP;
+    }
+    buttons
+}
+
 impl Injector {
     pub fn release(&mut self) {
         for (_, key, _) in self.keys.drain(..).rev() {
             let _ = send_key(key, false);
         }
-        for (bit, _, release) in BUTTONS {
+        for (bit, _, release) in buttons_for_desktop() {
             if self.buttons & bit != 0 {
                 let _ = send_mouse(release, 0, 0, 0);
             }

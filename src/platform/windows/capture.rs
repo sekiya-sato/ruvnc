@@ -63,6 +63,8 @@ pub struct Capture {
     display: Option<u32>,
     recovery: Option<(Instant, Instant)>,
     injector: Option<Injector>,
+    /// 直前の入力を Windows が拒否した。ログを繰り返さないために使う。
+    input_rejected: bool,
 }
 
 /// 接続時に画面を取り込めるようになるまで待つ時間。
@@ -190,6 +192,7 @@ impl Capture {
             allow_sas,
             display,
             recovery: None,
+            input_rejected: false,
             injector: (!view_only)
                 .then(|| Injector::new(bounds, allow_sas))
                 .transpose()?,
@@ -527,10 +530,16 @@ impl Desktop for Capture {
 
     fn input(&mut self, event: Input) -> io::Result<()> {
         if let Some(injector) = &mut self.injector {
-            let result = injector.apply(event);
-            // 取り込みの復帰待ちの間は、デスクトップの切り替えで拒否されても接続を切らない。
-            if self.recovery.is_none() {
-                result?;
+            // Windows が入力を拒否しても接続は切らない (UltraVNC も SendInput の結果を無視する)。
+            // UAC やロック画面への切り替え直後、権限の高いウィンドウが前面にあるときに起きる。
+            // 続けて失敗する間は最初の 1 回だけ記録する。
+            match injector.apply(event) {
+                Ok(()) => self.input_rejected = false,
+                Err(error) if !self.input_rejected && self.recovery.is_none() => {
+                    crate::log_error!("Input: {error}");
+                    self.input_rejected = true;
+                }
+                Err(_) => (),
             }
         }
         Ok(())

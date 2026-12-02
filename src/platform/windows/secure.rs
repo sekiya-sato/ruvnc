@@ -179,6 +179,7 @@ impl SecureCapture {
         if let Some(capture) = self.capture.take() {
             if !capture.pixels().is_empty() {
                 self.frozen = capture.pixels().to_vec();
+                self.size = capture.size();
             }
             if let Some(cursor) = capture.cursor() {
                 self.cursor = Some(cursor.clone());
@@ -199,7 +200,8 @@ impl Desktop for SecureCapture {
     }
 
     fn size(&self) -> (u16, u16) {
-        self.size
+        // 取り込み中は解像度の変更に追従する。サーバーが DesktopSize で相手に知らせる。
+        self.capture.as_ref().map_or(self.size, Capture::size)
     }
 
     fn name(&self) -> &str {
@@ -233,12 +235,18 @@ impl Desktop for SecureCapture {
                 return Ok(false);
             }
             match Capture::open(self.view_only, self.allow_sas, self.display) {
-                Ok(capture) if capture.size() == self.size => {
+                Ok(capture) => {
                     crate::log_error!("UAC: capture resumed on {}", self.desktop);
+                    if capture.size() != self.size {
+                        // 停止中に解像度が変わった。古い画像は新しい大きさに合わないので捨てる。
+                        let (width, height) = capture.size();
+                        crate::log_error!("UAC: desktop size is now {width}x{height}");
+                        self.size = (width, height);
+                        self.frozen = vec![0; usize::from(width) * usize::from(height)];
+                    }
                     self.fallback = None;
                     self.capture = Some(capture);
                 }
-                Ok(_) => return Err(io::Error::other("the desktop size changed")),
                 Err(_) => {
                     self.next_open = now + RETRY_INTERVAL;
                     return Ok(false);

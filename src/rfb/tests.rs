@@ -559,3 +559,31 @@ fn copyrect_retains_source_rows_when_regions_overlap() {
         .unwrap();
     assert_eq!(frame, [0, 1, 2, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
 }
+
+#[test]
+fn large_cut_text_is_skipped_without_ending_the_session() {
+    let (server, mut client) = local_pair();
+    let worker = thread::spawn(move || {
+        serve_test_screen(server, &Password::new(b"testvnc").unwrap(), || {}).unwrap();
+    });
+    let password = Password::new(b"testvnc").unwrap();
+    let version = Version::read(&mut client).unwrap();
+    version.write(&mut client).unwrap();
+    auth::client(&mut client, version, &password).unwrap();
+    client.write_all(&[1]).unwrap();
+    read_array::<20>(&mut client).unwrap();
+    read_text(&mut client).unwrap();
+
+    // ClientCutText well over the 64 KiB text limit, then a normal request.
+    let text = vec![b'x'; MAX_TEXT * 4];
+    let mut message = vec![6, 0, 0, 0];
+    message.extend((text.len() as u32).to_be_bytes());
+    message.extend(&text);
+    client.write_all(&message).unwrap();
+    client.write_all(&[3, 0, 0, 0, 0, 0, 0, 1, 0, 1]).unwrap();
+    assert_eq!(read_array::<4>(&mut client).unwrap(), [0, 0, 0, 1]);
+    read_array::<12>(&mut client).unwrap(); // Rectangle header, Raw.
+    read_array::<4>(&mut client).unwrap(); // One 32-bit pixel.
+    drop(client);
+    worker.join().unwrap();
+}
