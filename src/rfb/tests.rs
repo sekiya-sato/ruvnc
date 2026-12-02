@@ -217,10 +217,12 @@ fn lossless_encodings_round_trip_with_multiple_updates() {
         }
     }
 
-    for (encoding, counter) in [
-        (Encoding::Raw, 0),
-        (Encoding::Zrle, 2),
-        (Encoding::Tight, 3),
+    // 130x67 is two 256x64 tiles. Tight always tiles; the others send the first full
+    // update as one rectangle and tile the later ones to skip unchanged areas.
+    for (encoding, counter, rectangles) in [
+        (Encoding::Raw, 0, 5),
+        (Encoding::Zrle, 2, 5),
+        (Encoding::Tight, 3, 6),
     ] {
         let (server, client) = local_pair();
         let worker = thread::spawn(move || {
@@ -253,7 +255,7 @@ fn lossless_encodings_round_trip_with_multiple_updates() {
                 assert_eq!(pixel, (value << 16) | ((255 - value) << 8) | (value / 2));
             }
         }
-        assert_eq!(client.encoding_counts()[counter], 3);
+        assert_eq!(client.encoding_counts()[counter], rectangles);
         drop(client);
         worker.join().unwrap();
     }
@@ -411,6 +413,86 @@ fn tight_jpeg_has_matching_dimensions_and_colors() {
             assert!(a.abs_diff(b) < 14, "{want:#x} vs {actual:#x}");
         }
     }
+}
+
+#[test]
+fn unchanged_tiles_are_not_resent() {
+    // The capture reports the whole screen as changed, but only one 256x64 tile
+    // really changes.
+    struct CoarseDamage {
+        pixels: Vec<u32>,
+        step: u32,
+        damage: Damage,
+    }
+    impl Desktop for CoarseDamage {
+        fn size(&self) -> (u16, u16) {
+            (512, 128)
+        }
+        fn name(&self) -> &str {
+            "coarse damage test"
+        }
+        fn pixels(&self) -> &[u32] {
+            &self.pixels
+        }
+        fn damage(&self) -> Option<&Damage> {
+            Some(&self.damage)
+        }
+        fn refresh(&mut self) -> io::Result<bool> {
+            self.step += 1;
+            if self.step > 1 {
+                self.pixels[512 * 100 + 300] = self.step;
+            }
+            Ok(self.step <= 3)
+        }
+    }
+
+    let (server, client) = local_pair();
+    let worker = thread::spawn(move || {
+        let result = serve(
+            server,
+            &Password::new(b"testvnc").unwrap(),
+            || {
+                Ok(Box::new(CoarseDamage {
+                    pixels: vec![7; 512 * 128],
+                    step: 0,
+                    damage: Damage {
+                        rectangles: vec![Rect {
+                            x: 0,
+                            y: 0,
+                            width: 512,
+                            height: 128,
+                        }],
+                        moves: vec![],
+                    },
+                }))
+            },
+            || {},
+        );
+        if let Err(error) = result {
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset, "{error}");
+        }
+    });
+    let mut client = Client::with_options(
+        client,
+        &Password::new(b"testvnc").unwrap(),
+        ClientOptions {
+            encoding: Encoding::Tight,
+            quality: None,
+        },
+    )
+    .unwrap();
+    client.update(false).unwrap();
+    assert_eq!(client.encoding_counts()[3], 4);
+    // The first update sends all four tiles. Later damage covers all four, but only
+    // the tile at (256, 64) changed.
+    let pixels = client.update(true).unwrap();
+    assert_eq!(pixels[512 * 100 + 300], 2);
+    assert_eq!(client.encoding_counts()[3], 5);
+    let pixels = client.update(true).unwrap();
+    assert_eq!(pixels[512 * 100 + 300], 3);
+    assert_eq!(client.encoding_counts()[3], 6);
+    drop(client);
+    worker.join().unwrap();
 }
 
 #[test]
