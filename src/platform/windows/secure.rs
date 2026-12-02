@@ -117,20 +117,21 @@ impl SecureCapture {
     pub fn open(view_only: bool, allow_sas: bool, display: Option<u32>) -> io::Result<Self> {
         follow_input_desktop();
         let desktop = thread_desktop_name().unwrap_or_else(|| "Default".into());
-        let (capture, size, frozen) = match Capture::open(view_only, allow_sas, display) {
-            Ok(capture) => {
-                let size = capture.size();
-                (Some(capture), size, Vec::new())
-            }
-            // 接続開始時に UAC やロック画面で取得できない場合も、接続を切らずに黒画面で復帰を待つ。
-            Err(error) if is_desktop_access_lost(&error) => {
-                let size = output_size(display)?;
-                crate::log_error!("UAC: capture unavailable on {desktop}: {error}; waiting");
-                let black = vec![0; usize::from(size.0) * usize::from(size.1)];
-                (None, size, black)
-            }
-            Err(error) => return Err(error),
-        };
+        let (capture, size, frozen) =
+            match Capture::open_waking(view_only, allow_sas, display, true) {
+                Ok(capture) => {
+                    let size = capture.size();
+                    (Some(capture), size, Vec::new())
+                }
+                // 接続開始時に UAC やロック画面で取得できない場合も、接続を切らずに黒画面で復帰を待つ。
+                Err(error) if is_desktop_access_lost(&error) => {
+                    let size = output_size(display)?;
+                    crate::log_error!("UAC: capture unavailable on {desktop}: {error}; waiting");
+                    let black = vec![0; usize::from(size.0) * usize::from(size.1)];
+                    (None, size, black)
+                }
+                Err(error) => return Err(error),
+            };
         Ok(Self {
             size,
             capture,

@@ -17,6 +17,7 @@ use windows::Win32::{
     UI::{
         Controls::{SetScrollInfo, ShowScrollBar},
         HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+        Input::Ime::{HIMC, ImmAssociateContext},
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, GetCapture, GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY,
             VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RWIN, VK_SCROLL, VK_TAB,
@@ -29,7 +30,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::rfb::{Input, InputSender};
 
-use super::input::{ALT, CONTROL, ESCAPE, INJECTION_MARKER, TAB, WIN, viewer_keysym};
+use super::input::{ALT, CONTROL, ESCAPE, INJECTION_MARKER, TAB, WIN, is_ime_key, viewer_keysym};
 
 const SUBCLASS_ID: usize = 1;
 const HOOKED_KEY: u32 = WM_APP + 1;
@@ -66,6 +67,8 @@ pub struct Controls {
     hwnd: HWND,
     menu: HMENU,
     hook: HHOOK,
+    /// 外す前の IME。閉じるときに戻す。
+    ime: HIMC,
     state: Box<State>,
 }
 
@@ -436,6 +439,13 @@ impl Controls {
                 return Err(io::Error::other(error));
             }
         };
+        // ビューアのウィンドウから IME を外す。手元で日本語入力が始まらず、
+        // キーがそのまま接続先へ届き、接続先の IME で変換できる (UltraVNC と同じ)。
+        let ime = if input_enabled {
+            unsafe { ImmAssociateContext(hwnd, HIMC::default()) }
+        } else {
+            HIMC::default()
+        };
         HOOK.with_borrow_mut(|hook| {
             *hook = Some(HookState {
                 hwnd,
@@ -448,6 +458,7 @@ impl Controls {
             hwnd,
             menu,
             hook,
+            ime,
             state,
         })
     }
@@ -607,6 +618,9 @@ impl Drop for Controls {
                 let _ = UnhookWindowsHookEx(self.hook);
             }
             if IsWindow(Some(self.hwnd)).as_bool() {
+                if !self.ime.is_invalid() {
+                    ImmAssociateContext(self.hwnd, self.ime);
+                }
                 let _ = RemoveWindowSubclass(self.hwnd, Some(callback), SUBCLASS_ID);
                 let _ = SetMenu(self.hwnd, None);
             }
@@ -993,7 +1007,10 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     || matches!(vk, VK_TAB | VK_ESCAPE) && key.flags.contains(LLKHF_ALTDOWN)
                     || vk == VK_ESCAPE && unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) } < 0;
                 let active = unsafe { GetForegroundWindow() } == hook.hwnd;
-                if !was_swallowed && (released || !hook.enabled || !active || !special) {
+                // 半角/全角などの IME キーは手元の IME に渡すと日本語入力が始まってしまうため、
+                // Scroll Lock に関係なく常に横取りして接続先へ送る。
+                let grab = active && (is_ime_key(vk) || hook.enabled && special);
+                if !was_swallowed && (released || !grab) {
                     return false;
                 }
                 if !released {

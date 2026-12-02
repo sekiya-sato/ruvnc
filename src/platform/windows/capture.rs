@@ -17,7 +17,7 @@ use crate::rfb::{
     CursorShape, Damage, Desktop, Input, MAX_CURSOR_SIDE, MoveRect, Rect, framebuffer_area,
 };
 
-use super::input::{Injector, KEEP_AWAKE, wake_display};
+use super::input::{Injector, KEEP_AWAKE, wake_display, wake_monitor};
 
 fn desktop_access_lost(error: &windows::core::Error) -> bool {
     matches!(error.code(), DXGI_ERROR_ACCESS_LOST | E_ACCESSDENIED)
@@ -65,7 +65,59 @@ pub struct Capture {
     injector: Option<Injector>,
 }
 
+/// 接続時に画面を取り込めるようになるまで待つ時間。
+const CONNECT_WAIT: Duration = Duration::from_secs(8);
+
 impl Capture {
+    /// クライアントの接続時に開く。モニターが消灯中で取り込めなければ点灯させて待つ。
+    ///
+    /// 省電力で消えた画面は DXGI で複製できないことがあり、そのままでは接続が失敗する。
+    /// `stop_on_access_lost` が真なら、UAC やロック画面で取り込めないときはすぐに返す。
+    pub(super) fn open_waking(
+        view_only: bool,
+        allow_sas: bool,
+        display: Option<u32>,
+        stop_on_access_lost: bool,
+    ) -> io::Result<Self> {
+        let started = Instant::now();
+        let mut woke = false;
+        loop {
+            let error = match Self::open(view_only, allow_sas, display) {
+                Ok(capture) => {
+                    if woke {
+                        crate::log_info!(
+                            "screen capture ready after {:.1}s",
+                            started.elapsed().as_secs_f64()
+                        );
+                    }
+                    return Ok(capture);
+                }
+                Err(error) => error,
+            };
+            if stop_on_access_lost && is_desktop_access_lost(&error) {
+                return Err(error);
+            }
+            if started.elapsed() >= CONNECT_WAIT {
+                return Err(error);
+            }
+            if !woke {
+                crate::log_info!("screen capture unavailable ({error}); waking the monitor");
+                woke = true;
+            }
+            wake_monitor();
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// クライアント接続用。消灯中のモニターを起こしてから開く。
+    pub fn open_for_client(
+        view_only: bool,
+        allow_sas: bool,
+        display: Option<u32>,
+    ) -> io::Result<Self> {
+        Self::open_waking(view_only, allow_sas, display, false)
+    }
+
     pub fn open(view_only: bool, allow_sas: bool, display: Option<u32>) -> io::Result<Self> {
         let (adapter, output, desc) = select_output(display)?;
         let bounds = desc.DesktopCoordinates;

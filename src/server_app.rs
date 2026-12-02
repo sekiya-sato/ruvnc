@@ -207,6 +207,9 @@ pub fn run(
         return Err("Windows service mode requires Windows".into());
     }
     let password = vnc_password;
+    // 待ち受け中に PC がスリープすると接続できなくなるため、スリープだけを防ぐ。
+    #[cfg(windows)]
+    ruvnc::platform::windows::keep_system_awake();
     let desktop = ruvnc::rfb::SharedDesktop::new(move || {
         if test_pattern {
             Ok(ruvnc::rfb::test_desktop())
@@ -314,9 +317,9 @@ fn open_desktop(
                 view_only, allow_sas, display,
             )?));
         }
-        Ok(Box::new(ruvnc::platform::windows::Capture::open(
-            view_only, allow_sas, display,
-        )?))
+        Ok(Box::new(
+            ruvnc::platform::windows::Capture::open_for_client(view_only, allow_sas, display)?,
+        ))
     }
     #[cfg(not(windows))]
     {

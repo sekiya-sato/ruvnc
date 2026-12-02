@@ -9,7 +9,10 @@ use windows::Win32::{
     Security::{GetTokenInformation, TOKEN_QUERY, TokenUIAccess},
     System::{
         LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
-        Power::{ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
+        Power::{
+            ES_AWAYMODE_REQUIRED, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+            SetThreadExecutionState,
+        },
         Threading::{GetCurrentProcess, OpenProcessToken},
     },
     UI::{
@@ -55,6 +58,41 @@ pub(super) fn wake_display(interval: Duration) {
     }
     *last = Some(now);
     unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+}
+
+/// 消灯中のモニターを今すぐ点灯させる。
+///
+/// Windows 8 以降は `SetThreadExecutionState` だけでは消えた画面が点かないため、
+/// UltraVNC と同じく、差し引きゼロのマウス移動を1組送って入力があったことにする。
+pub(super) fn wake_monitor() {
+    unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+    for dy in [1, -1] {
+        let _ = send_mouse(MOUSEEVENTF_MOVE, 0, dy, 0);
+    }
+}
+
+/// サーバーが待ち受けている間、PC が省電力の待機 (スリープ) に入らないようにする。
+///
+/// スリープ中はネットワークも止まり、クライアントから接続できない。モニターの消灯は止めない。
+/// `ES_CONTINUOUS` は呼んだスレッドが生きている間だけ効くため、専用のスレッドで保持する。
+pub fn keep_system_awake() {
+    let spawned = std::thread::Builder::new()
+        .name("ruvnc-power".into())
+        .spawn(|| {
+            let previous = unsafe {
+                SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED)
+            };
+            if previous.0 == 0 {
+                crate::log_error!("could not prevent the PC from sleeping");
+                return;
+            }
+            loop {
+                std::thread::park();
+            }
+        });
+    if let Err(error) = spawned {
+        crate::log_error!("could not prevent the PC from sleeping: {error}");
+    }
 }
 
 pub(super) struct Injector {
@@ -238,9 +276,14 @@ impl Drop for Injector {
 
 fn send_key(key: Key, down: bool) -> io::Result<()> {
     let (virtual_key, scan, flags) = match key {
+        // IME のキーにはスキャンコードも付ける。IME が実キーと同じに扱えるようにする (UltraVNC と同じ)。
         Key::Virtual(vk, extended) => (
             vk,
-            0,
+            if is_ime_key(vk) {
+                (unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) }) as u16 & 0xff
+            } else {
+                0
+            },
             if extended {
                 KEYEVENTF_EXTENDEDKEY
             } else {
@@ -427,7 +470,33 @@ const SPECIAL: &[(u32, VIRTUAL_KEY, bool)] = &[
     (0xff22, VK_NONCONVERT, false),
     (0xff23, VK_CONVERT, false),
     (0xff27, VK_KANA, false),
+    // 日本語キーボードの IME キー。UltraVNC と同じ対応にする。
+    // 半角/全角キーは押すたびに 0xF3 と 0xF4 が入れ替わる。
+    (0xff28, VK_DBE_SBCSCHAR, false),     // XK_Zenkaku (半角/全角)
+    (0xff29, VK_DBE_DBCSCHAR, false),     // XK_Hankaku (半角/全角)
+    (0xff2a, VK_KANJI, false),            // XK_Zenkaku_Hankaku (他のビューア向け)
+    (0xff30, VK_DBE_ALPHANUMERIC, false), // XK_Eisu_toggle (英数)
+    (0xff26, VK_DBE_KATAKANA, false),     // XK_Katakana
+    (0xff25, VK_DBE_HIRAGANA, false),     // XK_Hiragana (カタカナひらがな)
+    (0xff24, VK_DBE_ROMAN, false),        // XK_Romaji
 ];
+
+/// クライアントの IME に渡さず、そのまま接続先へ送るキー。
+pub(super) fn is_ime_key(vk: VIRTUAL_KEY) -> bool {
+    matches!(
+        vk,
+        VK_KANJI
+            | VK_KANA
+            | VK_CONVERT
+            | VK_NONCONVERT
+            | VK_DBE_ALPHANUMERIC
+            | VK_DBE_KATAKANA
+            | VK_DBE_HIRAGANA
+            | VK_DBE_SBCSCHAR
+            | VK_DBE_DBCSCHAR
+            | VK_DBE_ROMAN
+    )
+}
 
 fn has_ui_access() -> io::Result<bool> {
     let mut token = HANDLE::default();

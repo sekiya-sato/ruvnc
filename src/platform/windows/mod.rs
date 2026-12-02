@@ -8,6 +8,7 @@ mod secure;
 pub mod viewer;
 pub use capture::Capture;
 pub use file_dialog::Transfer;
+pub use input::keep_system_awake;
 pub use password::{confirm, prompt_password, show_error};
 pub use secure::SecureCapture;
 
