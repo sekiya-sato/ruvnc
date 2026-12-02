@@ -1,3 +1,6 @@
+// ダブルクリックでコンソールを開かない。コマンドラインからは呼び出し元のコンソールへ出力する。
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod client_app;
 mod config;
 mod server_app;
@@ -7,6 +10,19 @@ use std::{ffi::OsString, path::Path};
 type AppResult = Result<(), Box<dyn std::error::Error>>;
 
 fn main() -> AppResult {
+    #[cfg(windows)]
+    ruvnc::platform::windows::console::attach_parent();
+    let result = run();
+    #[cfg(windows)]
+    if let Err(error) = &result
+        && !ruvnc::platform::windows::console::has_output()
+    {
+        ruvnc::platform::windows::show_error(&error.to_string());
+    }
+    result
+}
+
+fn run() -> AppResult {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next();
     match mode.as_deref().and_then(|value| value.to_str()) {

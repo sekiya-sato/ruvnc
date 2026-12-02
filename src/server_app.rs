@@ -5,6 +5,9 @@ pub fn run(
     mut args: impl Iterator<Item = String>,
     config: crate::config::ServerConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // 前面で動くサーバーをダブルクリックしたときは、ログを表示するコンソールを開く。
+    #[cfg(windows)]
+    ruvnc::platform::windows::console::ensure_console();
     let mut address = config.listen.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
     let mut port = config.port.unwrap_or(5900);
     let mut display = config.display;
@@ -120,7 +123,9 @@ pub fn run(
     }
     let password = match password.or_else(ruvnc::update::restart_password) {
         Some(value) => value,
-        None => rpassword::prompt_password("VNC password: ")?,
+        None => {
+            ruvnc::prompt_password("サーバーの VNC パスワードを設定してください (1～8 文字)。")?
+        }
     };
     let vnc_password = ruvnc::rfb::Password::new(password.as_bytes())?;
     if service || uac {

@@ -199,7 +199,7 @@ mod probe {
         };
         let password = match password {
             Some(value) => value,
-            None => rpassword::prompt_password("VNC password: ")?,
+            None => ruvnc::prompt_password("VNC password")?,
         };
         ruvnc::rfb::Password::new(password.as_bytes())?;
         if password.contains(['\r', '\n']) {

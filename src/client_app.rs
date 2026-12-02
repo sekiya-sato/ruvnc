@@ -91,7 +91,7 @@ pub fn run(
     }
     let password = match password {
         Some(value) => ruvnc::rfb::Password::new(value.as_bytes())?,
-        None => ruvnc::read_password()?,
+        None => ruvnc::read_password(&target)?,
     };
     let (mut client, audio_peer, mut update_peer, transfer, tls_version) = if tls.configured() {
         let connection =

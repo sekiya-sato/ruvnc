@@ -41,6 +41,9 @@ pub enum ClientSection {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConnections {
+    /// 全接続先で共通に使うクライアント証明書と CA。接続先ごとの `tls` の項目が優先される。
+    #[serde(default)]
+    pub tls: TlsConfig,
     pub connections: Vec<ClientConfig>,
 }
 
@@ -112,7 +115,13 @@ impl Config {
         })?;
         let profiles = match &mut config.client {
             Some(ClientSection::Single(client)) => std::slice::from_mut(client.as_mut()),
-            Some(ClientSection::Multiple(clients)) => clients.connections.as_mut_slice(),
+            Some(ClientSection::Multiple(clients)) => {
+                clients.tls.resolve_paths(directory);
+                for client in &mut clients.connections {
+                    client.tls.inherit(&clients.tls);
+                }
+                clients.connections.as_mut_slice()
+            }
             None => &mut [],
         };
         for client in profiles {
@@ -135,6 +144,19 @@ impl Config {
 }
 
 impl TlsConfig {
+    /// 未指定の項目を共通設定から補う。
+    fn inherit(&mut self, shared: &Self) {
+        for (own, common) in [
+            (&mut self.ca, &shared.ca),
+            (&mut self.cert, &shared.cert),
+            (&mut self.key, &shared.key),
+        ] {
+            if own.is_none() {
+                own.clone_from(common);
+            }
+        }
+    }
+
     fn resolve_paths(&mut self, directory: &Path) {
         for path in [&mut self.ca, &mut self.cert, &mut self.key]
             .into_iter()
@@ -148,5 +170,37 @@ impl TlsConfig {
 fn resolve(directory: &Path, path: &mut PathBuf) {
     if path.is_relative() {
         *path = directory.join(&*path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connections_inherit_shared_tls_unless_overridden() {
+        let json = r#"{
+            "client": {
+                "tls": { "ca": "ca.pem", "cert": "client.pem", "key": "client-key.pem" },
+                "connections": [
+                    { "name": "a", "target": "127.0.0.1::15901" },
+                    { "name": "b", "target": "127.0.0.1::15902", "tls": { "cert": "other.pem" } }
+                ]
+            }
+        }"#;
+        let config: Config = serde_json::from_str(json).unwrap();
+        let Some(ClientSection::Multiple(mut clients)) = config.client else {
+            panic!("expected connections");
+        };
+        for client in &mut clients.connections {
+            client.tls.inherit(&clients.tls);
+        }
+        let [a, b] = clients.connections.as_slice() else {
+            panic!("expected two connections");
+        };
+        assert_eq!(a.tls.cert.as_deref(), Some(Path::new("client.pem")));
+        assert_eq!(a.tls.ca.as_deref(), Some(Path::new("ca.pem")));
+        assert_eq!(b.tls.cert.as_deref(), Some(Path::new("other.pem")));
+        assert_eq!(b.tls.key.as_deref(), Some(Path::new("client-key.pem")));
     }
 }
