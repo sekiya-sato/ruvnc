@@ -29,7 +29,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::rfb::{Input, InputSender};
 
-use super::input::{ALT, CONTROL, DELETE, ESCAPE, INJECTION_MARKER, TAB, WIN, viewer_keysym};
+use super::input::{ALT, CONTROL, ESCAPE, INJECTION_MARKER, TAB, WIN, viewer_keysym};
 
 const SUBCLASS_ID: usize = 1;
 const HOOKED_KEY: u32 = WM_APP + 1;
@@ -38,8 +38,6 @@ const STATUS_COMMAND: usize = 101;
 const FILE_COMMAND: usize = 102;
 const ABOUT_COMMAND: usize = 103;
 const ORIGINAL_COMMAND: usize = 104;
-const ORIGINAL_OFF: PCWSTR = w!("原寸表示Off");
-const ORIGINAL_ON: PCWSTR = w!("原寸表示On");
 
 pub enum Command {
     Update,
@@ -48,7 +46,6 @@ pub enum Command {
     About,
 }
 const COMMANDS: &[(PCWSTR, &[u32])] = &[
-    (w!("Ctrl+Alt+Del"), &[CONTROL, ALT, DELETE]),
     (w!("Win"), &[WIN]),
     (w!("Alt+Tab"), &[ALT, TAB]),
     (w!("Win+D"), &[WIN, b'd' as u32]),
@@ -87,6 +84,8 @@ struct State {
     pending: Vec<Input>,
     input_enabled: bool,
     command: Option<Command>,
+    /// メニューに表示中の (原寸表示か, 倍率 %)。変わったときだけ書き換える。
+    label: Option<(bool, u32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -301,6 +300,16 @@ pub fn fit_to_work_area(window: &Window, width: u16, height: u16) -> io::Result<
     .map_err(io::Error::other)
 }
 
+/// ウィンドウに合わせて縦横比を保ったときの、原寸に対する倍率 (%)。
+fn scale_percent(client: [i32; 2], remote: [u16; 2]) -> Option<u32> {
+    if client.iter().any(|&length| length <= 0) || remote.contains(&0) {
+        return None;
+    }
+    let scale = (f64::from(client[0]) / f64::from(remote[0]))
+        .min(f64::from(client[1]) / f64::from(remote[1]));
+    Some((scale * 100.0).round() as u32)
+}
+
 fn fit_client_size(remote: [u16; 2], available: [i32; 2]) -> [i32; 2] {
     let [width, height] = remote.map(f64::from);
     let scale = (f64::from(available[0]) / width)
@@ -363,6 +372,7 @@ impl Controls {
             pending: Vec::new(),
             input_enabled,
             command: None,
+            label: None,
         });
         let menu = unsafe { CreateMenu() }.map_err(io::Error::other)?;
         let setup = (|| -> windows::core::Result<()> {
@@ -373,7 +383,7 @@ impl Controls {
             }
             unsafe {
                 // メニューバーの項目にはチェック印が出ないため、状態を文字で示す。
-                AppendMenuW(menu, MF_STRING, ORIGINAL_COMMAND, ORIGINAL_OFF)?;
+                AppendMenuW(menu, MF_STRING, ORIGINAL_COMMAND, w!("原寸表示Off"))?;
                 if updates {
                     AppendMenuW(menu, MF_STRING, UPDATE_COMMAND, w!("サーバ更新"))?;
                 }
@@ -450,6 +460,7 @@ impl Controls {
         &mut self,
         pixels: &Arc<Vec<u32>>,
     ) -> io::Result<Option<OriginalViewport>> {
+        self.state.update_original_label(self.hwnd);
         if !self.state.original && self.state.viewport.is_none() {
             return Ok(None);
         }
@@ -704,6 +715,48 @@ impl State {
         })
     }
 
+    /// 原寸 (接続先の1ピクセルを手元の1ピクセル) に対する表示倍率。
+    fn display_percent(&self, hwnd: HWND) -> Option<u32> {
+        if self.original {
+            return Some(100);
+        }
+        let mut client = RECT::default();
+        unsafe { GetClientRect(hwnd, &mut client) }.ok()?;
+        let percent = scale_percent([client.right, client.bottom], [self.width, self.height])?;
+        Some(percent)
+    }
+
+    fn update_original_label(&mut self, hwnd: HWND) {
+        if unsafe { IsIconic(hwnd) }.as_bool() {
+            return;
+        }
+        let Some(percent) = self.display_percent(hwnd) else {
+            return;
+        };
+        let label = (self.original, percent);
+        if self.label == Some(label) {
+            return;
+        }
+        self.label = Some(label);
+        let text: Vec<u16> = format!(
+            "原寸表示{}  {percent}%",
+            if self.original { "On" } else { "Off" }
+        )
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+        unsafe {
+            let _ = ModifyMenuW(
+                GetMenu(hwnd),
+                ORIGINAL_COMMAND as u32,
+                MF_BYCOMMAND | MF_STRING,
+                ORIGINAL_COMMAND,
+                PCWSTR(text.as_ptr()),
+            );
+            let _ = DrawMenuBar(hwnd);
+        }
+    }
+
     fn release(&mut self) {
         for (_, keysym) in self.keys.drain() {
             self.pending.push(Input::Key {
@@ -739,7 +792,14 @@ fn point(lparam: LPARAM) -> POINT {
 
 #[cfg(test)]
 mod tests {
-    use super::{OriginalViewport, POINT, fit_client_size};
+    use super::{OriginalViewport, POINT, fit_client_size, scale_percent};
+
+    #[test]
+    fn scale_percent_uses_the_limiting_axis() {
+        assert_eq!(scale_percent([960, 1080], [1920, 1080]), Some(50));
+        assert_eq!(scale_percent([2304, 1296], [1920, 1080]), Some(120));
+        assert_eq!(scale_percent([0, 600], [1920, 1080]), None);
+    }
 
     #[test]
     fn initial_fit_uses_the_limiting_axis_and_keeps_native_size_when_possible() {
@@ -801,21 +861,7 @@ unsafe extern "system" fn callback(
         if wparam.0 & 0xffff == ORIGINAL_COMMAND {
             state.original = !state.original;
             state.pan = [0; 2];
-            let label = if state.original {
-                ORIGINAL_ON
-            } else {
-                ORIGINAL_OFF
-            };
-            unsafe {
-                let _ = ModifyMenuW(
-                    GetMenu(hwnd),
-                    ORIGINAL_COMMAND as u32,
-                    MF_BYCOMMAND | MF_STRING,
-                    ORIGINAL_COMMAND,
-                    label,
-                );
-                let _ = DrawMenuBar(hwnd);
-            }
+            state.update_original_label(hwnd);
             return LRESULT(0);
         }
         if let Some(command) = match wparam.0 & 0xffff {
