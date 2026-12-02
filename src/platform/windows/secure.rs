@@ -12,7 +12,7 @@ use std::{
 };
 
 use windows::Win32::{
-    Foundation::HANDLE,
+    Foundation::{HANDLE, RECT},
     System::{
         StationsAndDesktops::{
             CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetThreadDesktop,
@@ -23,7 +23,8 @@ use windows::Win32::{
 };
 
 use super::Capture;
-use super::capture::{is_desktop_access_lost, output_size};
+use super::capture::{is_desktop_access_lost, output_bounds, output_size};
+use super::input::{Injector, KEEP_AWAKE, wake_display};
 use crate::rfb::{CursorShape, Damage, Desktop, Input};
 
 const GENERIC_ALL: u32 = 0x1000_0000;
@@ -108,6 +109,8 @@ pub struct SecureCapture {
     next_check: Instant,
     next_open: Instant,
     desktop: String,
+    /// 画面を取り込めない間に入力を送る。消灯中の画面を操作で起こすために使う。
+    fallback: Option<Injector>,
 }
 
 impl SecureCapture {
@@ -139,7 +142,20 @@ impl SecureCapture {
             next_check: Instant::now() + CHECK_INTERVAL,
             next_open: Instant::now(),
             desktop,
+            fallback: None,
         })
+    }
+
+    fn fallback_injector(&mut self) -> Option<&mut Injector> {
+        if self.view_only {
+            return None;
+        }
+        if self.fallback.is_none() {
+            self.fallback = output_bounds(self.display)
+                .and_then(|bounds: RECT| Injector::new(bounds, self.allow_sas))
+                .ok();
+        }
+        self.fallback.as_mut()
     }
 
     fn check_desktop(&mut self) {
@@ -176,6 +192,9 @@ impl Desktop for SecureCapture {
         if let Some(capture) = &mut self.capture {
             capture.release_input();
         }
+        if let Some(fallback) = &mut self.fallback {
+            fallback.release();
+        }
     }
 
     fn size(&self) -> (u16, u16) {
@@ -207,6 +226,7 @@ impl Desktop for SecureCapture {
     fn refresh(&mut self) -> io::Result<bool> {
         self.check_desktop();
         if self.capture.is_none() {
+            wake_display(KEEP_AWAKE);
             let now = Instant::now();
             if now < self.next_open {
                 return Ok(false);
@@ -214,6 +234,7 @@ impl Desktop for SecureCapture {
             match Capture::open(self.view_only, self.allow_sas, self.display) {
                 Ok(capture) if capture.size() == self.size => {
                     crate::log_error!("UAC: capture resumed on {}", self.desktop);
+                    self.fallback = None;
                     self.capture = Some(capture);
                 }
                 Ok(_) => return Err(io::Error::other("the desktop size changed")),
@@ -235,11 +256,14 @@ impl Desktop for SecureCapture {
 
     fn input(&mut self, event: Input) -> io::Result<()> {
         self.check_desktop();
-        if let Some(capture) = &mut self.capture
-            && let Err(error) = capture.input(event)
-        {
-            // 切り替え直後の拒否では接続を切らない。
-            crate::log_error!("UAC: input rejected on {}: {error}", self.desktop);
+        if let Some(capture) = &mut self.capture {
+            if let Err(error) = capture.input(event) {
+                // 切り替え直後の拒否では接続を切らない。
+                crate::log_error!("UAC: input rejected on {}: {error}", self.desktop);
+            }
+        } else if let Some(fallback) = self.fallback_injector() {
+            // 取り込めない間も入力は送る。消灯やロックの画面を操作で起こすため。
+            let _ = fallback.apply(event);
         }
         Ok(())
     }

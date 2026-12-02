@@ -1,10 +1,15 @@
-use std::io;
+use std::{
+    io,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use windows::Win32::{
     Foundation::{CloseHandle, FreeLibrary, HANDLE, RECT},
     Security::{GetTokenInformation, TOKEN_QUERY, TokenUIAccess},
     System::{
         LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+        Power::{ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
         Threading::{GetCurrentProcess, OpenProcessToken},
     },
     UI::{
@@ -33,6 +38,25 @@ enum Key {
     Unicode(u16),
 }
 
+/// 入力を送るときの画面復帰の間隔。
+pub(super) const WAKE_ON_INPUT: Duration = Duration::from_secs(1);
+/// 接続中にモニターの消灯とスリープを防ぐ間隔。
+pub(super) const KEEP_AWAKE: Duration = Duration::from_secs(30);
+
+static LAST_WAKE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// モニターの消灯とスリープまでの待ち時間を数え直し、消灯中なら点灯させる。
+/// 前回から `interval` 経っていなければ何もしない。
+pub(super) fn wake_display(interval: Duration) {
+    let now = Instant::now();
+    let mut last = LAST_WAKE.lock().unwrap_or_else(|error| error.into_inner());
+    if last.is_some_and(|last| now.duration_since(last) < interval) {
+        return;
+    }
+    *last = Some(now);
+    unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+}
+
 pub(super) struct Injector {
     bounds: RECT,
     keys: Vec<(u32, Key, bool)>,
@@ -56,6 +80,8 @@ impl Injector {
     }
 
     pub fn apply(&mut self, event: Input) -> io::Result<()> {
+        // 消灯中の画面は取り込めないため、入力のたびに点灯させる。
+        wake_display(WAKE_ON_INPUT);
         match event {
             Input::Key { keysym, down } => self.apply_key(keysym, down),
             Input::Pointer { x, y, buttons } => self.apply_pointer(x, y, buttons),

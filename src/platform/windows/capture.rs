@@ -17,7 +17,7 @@ use crate::rfb::{
     CursorShape, Damage, Desktop, Input, MAX_CURSOR_SIDE, MoveRect, Rect, framebuffer_area,
 };
 
-use super::input::Injector;
+use super::input::{Injector, KEEP_AWAKE, wake_display};
 
 fn desktop_access_lost(error: &windows::core::Error) -> bool {
     matches!(error.code(), DXGI_ERROR_ACCESS_LOST | E_ACCESSDENIED)
@@ -32,9 +32,12 @@ pub(super) fn is_desktop_access_lost(error: &io::Error) -> bool {
 }
 
 /// 画面を複製せずに、取得対象の画面サイズだけを返す。
+pub(super) fn output_bounds(display: Option<u32>) -> io::Result<RECT> {
+    Ok(select_output(display)?.2.DesktopCoordinates)
+}
+
 pub(super) fn output_size(display: Option<u32>) -> io::Result<(u16, u16)> {
-    let (_, _, desc) = select_output(display)?;
-    let bounds = desc.DesktopCoordinates;
+    let bounds = output_bounds(display)?;
     let width = u16::try_from(bounds.right - bounds.left).map_err(io::Error::other)?;
     let height = u16::try_from(bounds.bottom - bounds.top).map_err(io::Error::other)?;
     framebuffer_area(width, height)?;
@@ -279,7 +282,7 @@ impl Capture {
     }
 
     fn reset_duplication(&mut self) -> io::Result<bool> {
-        self.injector = None;
+        // 入力は残す。消灯やロックで取り込めない間も、操作で画面を起こせるようにする。
         self.duplication = None;
         self.pixels.clear();
         self.reopen()
@@ -430,6 +433,7 @@ impl Desktop for Capture {
     }
 
     fn refresh(&mut self) -> io::Result<bool> {
+        wake_display(KEEP_AWAKE);
         if self.recovery.is_some() {
             return self.reopen();
         }
@@ -471,7 +475,11 @@ impl Desktop for Capture {
 
     fn input(&mut self, event: Input) -> io::Result<()> {
         if let Some(injector) = &mut self.injector {
-            injector.apply(event)?;
+            let result = injector.apply(event);
+            // 取り込みの復帰待ちの間は、デスクトップの切り替えで拒否されても接続を切らない。
+            if self.recovery.is_none() {
+                result?;
+            }
         }
         Ok(())
     }
