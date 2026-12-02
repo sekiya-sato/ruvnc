@@ -439,3 +439,65 @@ pub fn helper_arguments() -> io::Result<Vec<String>> {
     let text = fs::read_to_string(private_dir().join(CONFIG))?;
     Ok(text.lines().map(str::to_owned).collect())
 }
+
+// ---------- ファイル転送の利用者プロセス ----------
+
+/// 利用者の権限で動くファイル転送プロセス。破棄すると終了させる。
+pub(crate) struct UserProcess(Handle);
+// プロセスハンドルはどのスレッドから閉じてもよい。
+unsafe impl Send for UserProcess {}
+impl Drop for UserProcess {
+    fn drop(&mut self) {
+        let _ = unsafe { TerminateProcess(self.0.0, 1) };
+    }
+}
+
+/// SYSTEM の補助プロセスと同じセッションにログオンしている利用者として `ruvnc.exe <arguments>` を起動する。
+/// ハンドルは継承させず、SYSTEM の権限やログを利用者のプロセスへ渡さない。
+pub(crate) fn launch_as_session_user(arguments: &str) -> io::Result<UserProcess> {
+    use windows::Win32::System::{
+        RemoteDesktop::{ProcessIdToSessionId, WTSQueryUserToken},
+        Threading::GetCurrentProcessId,
+    };
+    let mut session = 0;
+    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }.map_err(other)?;
+    let mut user = HANDLE::default();
+    unsafe { WTSQueryUserToken(session, &mut user) }.map_err(|error| {
+        io::Error::other(format!(
+            "no user is signed in to session {session} for file transfer: {error}"
+        ))
+    })?;
+    let user = Handle(user);
+    let exe = std::env::current_exe()?;
+    let binary = wide(&exe);
+    let mut command = wide(format!("\"{}\" {arguments}", exe.display()));
+    // 利用者が読めるインストール先を作業フォルダーにする。
+    let directory = wide(exe.parent().unwrap_or(&exe));
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: PWSTR(w!(r"winsta0\default").0.cast_mut()),
+        ..Default::default()
+    };
+    let mut info = PROCESS_INFORMATION::default();
+    let mut environment = std::ptr::null_mut();
+    unsafe { CreateEnvironmentBlock(&mut environment, Some(user.0), false) }.map_err(other)?;
+    let result = unsafe {
+        CreateProcessAsUserW(
+            Some(user.0),
+            PCWSTR(binary.as_ptr()),
+            Some(PWSTR(command.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+            Some(environment),
+            PCWSTR(directory.as_ptr()),
+            &startup,
+            &mut info,
+        )
+    };
+    let _ = unsafe { DestroyEnvironmentBlock(environment) };
+    result.map_err(other)?;
+    drop(Handle(info.hThread));
+    Ok(UserProcess(Handle(info.hProcess)))
+}

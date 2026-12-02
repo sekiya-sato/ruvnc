@@ -521,7 +521,7 @@ fn window(
                             Err(error) => controls.show_info("ruVNC File", &error.to_string()),
                         }
                     } else {
-                        controls.show_info("ruVNC File", "ファイル転送には相互 TLS、双方の ruVNC 0.2.0 以降とサーバーの --enable-file-transfer が必要です。閲覧専用では転送できません。");
+                        controls.show_info("ruVNC File", "ファイル転送には相互 TLS、双方の ruVNC 0.2.0 以降とサーバーの --enable-file-transfer (サービス登録時も同じ) が必要です。閲覧専用では転送できません。");
                     }
                 }
                 Some(Command::Update)

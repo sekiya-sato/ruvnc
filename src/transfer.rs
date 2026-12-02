@@ -445,3 +445,56 @@ fn publish(source: &Path, destination: &Path) -> io::Result<()> {
 fn publish(source: &Path, destination: &Path) -> io::Result<()> {
     std::fs::hard_link(source, destination)
 }
+
+/// SYSTEM で動く `--uac` のワーカーでは、ファイル操作をセッションの利用者として動く
+/// 子プロセス (`ruvnc file-worker`) に任せ、TLS の通信を中継する。
+#[cfg(windows)]
+pub(crate) async fn serve_as_session_user(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+) -> io::Result<()> {
+    use subtle::ConstantTimeEq;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = listener.local_addr()?.port();
+    let mut secret = [0u8; 32];
+    getrandom::fill(&mut secret).map_err(io::Error::other)?;
+    let hex: String = secret.iter().map(|byte| format!("{byte:02x}")).collect();
+    let _process = crate::uac::launch_as_session_user(&format!("file-worker {port} {hex}"))?;
+    let mut worker = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let (mut socket, _) = listener.accept().await?;
+            let mut received = [0u8; 32];
+            let ok = tokio::time::timeout(TIMEOUT, socket.read_exact(&mut received))
+                .await
+                .is_ok_and(|read| read.is_ok());
+            if ok && bool::from(received.ct_eq(&secret)) {
+                return Ok::<_, io::Error>(socket);
+            }
+        }
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "file worker did not start"))??;
+    worker.set_nodelay(true)?;
+    tokio::io::copy_bidirectional(stream, &mut worker).await?;
+    Ok(())
+}
+
+/// `ruvnc file-worker PORT SECRET`: 利用者の権限で1件のファイル操作を処理する。
+pub fn run_user_worker(port: u16, secret: &str) -> io::Result<()> {
+    let secret: Vec<u8> = (0..secret.len())
+        .step_by(2)
+        .map(|i| {
+            secret
+                .get(i..i + 2)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        })
+        .collect::<Option<_>>()
+        .filter(|bytes: &Vec<u8>| bytes.len() == 32)
+        .ok_or_else(|| invalid("invalid file worker secret"))?;
+    crate::session::runtime()?.block_on(async {
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        socket.set_nodelay(true)?;
+        socket.write_all(&secret).await?;
+        serve(&mut socket).await?;
+        socket.shutdown().await
+    })
+}

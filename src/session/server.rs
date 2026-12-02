@@ -22,6 +22,8 @@ pub struct ServerOptions {
     pub allowed: Vec<PathBuf>,
     pub audio: bool,
     pub file_transfer: bool,
+    /// SYSTEM で動くとき、ファイル操作をセッションの利用者の子プロセスに任せる。
+    pub file_transfer_as_user: bool,
     pub password: rfb::Password,
     pub update: Option<update::Policy>,
 }
@@ -31,6 +33,7 @@ struct Service<F> {
     allowed: Vec<CertificateDer<'static>>,
     audio: bool,
     file_transfer: bool,
+    file_transfer_as_user: bool,
     password: rfb::Password,
     active: Mutex<Vec<Arc<Active>>>,
     update: Option<update::Policy>,
@@ -93,6 +96,7 @@ pub fn serve(
         allowed,
         audio: options.audio,
         file_transfer: options.file_transfer,
+        file_transfer_as_user: options.file_transfer_as_user,
         password: options.password,
         active: Mutex::new(Vec::new()),
         update: options.update,
@@ -200,7 +204,7 @@ where
                 tokio::select! {
                     biased;
                     _ = close.wait_for(|value| *value) => Ok(()),
-                    outcome = transfer::serve(&mut tls) => outcome,
+                    outcome = self.serve_files(&mut tls) => outcome,
                 }
             }
             Some(AUDIO_ALPN) if self.audio => {
@@ -253,6 +257,14 @@ where
                     && bool::from(ticket.ct_eq(expected(active)))
             })
             .cloned()
+    }
+
+    async fn serve_files(&self, tls: &mut TlsStream<TcpStream>) -> io::Result<()> {
+        #[cfg(windows)]
+        if self.file_transfer_as_user {
+            return transfer::serve_as_session_user(tls).await;
+        }
+        transfer::serve(tls).await
     }
 
     async fn screen(

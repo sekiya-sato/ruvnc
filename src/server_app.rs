@@ -95,10 +95,6 @@ pub fn run(
     if (uac || secure_desktop) && test_pattern {
         return Err("--uac requires a live desktop".into());
     }
-    if (uac || secure_desktop) && file_transfer {
-        // SYSTEM の補助プロセスでファイル保存ダイアログを開くと、利用者が SYSTEM 権限で書き込めてしまう。
-        return Err("--uac cannot be combined with --enable-file-transfer".into());
-    }
     if uac && !service && update_key.is_some() {
         return Err("--uac without --service does not support remote updates".into());
     }
@@ -231,6 +227,8 @@ pub fn run(
                 allowed,
                 audio,
                 file_transfer,
+                // SYSTEM で動く --uac のワーカーは、ファイルを SYSTEM 権限で読み書きしない。
+                file_transfer_as_user: secure_desktop,
                 password,
                 update: policy,
             },

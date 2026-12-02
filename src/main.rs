@@ -84,6 +84,23 @@ fn run() -> AppResult {
                 config::ServerConfig::default(),
             )
         }
+        #[cfg(windows)]
+        Some("file-worker") => {
+            let port = args
+                .next()
+                .and_then(|arg| arg.to_str()?.parse().ok())
+                .ok_or("invalid file worker port")?;
+            let secret = args
+                .next()
+                .and_then(|arg| arg.into_string().ok())
+                .ok_or("missing file worker secret")?;
+            if args.next().is_some() {
+                return Err("invalid file worker arguments".into());
+            }
+            // 画面のない子プロセスなので、通信の失敗をダイアログで表示しない。中継側がログに残す。
+            let _ = ruvnc::transfer::run_user_worker(port, &secret);
+            Ok(())
+        }
         Some("update-keygen") => {
             let directory = args.next().unwrap_or_else(|| "data".into());
             if args.next().is_some() {

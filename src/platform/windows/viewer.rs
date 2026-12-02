@@ -7,16 +7,23 @@ use minifb::Window;
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, DIB_RGB_COLORS, EndPaint,
-        FillRect, GetDC, GetMonitorInfoW, GetStockObject, HALFTONE, HBRUSH,
-        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, RDW_INVALIDATE,
-        RDW_UPDATENOW, RedrawWindow, SRCCOPY, ScreenToClient, SetBrushOrgEx, SetStretchBltMode,
-        StretchDIBits,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, COLOR_GRAYTEXT,
+        COLOR_HIGHLIGHTTEXT, COLOR_MENUBAR, COLOR_MENUHILIGHT, COLOR_MENUTEXT, CreateFontIndirectW,
+        DIB_RGB_COLORS, DT_CENTER, DT_HIDEPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject,
+        DrawTextW, EndPaint, ExcludeClipRect, FillRect, GetDC, GetMonitorInfoW, GetStockObject,
+        GetSysColor, GetSysColorBrush, GetTextExtentPoint32W, HALFTONE, HBRUSH, HDC, HFONT,
+        HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
+        RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ReleaseDC, SRCCOPY, ScreenToClient,
+        SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits,
+        TRANSPARENT,
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
-        Controls::{SetScrollInfo, ShowScrollBar},
-        HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+        Controls::{
+            DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_HOTLIGHT, ODS_NOACCEL, ODS_SELECTED, ODT_MENU,
+            SetScrollInfo, ShowScrollBar,
+        },
+        HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi, SystemParametersInfoForDpi},
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, GetCapture, GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY,
             VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RWIN, VK_SCROLL, VK_TAB,
@@ -38,6 +45,7 @@ const STATUS_COMMAND: usize = 101;
 const FILE_COMMAND: usize = 102;
 const ABOUT_COMMAND: usize = 103;
 const ORIGINAL_COMMAND: usize = 104;
+const ORIGINAL_LABEL: &str = "原寸表示 (100%)";
 
 pub enum Command {
     Update,
@@ -124,10 +132,6 @@ impl OriginalViewport {
         };
         let mut paint = PAINTSTRUCT::default();
         let dc = unsafe { BeginPaint(hwnd, &mut paint) };
-        if self.visible != self.size {
-            let brush = unsafe { GetStockObject(BLACK_BRUSH) };
-            unsafe { FillRect(dc, &paint.rcPaint, HBRUSH(brush.0)) };
-        }
         // Equal source and destination sizes preserve one physical pixel per pixel.
         // The paint DC clips the unused portion of the remote framebuffer.
         unsafe {
@@ -146,6 +150,15 @@ impl OriginalViewport {
                 DIB_RGB_COLORS,
                 SRCCOPY,
             );
+            // Paint only the margins black. Filling the whole area first makes every
+            // remote update flash black before the image is drawn over it.
+            if self.visible != self.size {
+                let [left, top] = self.margin.map(|value| value as i32);
+                let [width, height] = self.visible.map(|value| value as i32);
+                ExcludeClipRect(dc, left, top, left + width, top + height);
+                let brush = GetStockObject(BLACK_BRUSH);
+                FillRect(dc, &paint.rcPaint, HBRUSH(brush.0));
+            }
             let _ = EndPaint(hwnd, &paint);
         }
     }
@@ -365,7 +378,9 @@ impl Controls {
                 }
             }
             unsafe {
-                AppendMenuW(menu, MF_STRING, ORIGINAL_COMMAND, w!("原寸表示 (100%)"))?;
+                // メニューバーの項目にはチェック印が表示されないため、自前で描き、
+                // 原寸表示が無効なときは灰色の文字にする (クリックはできる)。
+                AppendMenuW(menu, MF_OWNERDRAW, ORIGINAL_COMMAND, PCWSTR::null())?;
                 if updates {
                     AppendMenuW(menu, MF_STRING, UPDATE_COMMAND, w!("サーバ更新"))?;
                 }
@@ -729,6 +744,78 @@ fn point(lparam: LPARAM) -> POINT {
     }
 }
 
+/// メニューバーと同じ文字の大きさで描くため、ウィンドウの DPI に合わせたメニューフォントを作る。
+fn menu_font(hwnd: HWND) -> Option<HFONT> {
+    let mut metrics = NONCLIENTMETRICSW {
+        cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        SystemParametersInfoForDpi(
+            SPI_GETNONCLIENTMETRICS.0,
+            metrics.cbSize,
+            Some((&raw mut metrics).cast()),
+            0,
+            GetDpiForWindow(hwnd),
+        )
+    }
+    .ok()?;
+    let font = unsafe { CreateFontIndirectW(&metrics.lfMenuFont) };
+    (!font.is_invalid()).then_some(font)
+}
+
+fn with_menu_font<T>(hwnd: HWND, dc: HDC, draw: impl FnOnce() -> T) -> T {
+    let font = menu_font(hwnd);
+    let previous = font.map(|font| unsafe { SelectObject(dc, HGDIOBJ(font.0)) });
+    let result = draw();
+    if let (Some(font), Some(previous)) = (font, previous) {
+        unsafe {
+            SelectObject(dc, previous);
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        }
+    }
+    result
+}
+
+fn measure_original_item(hwnd: HWND, item: &mut MEASUREITEMSTRUCT) {
+    let text: Vec<u16> = ORIGINAL_LABEL.encode_utf16().collect();
+    let dc = unsafe { GetDC(Some(hwnd)) };
+    let mut size = windows::Win32::Foundation::SIZE::default();
+    with_menu_font(hwnd, dc, || {
+        let _ = unsafe { GetTextExtentPoint32W(dc, &text, &mut size) };
+    });
+    unsafe { ReleaseDC(Some(hwnd), dc) };
+    // 標準のメニューバー項目と同じく、左右に文字の高さの半分ずつ余白を取る。
+    item.itemWidth = (size.cx + size.cy).max(1) as u32;
+    item.itemHeight = size.cy.max(1) as u32;
+}
+
+fn draw_original_item(hwnd: HWND, item: &DRAWITEMSTRUCT, enabled: bool) {
+    let dc = item.hDC;
+    let mut rect = item.rcItem;
+    let active = item.itemState.0 & (ODS_SELECTED.0 | ODS_HOTLIGHT.0) != 0;
+    let (background, color) = if active {
+        (COLOR_MENUHILIGHT, COLOR_HIGHLIGHTTEXT)
+    } else if enabled {
+        (COLOR_MENUBAR, COLOR_MENUTEXT)
+    } else {
+        (COLOR_MENUBAR, COLOR_GRAYTEXT)
+    };
+    let mut text: Vec<u16> = ORIGINAL_LABEL.encode_utf16().collect();
+    let mut format = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
+    if item.itemState.0 & ODS_NOACCEL.0 != 0 {
+        format |= DT_HIDEPREFIX;
+    }
+    unsafe {
+        FillRect(dc, &rect, GetSysColorBrush(background));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, windows::Win32::Foundation::COLORREF(GetSysColor(color)));
+    }
+    with_menu_font(hwnd, dc, || unsafe {
+        DrawTextW(dc, &mut text, &mut rect, format);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::{OriginalViewport, POINT, fit_client_size};
@@ -775,6 +862,21 @@ unsafe extern "system" fn callback(
             viewport.paint(hwnd, &pixels);
             return LRESULT(0);
         }
+    } else if message == WM_ERASEBKGND && state.viewport.is_some() {
+        // WM_PAINT draws every pixel, so erasing first would only cause flicker.
+        return LRESULT(1);
+    } else if message == WM_MEASUREITEM && wparam.0 == 0 {
+        let item = unsafe { &mut *(lparam.0 as *mut MEASUREITEMSTRUCT) };
+        if item.CtlType == ODT_MENU && item.itemID as usize == ORIGINAL_COMMAND {
+            measure_original_item(hwnd, item);
+            return LRESULT(1);
+        }
+    } else if message == WM_DRAWITEM && wparam.0 == 0 {
+        let item = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+        if item.CtlType == ODT_MENU && item.itemID as usize == ORIGINAL_COMMAND {
+            draw_original_item(hwnd, item, state.original);
+            return LRESULT(1);
+        }
     } else if message == WM_KILLFOCUS || message == WM_ENTERMENULOOP {
         state.release();
     } else if matches!(message, WM_HSCROLL | WM_VSCROLL) && lparam.0 == 0 {
@@ -790,12 +892,7 @@ unsafe extern "system" fn callback(
         if wparam.0 & 0xffff == ORIGINAL_COMMAND {
             state.original = !state.original;
             state.pan = [0; 2];
-            let flags = if state.original {
-                MF_CHECKED
-            } else {
-                MF_UNCHECKED
-            };
-            unsafe { CheckMenuItem(GetMenu(hwnd), ORIGINAL_COMMAND as u32, flags.0) };
+            let _ = unsafe { DrawMenuBar(hwnd) };
             return LRESULT(0);
         }
         if let Some(command) = match wparam.0 & 0xffff {
