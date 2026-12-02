@@ -1,4 +1,4 @@
-use super::{FRAMES, MAX_PAYLOAD, Packet, SAMPLES};
+use super::{FRAMES, JitterBuffer, MAX_PAYLOAD, Packet, SAMPLES};
 use std::{
     collections::VecDeque,
     io,
@@ -12,7 +12,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 use wasapi::{AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
-type Queue = Arc<Mutex<VecDeque<f32>>>;
+type Queue = Arc<Mutex<JitterBuffer>>;
 const PERIOD: Duration = Duration::from_millis(20);
 const POLL: Duration = Duration::from_millis(4);
 
@@ -206,13 +206,6 @@ pub(super) fn capture(
     Ok(())
 }
 
-pub(super) fn enqueue(queue: &Queue, samples: &[f32]) {
-    let mut queue = queue.lock().unwrap();
-    let excess = (queue.len() + samples.len()).saturating_sub(SAMPLES * 10);
-    queue.drain(..excess);
-    queue.extend(samples);
-}
-
 pub(super) fn render(stop: Arc<AtomicBool>, queue: Queue) -> io::Result<()> {
     let _com = Com::start()?;
     let mut endpoint = Endpoint::open(Direction::Render)?;
@@ -225,7 +218,7 @@ pub(super) fn render(stop: Arc<AtomicBool>, queue: Queue) -> io::Result<()> {
         .get_buffer_size()
         .map_err(io::Error::other)? as usize;
     endpoint.client.start_stream().map_err(io::Error::other)?;
-    let mut primed = false;
+    let mut samples = Vec::with_capacity(SAMPLES);
     let mut bytes = Vec::with_capacity(FRAMES * 8);
     while !stop.load(Ordering::Acquire) {
         endpoint.check_default()?;
@@ -236,22 +229,12 @@ pub(super) fn render(stop: Arc<AtomicBool>, queue: Queue) -> io::Result<()> {
         let queued = capacity.saturating_sub(available);
         let frames = available.min(FRAMES.saturating_sub(queued));
         if frames > 0 {
-            let mut queue = queue.lock().unwrap();
-            primed = if primed {
-                queue.len() >= frames * 2
-            } else {
-                queue.len() >= SAMPLES * 4
-            };
+            samples.resize(frames * 2, 0.0);
+            queue.lock().unwrap().pull(&mut samples, Instant::now());
             bytes.clear();
-            for _ in 0..frames * 2 {
-                let sample = if primed {
-                    queue.pop_front().unwrap()
-                } else {
-                    0.0
-                };
+            for sample in &samples {
                 bytes.extend_from_slice(&sample.to_le_bytes());
             }
-            drop(queue);
             render
                 .write_to_device(&bytes, None)
                 .map_err(io::Error::other)?;

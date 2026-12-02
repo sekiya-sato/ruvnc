@@ -58,7 +58,7 @@ EXE と同じフォルダーに UTF-8 の `ruvnc.json` を置くと、`client` �
 }
 ```
 
-`target` は `host`、`host:display`、`host::port` の形式で、既定は `127.0.0.1` です。`encoding` は `auto`、`raw`、`zrle`、`tight`、`quality` は 0～9 の整数で既定は 6、`lossless` は真偽値です。同時指定時は `lossless: true` が優先されます。`audio`、`view_only`、`stats` は真偽値で既定は `false` です。`audio_port` は番号で、音声有効時の既定は画面と同じポートです。`update_signature` は EXE の更新署名ファイルのパスです。
+`target` は `host`、`host:display`、`host::port` の形式で、既定は `127.0.0.1` です。`encoding` は `auto`、`raw`、`zrle`、`tight`、`quality` は 0～9 の整数で既定は 6、`lossless` は真偽値です。同時指定時は `lossless: true` が優先されます。`quality` を指定しない場合は、UltraVNC の自動モードと同様に受信速度から回線を推定し、20 Mbit/s 未満では JPEG 画質を下げます (8 Mbit/s 以上は 5、3 Mbit/s 以上は 3、それ未満は 1)。推定が 50 Mbit/s 未満の回線では、音声用に回線の約 25% を空けるよう画面の更新間隔を空けます。推定値と現在の画質はメニューの状態表示で確認できます。`audio`、`view_only`、`stats` は真偽値で既定は `false` です。`audio_port` は番号で、音声有効時の既定は画面と同じポートです。`update_signature` は EXE の更新署名ファイルのパスです。
 
 ### 接続先を複数登録する例
 
@@ -169,7 +169,7 @@ CA 証明書、接続先の IP または DNS 名を SAN に持つサーバー証
 .\ruvnc.exe client 192.0.2.10::5901 --tls-ca ca.pem --tls-cert client.pem --tls-key client-key.pem --audio
 ```
 
-音声は双方で有効にした場合に、サーバーの既定の音声出力を WASAPI で取得して Opus で転送します。既定では画面と同じ TCP ポートへの別接続を使います。別ポートを使う場合は、先のコマンドに双方とも `--audio-port 5902` を加えます。
+音声は双方で有効にした場合に、サーバーの既定の音声出力を WASAPI で取得して Opus で転送します。クライアントは 100 ms ためてから再生を始め、途切れるたびに 40 ms ずつ (最大 400 ms) ためる量を増やします。30 秒途切れなければ 20 ms ずつ戻します。既定では画面と同じ TCP ポートへの別接続を使います。別ポートを使う場合は、先のコマンドに双方とも `--audio-port 5902` を加えます。
 
 `client` で主に使うオプションは `--view-only`、`--encoding auto|raw|zrle|tight`、`--lossless`、`--stats` です。ポート指定は `host::port`、VNC のディスプレイ番号指定は `host:display` です。
 

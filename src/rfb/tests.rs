@@ -245,6 +245,7 @@ fn lossless_encodings_round_trip_with_multiple_updates() {
             ClientOptions {
                 encoding,
                 quality: None,
+                adaptive_quality: false,
             },
         )
         .unwrap();
@@ -478,6 +479,7 @@ fn unchanged_tiles_are_not_resent() {
         ClientOptions {
             encoding: Encoding::Tight,
             quality: None,
+            adaptive_quality: false,
         },
     )
     .unwrap();

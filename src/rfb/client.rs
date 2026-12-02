@@ -4,6 +4,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::{Duration, Instant};
 
 use super::codec::*;
 use super::{
@@ -37,6 +38,8 @@ impl std::str::FromStr for Encoding {
 pub struct ClientOptions {
     pub encoding: Encoding,
     pub quality: Option<u8>,
+    /// Lower the JPEG quality on slow links (the quality was not chosen explicitly).
+    pub adaptive_quality: bool,
 }
 
 impl Default for ClientOptions {
@@ -44,8 +47,67 @@ impl Default for ClientOptions {
         Self {
             encoding: Encoding::Auto,
             quality: Some(6),
+            adaptive_quality: false,
         }
     }
+}
+
+/// Screen updates may use this share of the measured link speed. The rest stays free,
+/// so audio and input are not queued behind a frame in the router.
+const LINK_SHARE: f64 = 0.75;
+/// Links measured faster than this are not paced: a LAN frame is limited by capture and
+/// encoding, which the measurement cannot tell apart from the network.
+const PACE_BELOW_KBPS: f64 = 50_000.0;
+/// Updates smaller than this arrive in one read and say nothing about the link.
+const MEASURE_MIN_BYTES: u64 = 32 * 1024;
+/// The adaptive JPEG quality changes at most this often.
+const QUALITY_HOLD: Duration = Duration::from_secs(10);
+/// A wrong estimate must not freeze the screen for long.
+const MAX_SPACING: Duration = Duration::from_secs(1);
+
+/// Link speed estimated from the time spent waiting for update data, smoothed like the
+/// UltraVNC viewer (ClientConnection, avg_kbitsPerSecond).
+#[derive(Default)]
+struct LinkSpeed {
+    kbps: Option<f64>,
+    samples: u32,
+}
+
+impl LinkSpeed {
+    fn record(&mut self, bytes: u64, waited: Duration) {
+        if bytes < MEASURE_MIN_BYTES {
+            return;
+        }
+        // At most 1 Gbit/s, so an update read entirely from buffers stays finite.
+        let seconds = waited.as_secs_f64().max(bytes as f64 * 8.0 / 1e9);
+        let sample = bytes as f64 * 0.008 / seconds;
+        self.kbps = Some(match self.kbps {
+            None => sample,
+            Some(average) if sample >= average / 2.0 && sample <= average * 1.5 => {
+                (average + sample) / 2.0
+            }
+            Some(average) => (average * 3.0 + sample) / 4.0,
+        });
+        self.samples += 1;
+    }
+
+    /// Time the link needs for `bytes` at the screen's share, when pacing applies.
+    fn spacing(&self, bytes: u64) -> Option<Duration> {
+        let kbps = self.kbps.filter(|&kbps| kbps < PACE_BELOW_KBPS)?;
+        Some(Duration::from_secs_f64(bytes as f64 * 0.008 / (kbps * LINK_SHARE)).min(MAX_SPACING))
+    }
+}
+
+/// JPEG quality level for the measured link, never above the configured one. The bands
+/// follow the UltraVNC viewer's automatic mode, which also steps down below 10 Mbit/s.
+fn quality_for(kbps: f64, configured: u8) -> u8 {
+    let limit = match kbps {
+        k if k >= 20_000.0 => 9,
+        k if k >= 8_000.0 => 5,
+        k if k >= 3_000.0 => 3,
+        _ => 1,
+    };
+    configured.min(limit)
 }
 
 pub struct Client {
@@ -61,6 +123,14 @@ pub struct Client {
     cursor: Option<Arc<CursorShape>>,
     /// A FramebufferUpdateRequest has been sent and its update has not arrived yet.
     requested: bool,
+    formats: Vec<i32>,
+    configured_quality: Option<u8>,
+    quality: Option<u8>,
+    adaptive_quality: bool,
+    quality_changed: Option<Instant>,
+    link: LinkSpeed,
+    /// The next request waits until then, so screen updates leave part of the link free.
+    not_before: Option<Instant>,
 }
 
 pub const MAX_CURSOR_SIDE: u16 = 256;
@@ -109,6 +179,7 @@ impl Client {
             CountingSocket {
                 socket: stream,
                 traffic: Traffic::default(),
+                wait: None,
             },
         );
         let version = Version::read(&mut stream)?;
@@ -140,21 +211,17 @@ impl Client {
             EXTENDED_DESKTOP_SIZE,
             LAST_RECT,
         ]);
-        if formats.contains(&TIGHT) {
+        if options.quality.is_some_and(|quality| quality > 9) {
+            return Err(invalid("JPEG quality must be between 0 and 9"));
+        }
+        let tight = formats.contains(&TIGHT);
+        if tight {
             formats.push(-255); // Low-latency compression level 1.
-            if let Some(quality) = options.quality {
-                if quality > 9 {
-                    return Err(invalid("JPEG quality must be between 0 and 9"));
-                }
-                formats.push(-32 + i32::from(quality));
-            }
         }
-        let count = (formats.len() as u16).to_be_bytes();
-        let mut encodings = vec![2, 0, count[0], count[1]];
-        for id in formats {
-            encodings.extend(id.to_be_bytes());
-        }
-        stream.get_mut().write_all(&encodings)?;
+        stream.get_mut().write_all(&encodings_message(
+            &formats,
+            options.quality.filter(|_| tight),
+        ))?;
 
         Ok(Self {
             input: InputSender(Arc::new(Mutex::new(stream.get_ref().try_clone()?))),
@@ -168,7 +235,23 @@ impl Client {
             encoding: "—",
             cursor: None,
             requested: false,
+            formats,
+            configured_quality: options.quality,
+            quality: options.quality,
+            adaptive_quality: options.adaptive_quality && tight && options.quality.is_some(),
+            quality_changed: None,
+            link: LinkSpeed::default(),
+            not_before: None,
         })
+    }
+
+    /// Estimated link speed in kbit/s, once a large enough update has arrived.
+    pub fn link_kbps(&self) -> Option<f64> {
+        self.link.kbps
+    }
+    /// JPEG quality level currently requested (None for lossless).
+    pub fn quality(&self) -> Option<u8> {
+        self.quality
     }
 
     pub fn socket(&self) -> &TcpStream {
@@ -212,6 +295,9 @@ impl Client {
     pub fn update(&mut self, incremental: bool) -> io::Result<&[u32]> {
         let mut incremental = incremental;
         if !incremental || !self.requested {
+            if incremental && let Some(at) = self.not_before {
+                std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            }
             self.request(incremental)?;
         }
         loop {
@@ -221,13 +307,24 @@ impl Client {
                 0 => {
                     self.requested = false;
                     self.socket().set_read_timeout(Some(IO_TIMEOUT))?;
+                    let started = Instant::now();
                     // Ask for the next incremental update before decoding this one, so the
                     // server captures and encodes the next frame while this one is decoded
-                    // and presented. Only one request is ever outstanding.
-                    if incremental {
+                    // and presented. Only one request is ever outstanding. On a slow link
+                    // the request waits instead (see `pace`).
+                    if incremental && self.not_before.is_none_or(|at| at <= started) {
                         self.request(true)?;
                     }
-                    let (resized, received_pixels) = self.read_framebuffer()?;
+                    let before =
+                        self.stream.get_ref().traffic.bytes().1 - self.stream.buffer().len() as u64;
+                    self.stream.get_mut().wait = Some(Duration::ZERO);
+                    let read = self.read_framebuffer();
+                    let waited = self.stream.get_mut().wait.take().unwrap_or_default();
+                    let (resized, received_pixels) = read?;
+                    let bytes = self.stream.get_ref().traffic.bytes().1
+                        - self.stream.buffer().len() as u64
+                        - before;
+                    self.pace(started, bytes, waited)?;
                     if resized || (!incremental && !received_pixels) {
                         incremental = false;
                         self.request(false)?;
@@ -244,6 +341,41 @@ impl Client {
                 kind => return Err(invalid(format!("unsupported RFB server message: {kind}"))),
             }
         }
+    }
+
+    /// Measures the link from the update just read, spaces the next request so that the
+    /// screen leaves room for audio, and adapts the JPEG quality to the link.
+    fn pace(&mut self, started: Instant, bytes: u64, waited: Duration) -> io::Result<()> {
+        self.link.record(bytes, waited);
+        self.not_before = self.link.spacing(bytes).map(|spacing| started + spacing);
+        let Some(kbps) = self.link.kbps.filter(|_| self.adaptive_quality) else {
+            return Ok(());
+        };
+        let (Some(configured), Some(current)) = (self.configured_quality, self.quality) else {
+            return Ok(());
+        };
+        let wanted = quality_for(kbps, configured);
+        if wanted == current
+            || self.link.samples < 3
+            || self
+                .quality_changed
+                .is_some_and(|at| at.elapsed() < QUALITY_HOLD)
+        {
+            return Ok(());
+        }
+        self.input
+            .write(&encodings_message(&self.formats, Some(wanted)))?;
+        self.quality = Some(wanted);
+        self.quality_changed = Some(Instant::now());
+        crate::log_info!(
+            "Screen: link about {:.0} kbit/s; JPEG quality {current} -> {wanted}",
+            kbps
+        );
+        if wanted > current {
+            // Areas sent at the lower quality would otherwise stay blurred until they change.
+            self.request(false)?;
+        }
+        Ok(())
     }
 
     fn read_framebuffer(&mut self) -> io::Result<(bool, bool)> {
@@ -320,6 +452,17 @@ impl Client {
     }
 }
 
+fn encodings_message(formats: &[i32], quality: Option<u8>) -> Vec<u8> {
+    let quality = quality.map(|quality| -32 + i32::from(quality));
+    let count = (formats.len() + usize::from(quality.is_some())) as u16;
+    let mut message = vec![2, 0];
+    message.extend(count.to_be_bytes());
+    for id in formats.iter().copied().chain(quality) {
+        message.extend(id.to_be_bytes());
+    }
+    message
+}
+
 fn read_cursor(input: &mut impl Read, rect: Rect) -> io::Result<CursorShape> {
     if rect.width == 0 && rect.height == 0 {
         return Ok(CursorShape::hidden());
@@ -367,6 +510,8 @@ impl Traffic {
 pub(super) struct CountingSocket {
     socket: TcpStream,
     traffic: Traffic,
+    /// Time spent blocked in reads, while an update is being measured.
+    wait: Option<Duration>,
 }
 
 impl CountingSocket {
@@ -374,13 +519,18 @@ impl CountingSocket {
         Ok(Self {
             socket: self.socket.try_clone()?,
             traffic: self.traffic.clone(),
+            wait: None,
         })
     }
 }
 
 impl Read for CountingSocket {
     fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        let started = self.wait.is_some().then(Instant::now);
         let count = self.socket.read(data)?;
+        if let (Some(wait), Some(started)) = (&mut self.wait, started) {
+            *wait += started.elapsed();
+        }
         self.traffic.0[1].fetch_add(count as u64, Ordering::Relaxed);
         Ok(count)
     }
@@ -411,5 +561,61 @@ impl Write for BufferedSocket<'_> {
     }
     fn flush(&mut self) -> io::Result<()> {
         self.0.get_mut().flush()
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    #[test]
+    fn link_speed_ignores_small_updates_and_smooths_like_ultravnc() {
+        let mut link = LinkSpeed::default();
+        link.record(1000, Duration::from_millis(100));
+        assert_eq!(link.kbps, None);
+        link.record(100_000, Duration::from_millis(100)); // 8,000 kbit/s
+        assert_eq!(link.kbps, Some(8000.0));
+        link.record(100_000, Duration::from_millis(80)); // 10,000: within range
+        assert_eq!(link.kbps, Some(9000.0));
+        link.record(100_000, Duration::from_millis(10)); // 80,000: an outlier
+        assert_eq!(link.kbps, Some(26750.0));
+    }
+
+    #[test]
+    fn slow_links_space_requests_and_fast_links_do_not() {
+        let mut link = LinkSpeed::default();
+        assert_eq!(link.spacing(100_000), None);
+        link.record(750_000, Duration::from_secs(1)); // 6,000 kbit/s
+        // 100 KB at 75% of 6 Mbit/s takes 177.8 ms.
+        let spacing = link.spacing(100_000).unwrap().as_secs_f64();
+        assert!((spacing - 0.17778).abs() < 0.0001, "{spacing}");
+        let mut lan = LinkSpeed::default();
+        lan.record(10_000_000, Duration::from_millis(100));
+        assert_eq!(lan.spacing(1_000_000), None);
+    }
+
+    #[test]
+    fn instant_reads_stay_finite() {
+        let mut link = LinkSpeed::default();
+        link.record(MEASURE_MIN_BYTES, Duration::ZERO);
+        assert_eq!(link.kbps, Some(1_000_000.0));
+    }
+
+    #[test]
+    fn quality_follows_the_link_but_never_exceeds_the_setting() {
+        assert_eq!(quality_for(100_000.0, 6), 6);
+        assert_eq!(quality_for(10_000.0, 6), 5);
+        assert_eq!(quality_for(10_000.0, 2), 2);
+        assert_eq!(quality_for(4_000.0, 6), 3);
+        assert_eq!(quality_for(500.0, 6), 1);
+    }
+
+    #[test]
+    fn encodings_message_appends_the_quality() {
+        assert_eq!(
+            encodings_message(&[TIGHT, RAW], Some(4)),
+            [2, 0, 0, 3, 0, 0, 0, 7, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xe4]
+        );
+        assert_eq!(encodings_message(&[RAW], None), [2, 0, 0, 1, 0, 0, 0, 0]);
     }
 }

@@ -21,6 +21,17 @@ const MAX_PAYLOAD: usize = 1275;
 /// Encoded 20 ms packets waiting for the network: absorbs a stalled TLS writer for
 /// 320 ms instead of dropping packets as soon as one send is late.
 const SEND_QUEUE: usize = 16;
+/// Playback starts once this many 20 ms frames are buffered (100 ms).
+const START_TARGET: usize = 5;
+/// A LAN rarely needs less than 80 ms; the Internet may need up to 400 ms.
+const MIN_TARGET: usize = 4;
+const MAX_TARGET: usize = 20;
+/// Each underrun buffers 40 ms more before playing again.
+const TARGET_STEP: usize = 2;
+/// Frames kept above the target, so a burst after a TCP stall is played rather than cut.
+const HEADROOM: usize = 8;
+/// After this long without an underrun, the target shrinks by one frame.
+const CALM: std::time::Duration = std::time::Duration::from_secs(30);
 
 struct Packet {
     seq: u32,
@@ -171,7 +182,9 @@ async fn receive(peer: &AudioPeer) -> io::Result<()> {
     {
         let stop = Stop(Arc::new(AtomicBool::new(false)));
         let flag = stop.0.clone();
-        let queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let queue = Arc::new(std::sync::Mutex::new(JitterBuffer::new(
+            std::time::Instant::now(),
+        )));
         let render_queue = queue.clone();
         let (done, mut finished) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
@@ -191,16 +204,16 @@ async fn receive(peer: &AudioPeer) -> io::Result<()> {
             let gap = expected.map_or(0, |value| next.seq.wrapping_sub(value));
             losses.record(gap);
             if gap > 3 {
-                queue.lock().unwrap().clear();
+                queue.lock().unwrap().reset();
                 decoder = rusty_opus::OpusDecoder::new(48_000, 2).map_err(io::Error::other)?;
             } else {
                 for _ in 0..gap {
                     decode(&mut decoder, &[], &mut samples)?;
-                    windows::enqueue(&queue, &samples);
+                    queue.lock().unwrap().push(&samples);
                 }
             }
             decode(&mut decoder, &next.bytes, &mut samples)?;
-            windows::enqueue(&queue, &samples);
+            queue.lock().unwrap().push(&samples);
             expected = Some(next.seq.wrapping_add(1));
         }
     }
@@ -209,6 +222,81 @@ async fn receive(peer: &AudioPeer) -> io::Result<()> {
         io::ErrorKind::Unsupported,
         "WASAPI requires Windows",
     ))
+}
+
+/// Decoded samples waiting for the audio device. Packets cross the Internet with uneven
+/// delays, and a screen update can hold the link for a moment. Each underrun raises the
+/// amount buffered before playback resumes; a calm period lowers it again, so a LAN
+/// keeps a short delay while a jittery link stops dropping out.
+pub(crate) struct JitterBuffer {
+    samples: std::collections::VecDeque<f32>,
+    /// Frames of 20 ms to collect before playing.
+    target: usize,
+    playing: bool,
+    calm_since: std::time::Instant,
+}
+
+impl JitterBuffer {
+    pub(crate) fn new(now: std::time::Instant) -> Self {
+        Self {
+            samples: std::collections::VecDeque::new(),
+            target: START_TARGET,
+            playing: false,
+            calm_since: now,
+        }
+    }
+
+    pub(crate) fn push(&mut self, samples: &[f32]) {
+        self.samples.extend(samples);
+        let limit = (self.target + HEADROOM) * SAMPLES;
+        let excess = self.samples.len().saturating_sub(limit);
+        self.samples.drain(..excess);
+    }
+
+    /// Drops buffered audio after a long gap in the stream.
+    pub(crate) fn reset(&mut self) {
+        self.samples.clear();
+        self.playing = false;
+    }
+
+    /// Fills `out` with interleaved samples, or silence while buffering.
+    pub(crate) fn pull(&mut self, out: &mut [f32], now: std::time::Instant) {
+        if !self.playing {
+            if self.samples.len() < self.target * SAMPLES {
+                out.fill(0.0);
+                return;
+            }
+            self.playing = true;
+        }
+        let available = self.samples.len().min(out.len());
+        for (slot, sample) in out.iter_mut().zip(self.samples.drain(..available)) {
+            *slot = sample;
+        }
+        if available < out.len() {
+            // Play what arrived, then buffer more before resuming.
+            out[available..].fill(0.0);
+            self.playing = false;
+            let previous = self.target;
+            self.target = (self.target + TARGET_STEP).min(MAX_TARGET);
+            self.calm_since = now;
+            if self.target != previous {
+                crate::log_info!(
+                    "Audio: buffer ran dry; now buffering {} ms",
+                    self.target * 20
+                );
+            }
+        } else if now.duration_since(self.calm_since) >= CALM {
+            self.calm_since = now;
+            if self.target > MIN_TARGET {
+                self.target -= 1;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn target(&self) -> usize {
+        self.target
+    }
 }
 
 /// Missing packets seen by the viewer, logged at most once a minute so that audio
@@ -270,4 +358,83 @@ fn decode(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn jitter_buffer_waits_for_the_target_then_plays_in_order() {
+        let start = Instant::now();
+        let mut buffer = JitterBuffer::new(start);
+        let mut out = [1.0; 4];
+        for frame in 0..START_TARGET - 1 {
+            buffer.push(&[frame as f32 + 1.0; SAMPLES]);
+        }
+        buffer.pull(&mut out, start);
+        assert_eq!(out, [0.0; 4], "silence until the target is buffered");
+        buffer.push(&[9.0; SAMPLES]);
+        buffer.pull(&mut out, start);
+        assert_eq!(out, [1.0; 4], "the first buffered frame plays first");
+    }
+
+    #[test]
+    fn underruns_grow_the_buffer_and_calm_shrinks_it() {
+        let start = Instant::now();
+        let mut buffer = JitterBuffer::new(start);
+        for _ in 0..START_TARGET {
+            buffer.push(&[0.5; SAMPLES]);
+        }
+        let mut out = vec![0.0; SAMPLES * START_TARGET + 2];
+        buffer.pull(&mut out, start);
+        assert_eq!(out[SAMPLES * START_TARGET - 1], 0.5);
+        assert_eq!(
+            out[SAMPLES * START_TARGET],
+            0.0,
+            "padding after the last sample"
+        );
+        assert_eq!(buffer.target(), START_TARGET + TARGET_STEP);
+
+        for _ in 0..buffer.target() {
+            buffer.push(&[0.5; SAMPLES]);
+        }
+        let mut out = [0.0; 2];
+        buffer.pull(&mut out, start + CALM);
+        assert_eq!(buffer.target(), START_TARGET + TARGET_STEP - 1);
+        buffer.pull(&mut out, start + CALM + Duration::from_secs(1));
+        assert_eq!(buffer.target(), START_TARGET + TARGET_STEP - 1);
+    }
+
+    #[test]
+    fn a_burst_after_a_stall_keeps_only_the_headroom() {
+        let mut buffer = JitterBuffer::new(Instant::now());
+        for _ in 0..START_TARGET + HEADROOM + 5 {
+            buffer.push(&[0.0; SAMPLES]);
+        }
+        assert_eq!(buffer.samples.len(), (START_TARGET + HEADROOM) * SAMPLES);
+    }
+
+    #[test]
+    fn the_target_stays_within_bounds() {
+        let start = Instant::now();
+        let mut buffer = JitterBuffer::new(start);
+        for _ in 0..20 {
+            for _ in 0..buffer.target() {
+                buffer.push(&[0.0; SAMPLES]);
+            }
+            buffer.pull(&mut vec![0.0; SAMPLES * MAX_TARGET * 2], start);
+        }
+        assert_eq!(buffer.target(), MAX_TARGET);
+        let mut out = [0.0; 2];
+        let mut now = start;
+        for _ in 0..40 {
+            now += CALM;
+            buffer.push(&[0.0; 2]);
+            buffer.playing = true;
+            buffer.pull(&mut out, now);
+        }
+        assert_eq!(buffer.target(), MIN_TARGET);
+    }
 }

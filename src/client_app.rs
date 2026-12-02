@@ -45,6 +45,7 @@ pub fn run(
         } else {
             config.quality.or(ClientOptions::default().quality)
         },
+        adaptive_quality: !config.lossless && config.quality.is_none(),
     };
     if options.quality.is_some_and(|value| value > 9) {
         return Err("quality must be 0–9".into());
@@ -60,7 +61,8 @@ pub fn run(
         match arg.as_str() {
             "--encoding" => options.encoding = args.next().ok_or("missing encoding")?.parse()?,
             "--quality" => {
-                options.quality = Some(args.next().ok_or("missing JPEG quality")?.parse()?)
+                options.quality = Some(args.next().ok_or("missing JPEG quality")?.parse()?);
+                options.adaptive_quality = false;
             }
             "--lossless" => options.quality = None,
             "--stats" => stats = true,
@@ -360,6 +362,8 @@ fn window(
         sequence: u64,
         encodings: [u64; 6],
         encoding: &'static str,
+        link_kbps: Option<f64>,
+        quality: Option<u8>,
     }
 
     let mut current = Frame {
@@ -370,6 +374,8 @@ fn window(
         sequence: 0,
         encodings: client.encoding_counts(),
         encoding: client.image_encoding(),
+        link_kbps: client.link_kbps(),
+        quality: client.quality(),
     };
     enable_per_monitor_dpi();
     // Open a provisional window so the monitor and menu can be measured.
@@ -432,6 +438,8 @@ fn window(
                         sequence,
                         encodings: client.encoding_counts(),
                         encoding: client.image_encoding(),
+                        link_kbps: client.link_kbps(),
+                        quality: client.quality(),
                     }));
                 }
                 Err(error) => {
@@ -514,8 +522,14 @@ fn window(
                     ),
                 ),
                 Some(Command::Status) => {
+                    let link = current
+                        .link_kbps
+                        .map_or_else(|| "測定中".to_owned(), |kbps| format!("{kbps:.0} kbit/s"));
+                    let quality = current
+                        .quality
+                        .map_or_else(|| "可逆".to_owned(), |quality| quality.to_string());
                     let status = format!(
-                        "サーバー  {host}\nポート  {port}\n接続状態  接続中\n解像度  {} × {}\nエンコード  {}\n受信速度  {speed:.1} kbit/s\n表示  {fps:.1} FPS\n\nRFB 送信  {sent} B\nRFB 受信  {received} B\n\n{versions}",
+                        "サーバー  {host}\nポート  {port}\n接続状態  接続中\n解像度  {} × {}\nエンコード  {}\nJPEG 画質  {quality}\n受信速度  {speed:.1} kbit/s\n回線の推定  {link}\n表示  {fps:.1} FPS\n\nRFB 送信  {sent} B\nRFB 受信  {received} B\n\n{versions}",
                         current.width, current.height, current.encoding
                     );
                     controls.show_info("ruVNC Status", &status);
