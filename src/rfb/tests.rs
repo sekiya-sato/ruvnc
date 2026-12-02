@@ -319,7 +319,7 @@ fn cursor_copyrect_and_resize_are_synchronized() {
 
     let (server, client) = local_pair();
     let worker = thread::spawn(move || {
-        serve(
+        let result = serve(
             server,
             &Password::new(b"testvnc").unwrap(),
             || {
@@ -339,8 +339,19 @@ fn cursor_copyrect_and_resize_are_synchronized() {
                 }))
             },
             || {},
-        )
-        .unwrap();
+        );
+        // The viewer pipelines its next request, so across the resize the server may still
+        // be writing a superseded update when the viewer disconnects. The applications treat
+        // a reset as the peer closing the connection.
+        if let Err(error) = result {
+            assert!(
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                ),
+                "{error}"
+            );
+        }
     });
     let mut client = Client::new(client, &Password::new(b"testvnc").unwrap()).unwrap();
     assert_eq!(client.update(false).unwrap().len(), 30);

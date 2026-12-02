@@ -21,6 +21,11 @@ pub(crate) const FILE_ALPN: &[u8] = b"ruvnc-file/1";
 const AUDIO_ALPN: &[u8] = b"ruvnc-audio/1";
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(6);
 const EMPTY_TICKET: [u8; 32] = [0; 32];
+/// Buffer for the screen direction of the TLS tunnel (server to viewer). tokio's default
+/// of 8 KiB splits each framebuffer update into many reads, writes and TLS records.
+const SCREEN_BUFFER: usize = 256 * 1024;
+/// Buffer for the input direction (viewer to server): requests, keys and pointer events.
+const INPUT_BUFFER: usize = 16 * 1024;
 
 #[derive(Default)]
 pub struct TlsFiles {
@@ -229,7 +234,13 @@ pub fn connect_screen(
                         }
                     };
                     let _ = notify.send(Ok((ticket, update_ticket, file_ticket, version)));
-                    tokio::io::copy_bidirectional(&mut async_local(bridge)?, &mut tunnel).await?;
+                    tokio::io::copy_bidirectional_with_sizes(
+                        &mut async_local(bridge)?,
+                        &mut tunnel,
+                        INPUT_BUFFER,
+                        SCREEN_BUFFER,
+                    )
+                    .await?;
                     Ok::<(), io::Error>(())
                 })
             });

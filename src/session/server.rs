@@ -311,7 +311,7 @@ where
         });
         tokio::select! {
             result = &mut rfb => result.map_err(io::Error::other)?,
-            result = tokio::io::copy_bidirectional(&mut bridge, &mut tls) => {
+            result = tokio::io::copy_bidirectional_with_sizes(&mut bridge, &mut tls, SCREEN_BUFFER, INPUT_BUFFER) => {
                 drop(bridge);
                 result?;
                 rfb.await.map_err(io::Error::other)?

@@ -8,9 +8,10 @@ use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, DIB_RGB_COLORS, EndPaint,
-        FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-        MonitorFromWindow, PAINTSTRUCT, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, SRCCOPY,
-        ScreenToClient, StretchDIBits,
+        FillRect, GetDC, GetMonitorInfoW, GetStockObject, HALFTONE, HBRUSH,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, RDW_INVALIDATE,
+        RDW_UPDATENOW, RedrawWindow, SRCCOPY, ScreenToClient, SetBrushOrgEx, SetStretchBltMode,
+        StretchDIBits,
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
@@ -200,6 +201,24 @@ pub fn choose_connection(labels: &[String]) -> io::Result<Option<usize>> {
             200..208 => return Ok(Some(first + (selected - 200) as usize)),
             _ => return Ok(None),
         }
+    }
+}
+
+/// 縮小表示で文字が潰れないよう、ウィンドウの描画 DC を HALFTONE 補間にする。
+///
+/// minifb のウィンドウクラスは CS_OWNDC なので、DC の設定はウィンドウが閉じるまで残る。
+/// 既定の BLACKONWHITE は間引いた画素を AND 合成するため、白地の文字が黒く潰れる。
+/// 拡大縮小しない (原寸) 描画では補間方式は使われない。
+pub fn enable_smooth_scaling(window: &Window) {
+    let hwnd = HWND(window.get_window_handle());
+    unsafe {
+        let dc = GetDC(Some(hwnd));
+        if dc.is_invalid() {
+            return;
+        }
+        SetStretchBltMode(dc, HALFTONE);
+        // HALFTONE を設定した後はブラシ原点の再設定が必要。
+        let _ = SetBrushOrgEx(dc, 0, 0, None);
     }
 }
 

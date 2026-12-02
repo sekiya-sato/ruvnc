@@ -340,7 +340,8 @@ fn window(
         cursor::RemoteCursor,
         enable_per_monitor_dpi,
         viewer::{
-            Command, Controls, fit_to_work_area, set_application_icon, sync_framebuffer_viewport,
+            Command, Controls, enable_smooth_scaling, fit_to_work_area, set_application_icon,
+            sync_framebuffer_viewport,
         },
     };
     use ruvnc::rfb::CursorShape;
@@ -380,6 +381,7 @@ fn window(
         },
     )?;
     set_application_icon(&window)?;
+    enable_smooth_scaling(&window);
     let remote = client.input_sender();
     let mut controls = Controls::install(
         &window,

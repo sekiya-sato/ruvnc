@@ -59,6 +59,8 @@ pub struct Client {
     counts: [u64; 6],
     encoding: &'static str,
     cursor: Option<Arc<CursorShape>>,
+    /// A FramebufferUpdateRequest has been sent and its update has not arrived yet.
+    requested: bool,
 }
 
 pub const MAX_CURSOR_SIDE: u16 = 256;
@@ -165,6 +167,7 @@ impl Client {
             counts: [0; 6],
             encoding: "—",
             cursor: None,
+            requested: false,
         })
     }
 
@@ -190,45 +193,55 @@ impl Client {
         self.cursor.clone()
     }
 
+    fn request(&mut self, incremental: bool) -> io::Result<()> {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+        };
+        let mut request = [0; 10];
+        request[0] = 3;
+        request[1] = u8::from(incremental);
+        request[2..].copy_from_slice(&rect.encode());
+        self.input.write(&request)?;
+        self.requested = true;
+        Ok(())
+    }
+
     pub fn update(&mut self, incremental: bool) -> io::Result<&[u32]> {
         let mut incremental = incremental;
-        'request: loop {
-            let rect = Rect {
-                x: 0,
-                y: 0,
-                width: self.width,
-                height: self.height,
-            };
-            let mut request = [0; 10];
-            request[0] = 3;
-            request[1] = u8::from(incremental);
-            request[2..].copy_from_slice(&rect.encode());
-            self.input.write(&request)?;
+        if !incremental || !self.requested {
+            self.request(incremental)?;
+        }
+        loop {
             self.socket()
                 .set_read_timeout(if incremental { None } else { Some(IO_TIMEOUT) })?;
-
-            loop {
-                match read_array::<1>(&mut self.stream)?[0] {
-                    0 => {
-                        self.socket().set_read_timeout(Some(IO_TIMEOUT))?;
-                        let (resized, received_pixels) = self.read_framebuffer()?;
-                        if resized || (!incremental && !received_pixels) {
-                            incremental = false;
-                            continue 'request;
-                        }
-                        return Ok(&self.pixels);
+            match read_array::<1>(&mut self.stream)?[0] {
+                0 => {
+                    self.requested = false;
+                    self.socket().set_read_timeout(Some(IO_TIMEOUT))?;
+                    // Ask for the next incremental update before decoding this one, so the
+                    // server captures and encodes the next frame while this one is decoded
+                    // and presented. Only one request is ever outstanding.
+                    if incremental {
+                        self.request(true)?;
                     }
-                    2 => (), // Bell.
-                    3 => {
-                        self.socket().set_read_timeout(Some(IO_TIMEOUT))?;
-                        read_array::<3>(&mut self.stream)?;
-                        read_text(&mut self.stream)?;
-                        if incremental {
-                            self.socket().set_read_timeout(None)?;
-                        }
+                    let (resized, received_pixels) = self.read_framebuffer()?;
+                    if resized || (!incremental && !received_pixels) {
+                        incremental = false;
+                        self.request(false)?;
+                        continue;
                     }
-                    kind => return Err(invalid(format!("unsupported RFB server message: {kind}"))),
+                    return Ok(&self.pixels);
                 }
+                2 => (), // Bell.
+                3 => {
+                    self.socket().set_read_timeout(Some(IO_TIMEOUT))?;
+                    read_array::<3>(&mut self.stream)?;
+                    read_text(&mut self.stream)?;
+                }
+                kind => return Err(invalid(format!("unsupported RFB server message: {kind}"))),
             }
         }
     }
