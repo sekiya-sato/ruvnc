@@ -166,6 +166,7 @@ pub fn run(
                 host,
                 port,
                 versions,
+                server_version,
                 view_only,
                 stats,
                 update_peer,
@@ -314,6 +315,7 @@ struct ViewerSession<'a> {
     host: &'a str,
     port: u16,
     versions: String,
+    server_version: String,
     view_only: bool,
     stats: bool,
     update_peer: Option<ruvnc::update::UpdatePeer>,
@@ -330,6 +332,7 @@ fn window(
         host,
         port,
         versions,
+        server_version,
         view_only,
         stats,
         update_peer,
@@ -503,7 +506,13 @@ fn window(
                 connection_error = Some(error);
             }
             match controls.take_command() {
-                Some(Command::About) => controls.show_info("ruVNC About", &versions),
+                Some(Command::About) => controls.show_info(
+                    "ruVNC About",
+                    &format!(
+                        "ruVNC Server {server_version} Client {}\n\nVNCライクなリモートソフト\n(c) 2026, 2027 Sekiya Sato\nhttps://github.com/sekiya-sato/",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                ),
                 Some(Command::Status) => {
                     let status = format!(
                         "サーバー  {host}\nポート  {port}\n接続状態  接続中\n解像度  {} × {}\nエンコード  {}\n受信速度  {speed:.1} kbit/s\n表示  {fps:.1} FPS\n\nRFB 送信  {sent} B\nRFB 受信  {received} B\n\n{versions}",
