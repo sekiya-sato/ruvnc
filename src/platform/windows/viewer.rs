@@ -1,8 +1,8 @@
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::thread::JoinHandle;
 
 use minifb::Window;
 use windows::Win32::{
@@ -14,14 +14,14 @@ use windows::Win32::{
         RDW_UPDATENOW, RedrawWindow, SRCCOPY, ScreenToClient, SetBrushOrgEx, SetStretchBltMode,
         StretchDIBits,
     },
-    System::LibraryLoader::GetModuleHandleW,
+    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
         Controls::{SetScrollInfo, ShowScrollBar},
         HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
         Input::Ime::{HIMC, ImmAssociateContext},
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, GetCapture, GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY,
-            VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RWIN, VK_SCROLL, VK_TAB,
+            VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RWIN, VK_SCROLL, VK_SNAPSHOT, VK_TAB,
         },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
@@ -31,7 +31,9 @@ use windows::core::{PCWSTR, w};
 
 use crate::rfb::{Input, InputSender};
 
-use super::input::{ALT, CONTROL, ESCAPE, INJECTION_MARKER, TAB, WIN, is_ime_key, viewer_keysym};
+use super::input::{
+    ALT, CONTROL, DELETE, ESCAPE, INJECTION_MARKER, TAB, WIN, is_ime_key, viewer_keysym,
+};
 
 const SUBCLASS_ID: usize = 1;
 const HOOKED_KEY: u32 = WM_APP + 1;
@@ -49,26 +51,103 @@ pub enum Command {
     About,
 }
 const COMMANDS: &[(PCWSTR, &[u32])] = &[
+    (w!("Ct+Al+Del"), &[CONTROL, ALT, DELETE]),
     (w!("Win"), &[WIN]),
     (w!("Alt+Tab"), &[ALT, TAB]),
     (w!("Win+D"), &[WIN, b'd' as u32]),
     (w!("Ctrl+Esc"), &[CONTROL, ESCAPE]),
 ];
 
-thread_local! {
-    static HOOK: RefCell<Option<HookState>> = const { RefCell::new(None) };
-}
+/// 低レベルキーボードフックの状態。フックは専用スレッドで動くため Mutex で共有する。
+static HOOK: Mutex<Option<HookState>> = Mutex::new(None);
 
 struct HookState {
-    hwnd: HWND,
+    /// ビューアのウィンドウ (HWND の値)。
+    hwnd: isize,
+    /// Scroll Lock がオンなら、Win や Alt+Tab などの特殊キーも接続先へ送る。
     enabled: bool,
+    /// Scroll Lock を押したままか。キーリピートで何度も切り替えないため。
+    scroll_held: bool,
     swallowed: HashSet<u32>,
+}
+
+fn hook_state() -> MutexGuard<'static, Option<HookState>> {
+    HOOK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn special_keys_enabled() -> bool {
+    hook_state().as_ref().is_some_and(|hook| hook.enabled)
+}
+
+/// 低レベルキーボードフックを専用スレッドで動かす (UltraVNC の LowLevelHook と同じ)。
+///
+/// 低レベルフックは入れたスレッドがメッセージを取りに来るまで呼ばれない。描画や通信で
+/// UI スレッドが遅れると、Windows はタイムアウトしたフックを黙って外し、Win キーなどが
+/// 手元の Windows に漏れてしまう。
+struct KeyboardHook {
+    thread: u32,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl KeyboardHook {
+    fn start() -> io::Result<Self> {
+        let (sender, receiver) = mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("keyboard hook".into())
+            .spawn(move || {
+                let mut message = MSG::default();
+                // スレッドのメッセージキューを作ってから ID を知らせ、WM_QUIT を取りこぼさない。
+                let _ = unsafe { PeekMessageW(&mut message, None, WM_USER, WM_USER, PM_NOREMOVE) };
+                let module = unsafe { GetModuleHandleW(PCWSTR::null()) };
+                let hook = module.and_then(|module| unsafe {
+                    SetWindowsHookExW(
+                        WH_KEYBOARD_LL,
+                        Some(keyboard_hook),
+                        Some(HINSTANCE(module.0)),
+                        0,
+                    )
+                });
+                let hook = match hook {
+                    Ok(hook) => hook,
+                    Err(error) => {
+                        let _ = sender.send(Err(io::Error::other(error)));
+                        return;
+                    }
+                };
+                let _ = sender.send(Ok(unsafe { GetCurrentThreadId() }));
+                while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {}
+                let _ = unsafe { UnhookWindowsHookEx(hook) };
+            })?;
+        match receiver.recv() {
+            Ok(Ok(thread)) => Ok(Self {
+                thread,
+                handle: Some(handle),
+            }),
+            Ok(Err(error)) => {
+                let _ = handle.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err(io::Error::other("the keyboard hook thread stopped"))
+            }
+        }
+    }
+}
+
+impl Drop for KeyboardHook {
+    fn drop(&mut self) {
+        let _ = unsafe { PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 pub struct Controls {
     hwnd: HWND,
     menu: HMENU,
-    hook: HHOOK,
+    hook: Option<KeyboardHook>,
     /// 外す前の IME。閉じるときに戻す。
     ime: HIMC,
     state: Box<State>,
@@ -81,7 +160,6 @@ struct State {
     pan: [usize; 2],
     viewport: Option<OriginalViewport>,
     original_pixels: Option<Arc<Vec<u32>>>,
-    scroll_lock: bool,
     keys: HashMap<(u16, u32, bool), u32>,
     buttons: u8,
     last_position: (u16, u16),
@@ -380,7 +458,6 @@ impl Controls {
             pan: [0; 2],
             viewport: None,
             original_pixels: None,
-            scroll_lock: unsafe { GetKeyState(i32::from(VK_SCROLL.0)) } & 1 != 0,
             keys: HashMap::new(),
             buttons: 0,
             last_position: (0, 0),
@@ -435,26 +512,25 @@ impl Controls {
                 "could not attach the viewer input handler",
             ));
         }
-        let module = unsafe { GetModuleHandleW(PCWSTR::null()) };
+        *hook_state() = Some(HookState {
+            hwnd: hwnd.0 as isize,
+            enabled: unsafe { GetKeyState(i32::from(VK_SCROLL.0)) } & 1 != 0,
+            scroll_held: false,
+            swallowed: HashSet::new(),
+        });
         let hook = if input_enabled {
-            module.and_then(|module| unsafe {
-                SetWindowsHookExW(
-                    WH_KEYBOARD_LL,
-                    Some(keyboard_hook),
-                    Some(HINSTANCE(module.0)),
-                    0,
-                )
-            })
+            KeyboardHook::start().map(Some)
         } else {
-            Ok(HHOOK::default())
+            Ok(None)
         };
         let hook = match hook {
             Ok(hook) => hook,
             Err(error) => {
+                *hook_state() = None;
                 let _ = unsafe { RemoveWindowSubclass(hwnd, Some(callback), SUBCLASS_ID) };
                 let _ = unsafe { SetMenu(hwnd, None) };
                 let _ = unsafe { DestroyMenu(menu) };
-                return Err(io::Error::other(error));
+                return Err(error);
             }
         };
         // ビューアのウィンドウから IME を外す。手元で日本語入力が始まらず、
@@ -464,13 +540,6 @@ impl Controls {
         } else {
             HIMC::default()
         };
-        HOOK.with_borrow_mut(|hook| {
-            *hook = Some(HookState {
-                hwnd,
-                enabled: state.scroll_lock,
-                swallowed: HashSet::new(),
-            });
-        });
         let _ = unsafe { DrawMenuBar(hwnd) };
         Ok(Self {
             hwnd,
@@ -630,11 +699,9 @@ impl Controls {
 
 impl Drop for Controls {
     fn drop(&mut self) {
-        HOOK.with_borrow_mut(|state| *state = None);
+        self.hook = None;
+        *hook_state() = None;
         unsafe {
-            if !self.hook.is_invalid() {
-                let _ = UnhookWindowsHookEx(self.hook);
-            }
             if IsWindow(Some(self.hwnd)).as_bool() {
                 if !self.ime.is_invalid() {
                     ImmAssociateContext(self.hwnd, self.ime);
@@ -907,16 +974,8 @@ unsafe extern "system" fn callback(
                 } else {
                     matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN)
                 };
-                if vk == VK_SCROLL {
-                    if down && lparam.0 & (1 << 30) == 0 {
-                        state.scroll_lock = !state.scroll_lock;
-                        HOOK.with_borrow_mut(|hook| {
-                            if let Some(hook) = hook {
-                                hook.enabled = state.scroll_lock;
-                            }
-                        });
-                    }
-                } else if !matches!(vk, VK_LWIN | VK_RWIN) || message == HOOKED_KEY {
+                // Scroll Lock は特殊キー転送の切り替えに使うため送らない (フックで数える)。
+                if vk != VK_SCROLL && (!matches!(vk, VK_LWIN | VK_RWIN) || message == HOOKED_KEY) {
                     state.key(
                         vk,
                         ((lparam.0 >> 16) & 0xff) as u32,
@@ -926,6 +985,8 @@ unsafe extern "system" fn callback(
                 }
                 return LRESULT(0);
             }
+            // Alt+Space などで手元のシステムメニューが開かないようにする。
+            WM_SYSCHAR | WM_SYSDEADCHAR if special_keys_enabled() => return LRESULT(0),
             WM_MOUSEMOVE => {
                 if state.move_pointer(hwnd, point(lparam), state.buttons != 0) {
                     state.pointer(state.buttons);
@@ -990,54 +1051,75 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     if code == HC_ACTION as i32 {
         // lparam is a KBDLLHOOKSTRUCT for HC_ACTION.
         let key = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        if !key.flags.contains(LLKHF_INJECTED) {
-            let swallowed = HOOK.with_borrow_mut(|hook| {
-                let Some(hook) = hook else { return false };
-                let released = key.flags.contains(LLKHF_UP);
-                let was_swallowed = if released {
-                    hook.swallowed.remove(&key.vkCode)
-                } else {
-                    hook.swallowed.contains(&key.vkCode)
-                };
-                let vk = VIRTUAL_KEY(key.vkCode as u16);
-                let special = matches!(vk, VK_LWIN | VK_RWIN)
-                    || matches!(vk, VK_TAB | VK_ESCAPE) && key.flags.contains(LLKHF_ALTDOWN)
-                    || vk == VK_ESCAPE && unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) } < 0;
-                let active = unsafe { GetForegroundWindow() } == hook.hwnd;
-                // 半角/全角などの IME キーは手元の IME に渡すと日本語入力が始まってしまうため、
-                // Scroll Lock に関係なく常に横取りして接続先へ送る。
-                let grab = active && (is_ime_key(vk) || hook.enabled && special);
-                if !was_swallowed && (released || !grab) {
-                    return false;
-                }
-                if !released {
-                    hook.swallowed.insert(key.vkCode);
-                }
-                if active {
-                    let flags = (key.scanCode as isize) << 16
-                        | (if key.flags.contains(LLKHF_EXTENDED) {
-                            1 << 24
-                        } else {
-                            0
-                        })
-                        | (if released { 1 << 31 } else { 0 });
-                    let _ = unsafe {
-                        PostMessageW(
-                            Some(hook.hwnd),
-                            HOOKED_KEY,
-                            WPARAM(key.vkCode as usize),
-                            LPARAM(flags),
-                        )
-                    };
-                }
-                true
-            });
-            if swallowed {
-                return LRESULT(1);
-            }
+        if let Some(hook) = hook_state().as_mut()
+            && hook.handle(key)
+        {
+            return LRESULT(1);
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+impl HookState {
+    /// 手元の Windows に渡さず接続先へ送るキーなら true を返す。
+    fn handle(&mut self, key: &KBDLLHOOKSTRUCT) -> bool {
+        let released = key.flags.contains(LLKHF_UP);
+        let vk = VIRTUAL_KEY(key.vkCode as u16);
+        if vk == VK_SCROLL {
+            // Windows は前面のウィンドウに関係なく、押すたびに Scroll Lock を切り替える。
+            // ここで数えれば、ビューアが裏にあるときに押しても表示灯とずれない。
+            if released {
+                self.scroll_held = false;
+            } else if !self.scroll_held {
+                self.scroll_held = true;
+                self.enabled = !self.enabled;
+            }
+            return false;
+        }
+        if key.flags.contains(LLKHF_INJECTED) {
+            return false;
+        }
+        let was_swallowed = if released {
+            self.swallowed.remove(&key.vkCode)
+        } else {
+            self.swallowed.contains(&key.vkCode)
+        };
+        // Win+Shift+S などは Win だけを横取りすれば手元では発動しない。残りのキーは
+        // 通常どおりウィンドウに届き、Win と一緒に接続先へ送られる。
+        // Print Screen も手元の切り取りツールを開かないよう横取りする。
+        let special = matches!(vk, VK_LWIN | VK_RWIN | VK_SNAPSHOT)
+            || matches!(vk, VK_TAB | VK_ESCAPE) && key.flags.contains(LLKHF_ALTDOWN)
+            || vk == VK_ESCAPE && unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) } < 0;
+        let hwnd = HWND(self.hwnd as *mut _);
+        let active = unsafe { GetForegroundWindow() } == hwnd;
+        // 半角/全角などの IME キーは手元の IME に渡すと日本語入力が始まってしまうため、
+        // Scroll Lock に関係なく常に横取りして接続先へ送る。
+        let grab = active && (is_ime_key(vk) || self.enabled && special);
+        if !was_swallowed && (released || !grab) {
+            return false;
+        }
+        if !released {
+            self.swallowed.insert(key.vkCode);
+        }
+        if active {
+            let flags = (key.scanCode as isize) << 16
+                | (if key.flags.contains(LLKHF_EXTENDED) {
+                    1 << 24
+                } else {
+                    0
+                })
+                | (if released { 1 << 31 } else { 0 });
+            let _ = unsafe {
+                PostMessageW(
+                    Some(hwnd),
+                    HOOKED_KEY,
+                    WPARAM(key.vkCode as usize),
+                    LPARAM(flags),
+                )
+            };
+        }
+        true
+    }
 }
 
 #[cfg(test)]
