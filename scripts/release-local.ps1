@@ -39,7 +39,8 @@ if (-not $DataDir) { $DataDir = Join-Path $repo 'data' }
 
 function Invoke-Checked {
     param([string]$File, [string[]]$Arguments)
-    & $File @Arguments
+    # ruvnc.exe is a GUI executable. The pipeline waits for its exit code.
+    & $File @Arguments | Out-Host
     if ($LASTEXITCODE -ne 0) {
         throw "失敗しました (終了コード $LASTEXITCODE): $File $($Arguments -join ' ')"
     }
@@ -148,7 +149,8 @@ try {
     $Destination = (Resolve-Path -LiteralPath $Destination).ProviderPath
     $destinationExe = Join-Path $Destination 'ruvnc.exe'
     $running = @(Get-RunningRelease $destinationExe)
-    if (Test-Path $destinationExe) {
+    if ((Test-Path -LiteralPath $destinationExe -PathType Leaf) -and
+        (Get-FileHash -LiteralPath $destinationExe).Hash -ne (Get-FileHash -LiteralPath $exe).Hash) {
         Copy-Item $destinationExe (Join-Path $Destination 'ruvnc.exe.prev') -Force
         Write-Host '既存の ruvnc.exe を ruvnc.exe.prev に退避しました。'
     }
