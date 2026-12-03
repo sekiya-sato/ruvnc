@@ -1,6 +1,6 @@
 # ruVNC
 
-Windows 11 x64 向けの Rust 製リモートデスクトップです。共通の `ruvnc.exe` を `server` と `client` の引数で切り替えます。
+Rust 製のリモートデスクトップです。Windows 11 x64 では共通の `ruvnc.exe` を `server` と `client` の引数で切り替えます。Linux・macOS ではクライアントを利用できます。
 
 - Windows の主ディスプレイを DXGI で取得し、画面、キーボード、マウスを転送します。既定ポートは TCP 5900 です。
 - UltraVNC 互換モードは RFB と VNC パスワードを使用します。ruVNC の相互 TLS モードではシステム音声と署名付きサーバー更新を利用できます。
@@ -9,6 +9,8 @@ Windows 11 x64 向けの Rust 製リモートデスクトップです。共通�
 
 ## ビルド
 
+### Windows
+
 Visual Studio の C++ ビルドツールと Rust の Windows MSVC 環境で実行します。
 
 ```powershell
@@ -16,6 +18,17 @@ cargo build --release --locked
 cargo test --locked
 .\target\release\ruvnc.exe --version
 ```
+
+### Linux・macOS
+
+各 OS の Rust 環境でビルドします。Linux のビューアーは X11 または Wayland のセッションで起動します。macOS では Xcode Command Line Tools が必要です。
+
+```sh
+cargo build --release --locked
+./target/release/ruvnc client SERVER_HOST:0
+```
+
+通常の VNC と相互 TLS で接続でき、画面表示、キーボード・マウス、`--view-only`、`--snapshot` に対応します。Linux・macOS のビューアーでは音声、クリップボード共有、ファイル転送メニューを利用できません。接続先プロファイルが複数ある場合は起動引数で接続先を指定します。
 
 ### コンソールの扱い
 
@@ -35,6 +48,8 @@ Windows の `ruvnc.exe` は GUI アプリとしてビルドしているため、
 ```
 
 テスト、リリースビルド、版番号の確認、`data\update-private.pk8` による更新署名と検証を行います。その後、`ruvnc.exe`、`ruvnc.exe.sig`、`update-public.bin` を `target\release-deploy` にコピーします。既存の EXE は `ruvnc.exe.prev` に退避し、`ruvnc.json` と証明書には触れません。`target\deploy-service-5901` の `client` と `server`、`target\commonclient` の EXE も更新します。配布先は `-Destination` または環境変数 `RUVNC_RELEASE_DESTINATION` で変えられます。`-SkipTests`、`-AllowDirty`、`-NoDeployFolder` で各手順を省略できます。配布先の `ruvnc.exe` が起動中の場合は、終了するよう表示して中止します。
+
+配布先で起動中の ruVNC は、ビルドと署名検証が済んでから停止します。配布先の署名を確認後、同じ引数で再起動します。0.7.0 以降は接続先の選択画面から接続した場合も、選んだ接続先に再接続します。パスワードの入力が必要な設定では再起動後も入力を求めます。再起動時の作業ディレクトリは配布先です。
 
 ## JSON 設定ファイル
 

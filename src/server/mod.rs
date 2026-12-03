@@ -135,12 +135,6 @@ impl ServerArgs {
         if self.allow_sas && (self.test_pattern || self.view_only) {
             return Err("--allow-sas requires an interactive desktop session");
         }
-        #[cfg(not(windows))]
-        if !self.test_pattern {
-            return Err(
-                "DXGI desktop capture requires Windows; use --test-pattern on this platform",
-            );
-        }
         if self.audio_port == Some(0) || (self.audio_port.is_some() && !self.audio) {
             return Err("--audio-port requires --enable-audio and a nonzero port");
         }
@@ -157,7 +151,6 @@ impl ServerArgs {
 
     /// サービスのワーカーまたは UAC 補助プロセスに渡す引数。サービス登録時は参照ファイルを
     /// インストール先へ配置し、実行ファイルの隣のファイル名で渡す。
-    #[cfg(windows)]
     fn worker_arguments(&mut self, password: String) -> io::Result<Vec<String>> {
         use std::path::Path;
         let service = self.service;
@@ -237,7 +230,6 @@ impl ServerArgs {
 
 pub fn run(args: impl Iterator<Item = String>, config: crate::config::ServerConfig) -> AppResult {
     // 前面で動くサーバーをダブルクリックしたときは、ログを表示するコンソールを開く。
-    #[cfg(windows)]
     ruvnc::platform::windows::console::ensure_console();
     let Some(mut args) = ServerArgs::parse(args, config)? else {
         return Ok(());
@@ -246,14 +238,10 @@ pub fn run(args: impl Iterator<Item = String>, config: crate::config::ServerConf
         return Err("choose either --service or --service-uninstall".into());
     }
     if args.service_uninstall {
-        #[cfg(windows)]
         return Ok(ruvnc::service::uninstall()?);
-        #[cfg(not(windows))]
-        return Err("Windows service mode requires Windows".into());
     }
     args.validate()?;
 
-    #[cfg(windows)]
     ruvnc::platform::windows::enable_per_monitor_dpi();
     let password = match args
         .password
@@ -267,22 +255,16 @@ pub fn run(args: impl Iterator<Item = String>, config: crate::config::ServerConf
     };
     let vnc_password = ruvnc::rfb::Password::new(password.as_bytes())?;
     if args.service || args.uac {
-        #[cfg(windows)]
-        {
-            let options = args.worker_arguments(password)?;
-            if args.service {
-                return Ok(ruvnc::service::install(
-                    options,
-                    args.update_key.as_deref(),
-                )?);
-            }
-            return Ok(ruvnc::uac::run_console(options)?);
+        let options = args.worker_arguments(password)?;
+        if args.service {
+            return Ok(ruvnc::service::install(
+                options,
+                args.update_key.as_deref(),
+            )?);
         }
-        #[cfg(not(windows))]
-        return Err("Windows service mode requires Windows".into());
+        return Ok(ruvnc::uac::run_console(options)?);
     }
     // 待ち受け中に PC がスリープすると接続できなくなる。指定時だけスリープを防ぐ (モニターの消灯は止めない)。
-    #[cfg(windows)]
     if args.prevent_sleep && !args.test_pattern {
         ruvnc::platform::windows::keep_system_awake();
     }
@@ -389,25 +371,14 @@ fn open_desktop(
     display: Option<u32>,
     secure_desktop: bool,
 ) -> io::Result<Box<dyn ruvnc::rfb::Desktop + Send>> {
-    #[cfg(windows)]
-    {
-        if secure_desktop {
-            return Ok(Box::new(ruvnc::platform::windows::SecureCapture::open(
-                view_only, allow_sas, display,
-            )?));
-        }
-        Ok(Box::new(
-            ruvnc::platform::windows::Capture::open_for_client(view_only, allow_sas, display)?,
-        ))
+    if secure_desktop {
+        return Ok(Box::new(ruvnc::platform::windows::SecureCapture::open(
+            view_only, allow_sas, display,
+        )?));
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (view_only, allow_sas, display, secure_desktop);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "DXGI requires Windows",
-        ))
-    }
+    Ok(Box::new(
+        ruvnc::platform::windows::Capture::open_for_client(view_only, allow_sas, display)?,
+    ))
 }
 
 #[cfg(test)]

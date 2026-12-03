@@ -324,6 +324,7 @@ struct UpdateSession<'a, W: Write> {
     /// Input is dropped until the first update after a resize, so clicks use the new layout.
     resizing: bool,
     cursor_sent: Option<Arc<CursorShape>>,
+    build_time_sent: bool,
     encoder: Encoder,
     mirror: Mirror,
 }
@@ -351,6 +352,7 @@ impl<'a, W: Write> UpdateSession<'a, W> {
             force: false,
             resizing: false,
             cursor_sent: None,
+            build_time_sent: false,
             encoder: Encoder::default(),
             mirror: Mirror::default(),
         }
@@ -482,7 +484,18 @@ impl<'a, W: Write> UpdateSession<'a, W> {
         if count > usize::from(MAX_RECTANGLES) {
             return Err(invalid("too many capture rectangles"));
         }
-        write_header(&mut self.writer, count as u16)?;
+        let send_build_time = self.encodings.build_time
+            && !self.build_time_sent
+            && count < usize::from(MAX_RECTANGLES);
+        write_header(&mut self.writer, count as u16 + u16::from(send_build_time))?;
+        if send_build_time {
+            self.writer.write_all(&[0; 8])?;
+            self.writer.write_all(&BUILD_TIME.to_be_bytes())?;
+            const BUILD_TIME_TEXT: &str = env!("RUVNC_BUILD_TIME");
+            const _: () = assert!(BUILD_TIME_TEXT.len() == BUILD_TIME_LEN);
+            self.writer.write_all(BUILD_TIME_TEXT.as_bytes())?;
+            self.build_time_sent = true;
+        }
         if let Some(shape) = cursor {
             write_cursor(&mut self.writer, self.format, &shape)?;
             self.cursor_sent = Some(shape);
@@ -653,6 +666,7 @@ struct Encodings {
     desktop_size: bool,
     extended_size: bool,
     extended_clipboard: bool,
+    build_time: bool,
 }
 
 impl Encodings {
@@ -670,6 +684,7 @@ impl Encodings {
                 DESKTOP_SIZE => preferences.desktop_size = true,
                 EXTENDED_DESKTOP_SIZE => preferences.extended_size = true,
                 clipboard::EXTENDED_CLIPBOARD => preferences.extended_clipboard = true,
+                BUILD_TIME => preferences.build_time = true,
                 id @ -32..=-23 => {
                     preferences.quality =
                         Some([20, 30, 40, 50, 60, 70, 78, 85, 92, 96][(id + 32) as usize])

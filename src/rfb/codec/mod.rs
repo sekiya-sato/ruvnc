@@ -14,6 +14,9 @@ pub(super) const CURSOR: i32 = -239;
 pub(super) const DESKTOP_SIZE: i32 = -223;
 pub(super) const EXTENDED_DESKTOP_SIZE: i32 = -308;
 pub(super) const LAST_RECT: i32 = -224;
+// ruVNC pseudo-encoding with a fixed ASCII yy/mm/dd HH:mm payload.
+pub(super) const BUILD_TIME: i32 = 0xC072_7556_u32 as i32;
+pub(super) const BUILD_TIME_LEN: usize = 14;
 
 pub(super) struct Decoder {
     zrle: Decompress,

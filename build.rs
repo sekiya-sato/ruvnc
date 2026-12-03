@@ -1,5 +1,27 @@
+use std::process::Command;
+
 fn main() {
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=Cargo.lock");
     println!("cargo:rerun-if-changed=assets/ruvnc.ico");
+    let timestamp = if cfg!(windows) {
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(Get-Date).ToString('yy/MM/dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)",
+            ])
+            .output()
+    } else {
+        Command::new("date").arg("+%y/%m/%d %H:%M").output()
+    }
+    .expect("failed to get the build time");
+    assert!(timestamp.status.success(), "failed to get the build time");
+    let timestamp = String::from_utf8(timestamp.stdout).expect("build time must be UTF-8");
+    println!("cargo:rustc-env=RUVNC_BUILD_TIME={}", timestamp.trim());
+
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         winresource::WindowsResource::new()
             .set_icon("assets/ruvnc.ico")

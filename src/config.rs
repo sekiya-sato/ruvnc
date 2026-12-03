@@ -2,7 +2,6 @@ use ruvnc::session::TlsFiles;
 use serde::Deserialize;
 use std::{
     fs, io,
-    net::IpAddr,
     path::{Path, PathBuf},
 };
 
@@ -66,10 +65,14 @@ pub struct ClientConfig {
     pub update_signature: Option<PathBuf>,
 }
 
+#[cfg(not(windows))]
+type ServerConfig = serde::de::IgnoredAny;
+
+#[cfg(windows)]
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
-    pub listen: Option<IpAddr>,
+    pub listen: Option<std::net::IpAddr>,
     pub port: Option<u16>,
     pub password: Option<String>,
     pub display: Option<u32>,
@@ -135,6 +138,7 @@ impl Config {
                 resolve(directory, path);
             }
         }
+        #[cfg(windows)]
         if let Some(server) = &mut config.server {
             server.tls.resolve_paths(directory);
             for path in &mut server.allow_client {

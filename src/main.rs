@@ -1,9 +1,10 @@
 // ダブルクリックでコンソールを開かない。コマンドラインからは呼び出し元のコンソールへ出力する。
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-mod client_app;
+mod client;
 mod config;
-mod server_app;
+#[cfg(windows)]
+mod server;
 
 use ruvnc::update;
 use std::{ffi::OsString, path::Path};
@@ -37,8 +38,9 @@ fn run() -> AppResult {
             } else {
                 config::Config::load()?.client
             };
-            client_app::run(args, config)
+            client::run(args, config)
         }
+        #[cfg(windows)]
         Some("server") => {
             let args = text_arguments(args)?;
             let config =
@@ -49,8 +51,11 @@ fn run() -> AppResult {
                 } else {
                     config::Config::load()?.server.unwrap_or_default()
                 };
-            server_app::run(args, config)
+            server::run(args, config)
         }
+        #[cfg(not(windows))]
+        Some("server") => Err("server mode requires Windows".into()),
+        #[cfg(windows)]
         Some("apply-update") => Ok(update::apply(args)?),
         #[cfg(windows)]
         Some("run-service") => Ok(ruvnc::service::dispatch()?),
@@ -61,7 +66,7 @@ fn run() -> AppResult {
             if args.next().is_some() {
                 return Err("invalid helper arguments".into());
             }
-            server_app::run(
+            server::run(
                 ruvnc::uac::helper_arguments()?.into_iter(),
                 config::ServerConfig::default(),
             )
@@ -69,7 +74,7 @@ fn run() -> AppResult {
         #[cfg(windows)]
         Some("service-worker") => {
             let (port, secret) = worker_link(args, "worker")?;
-            server_app::run(
+            server::run(
                 ruvnc::service::worker_configuration(port, &secret)?.into_iter(),
                 config::ServerConfig::default(),
             )
@@ -129,9 +134,15 @@ fn run() -> AppResult {
 fn run_configured(args: std::vec::IntoIter<String>) -> AppResult {
     let config = config::Config::load()?;
     if let Some(client) = config.client {
-        client_app::run(args, Some(client))
-    } else if let Some(server) = config.server {
-        server_app::run(args, server)
+        client::run(args, Some(client))
+    } else if let Some(settings) = config.server {
+        #[cfg(windows)]
+        return server::run(args, settings);
+        #[cfg(not(windows))]
+        {
+            let _ = settings;
+            Err("server mode requires Windows".into())
+        }
     } else if args.as_slice().is_empty() {
         usage();
         Ok(())
@@ -161,7 +172,10 @@ fn worker_link(
 }
 
 fn usage() {
+    #[cfg(windows)]
     println!("ruvnc client|server|update-keygen|update-sign|update-verify");
+    #[cfg(not(windows))]
+    println!("ruvnc client [host[:display] | host::port]");
 }
 
 fn text_arguments(

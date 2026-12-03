@@ -92,6 +92,7 @@ fn client_decodes_the_fixed_pattern() {
         serve_test_screen(server, &Password::new(b"testvnc").unwrap(), || {}).unwrap();
     });
     let mut client = Client::new(client, &password).unwrap();
+    assert_eq!(client.server_build_time(), None);
     let pixels = client.update(false).unwrap();
     assert_eq!(pixels.len(), 640 * 360);
     assert_eq!(
@@ -112,6 +113,7 @@ fn client_decodes_the_fixed_pattern() {
             0
         ]
     );
+    assert_eq!(client.server_build_time(), Some(env!("RUVNC_BUILD_TIME")));
     drop(client);
     worker.join().unwrap();
 }
@@ -535,6 +537,7 @@ fn initial_layout_notice_does_not_publish_a_blank_frame() {
     });
     let mut client = Client::new(client, &password).unwrap();
     assert_eq!(client.update(false).unwrap(), &[0x112233]);
+    assert_eq!(client.server_build_time(), None);
     worker.join().unwrap();
 }
 

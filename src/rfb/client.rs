@@ -118,6 +118,7 @@ pub struct Client {
     pub width: u16,
     pub height: u16,
     pub name: String,
+    server_build_time: Option<String>,
     pixels: Vec<u32>,
     counts: [u64; 6],
     encoding: &'static str,
@@ -257,6 +258,7 @@ impl Client {
             EXTENDED_DESKTOP_SIZE,
             LAST_RECT,
             clipboard::EXTENDED_CLIPBOARD,
+            BUILD_TIME,
         ]);
         if options.quality.is_some_and(|quality| quality > 9) {
             return Err(invalid("JPEG quality must be between 0 and 9"));
@@ -277,6 +279,7 @@ impl Client {
             width,
             height,
             name,
+            server_build_time: None,
             pixels: vec![0; area],
             counts: [0; 6],
             encoding: "—",
@@ -324,6 +327,10 @@ impl Client {
     }
     pub fn image_encoding(&self) -> &'static str {
         self.encoding
+    }
+
+    pub fn server_build_time(&self) -> Option<&str> {
+        self.server_build_time.as_deref()
     }
     pub fn cursor(&self) -> Option<Arc<CursorShape>> {
         self.cursor.clone()
@@ -512,6 +519,22 @@ impl Client {
             };
             match encoding {
                 LAST_RECT => return Ok((resized, received_pixels)),
+                BUILD_TIME => {
+                    let time = read_array::<BUILD_TIME_LEN>(&mut self.stream)?;
+                    if time
+                        .iter()
+                        .zip(b"00/00/00 00:00")
+                        .all(|(&byte, &expected)| {
+                            if expected == b'0' {
+                                byte.is_ascii_digit()
+                            } else {
+                                byte == expected
+                            }
+                        })
+                    {
+                        self.server_build_time = String::from_utf8(time.to_vec()).ok();
+                    }
+                }
                 CURSOR => self.cursor = Some(Arc::new(read_cursor(&mut self.stream, rect)?)),
                 DESKTOP_SIZE | EXTENDED_DESKTOP_SIZE => {
                     if encoding == EXTENDED_DESKTOP_SIZE {
