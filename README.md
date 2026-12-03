@@ -371,6 +371,20 @@ CA 秘密鍵 `ca-key.pem` は発行用 PC に保管します。サーバーに�
 
 #### Windows サービスで動かしている場合
 
+##### サービスを再登録して更新する
+
+`release-local.ps1` で `target\deploy-service-5901\server\ruvnc.exe` を更新してから、管理者として起動した PowerShell で実行します。
+
+```powershell
+.\scripts\release-service.ps1
+```
+
+スクリプトは `ruVNC` サービスを停止し、`%ProgramFiles%\ruVNC\ruvnc.exe` を差し替えて、サービスの削除・再登録・起動を行います。再登録には同じフォルダーの `ruvnc.json` のサーバー設定と証明書を使います。`server.password` は省略し、途中で表示されるダイアログに VNC パスワードを入力します。
+
+サービスを削除すると、以前のサービス起動設定とログが削除されます。完了時に「ruVNC サービスの起動を確認しました。」と表示されます。
+
+##### EXE を手動で差し替える
+
 管理者 PowerShell で実行します。`$new` には、サーバー PC にコピーした新しい EXE のパスを指定します。
 
 ```powershell
