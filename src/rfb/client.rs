@@ -6,10 +6,11 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use super::clipboard::{self, CutText, Peer};
 use super::codec::*;
 use super::{
     IO_TIMEOUT, InputSender, MAX_RECTANGLES, Password, PixelFormat, Rect, Version, auth, configure,
-    framebuffer_area, invalid, read_array, read_text, read_u32, skip_text,
+    framebuffer_area, invalid, read_array, read_text, read_u32,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -131,6 +132,51 @@ pub struct Client {
     link: LinkSpeed,
     /// The next request waits until then, so screen updates leave part of the link free.
     not_before: Option<Instant>,
+    clipboard: Arc<Mutex<ClipboardState>>,
+    clipboard_sink: Option<Box<dyn FnMut(String) + Send>>,
+}
+
+struct ClipboardState {
+    peer: Peer,
+    /// 共有中のローカルのテキスト。サーバーの要求にはこれで応える。
+    local: Option<String>,
+    /// 最初の画面更新が届いた。サーバーが Extended Clipboard の能力を送るならその前に届いている。
+    ready: bool,
+}
+
+impl ClipboardState {
+    fn announce(&self) -> Option<Vec<u8>> {
+        if !self.ready {
+            return None;
+        }
+        self.peer.announce(self.local.as_deref()?)
+    }
+}
+
+/// ビューアーのクリップボードをサーバーへ送る。別のスレッドから使える。
+#[derive(Clone)]
+pub struct ClipboardLink {
+    writer: InputSender,
+    state: Arc<Mutex<ClipboardState>>,
+}
+
+impl ClipboardLink {
+    /// ローカルのテキストを送る。None なら送らず、サーバーの要求にも応えない。
+    /// 接続直後は、サーバーの対応がわかる最初の画面更新まで送るのを待つ。
+    pub fn send(&self, text: Option<String>) -> io::Result<()> {
+        let message = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| io::Error::other("clipboard state unavailable"))?;
+            state.local = text;
+            state.announce()
+        };
+        match message {
+            Some(message) => self.writer.write(&message),
+            None => Ok(()),
+        }
+    }
 }
 
 pub const MAX_CURSOR_SIDE: u16 = 256;
@@ -210,6 +256,7 @@ impl Client {
             DESKTOP_SIZE,
             EXTENDED_DESKTOP_SIZE,
             LAST_RECT,
+            clipboard::EXTENDED_CLIPBOARD,
         ]);
         if options.quality.is_some_and(|quality| quality > 9) {
             return Err(invalid("JPEG quality must be between 0 and 9"));
@@ -242,6 +289,12 @@ impl Client {
             quality_changed: None,
             link: LinkSpeed::default(),
             not_before: None,
+            clipboard: Arc::new(Mutex::new(ClipboardState {
+                peer: Peer::new(clipboard::CLIENT_CUT_TEXT),
+                local: None,
+                ready: false,
+            })),
+            clipboard_sink: None,
         })
     }
 
@@ -275,6 +328,55 @@ impl Client {
     pub fn cursor(&self) -> Option<Arc<CursorShape>> {
         self.cursor.clone()
     }
+    pub fn clipboard_link(&self) -> ClipboardLink {
+        ClipboardLink {
+            writer: self.input.clone(),
+            state: self.clipboard.clone(),
+        }
+    }
+    /// サーバーから届いたクリップボードのテキスト (改行は CRLF) を受け取る。
+    /// 設定しなければ受信したテキストは捨てる。
+    pub fn on_clipboard(&mut self, sink: impl FnMut(String) + Send + 'static) {
+        self.clipboard_sink = Some(Box::new(sink));
+    }
+
+    fn clipboard_state(&self) -> io::Result<std::sync::MutexGuard<'_, ClipboardState>> {
+        self.clipboard
+            .lock()
+            .map_err(|_| io::Error::other("clipboard state unavailable"))
+    }
+
+    fn receive_clipboard(&mut self, message: CutText) -> io::Result<()> {
+        let accept = self.clipboard_sink.is_some();
+        let response = {
+            let mut state = self.clipboard_state()?;
+            let local = state.local.clone();
+            state.peer.receive(message, local.as_deref(), accept)
+        };
+        if let Some(reply) = response.reply {
+            self.input.write(&reply)?;
+        }
+        if let (Some(text), Some(sink)) = (response.set, &mut self.clipboard_sink) {
+            sink(text);
+        }
+        Ok(())
+    }
+
+    /// 最初の画面更新で、待たせていたローカルのテキストを送る。
+    fn clipboard_ready(&mut self) -> io::Result<()> {
+        let message = {
+            let mut state = self.clipboard_state()?;
+            if state.ready {
+                return Ok(());
+            }
+            state.ready = true;
+            state.announce()
+        };
+        match message {
+            Some(message) => self.input.write(&message),
+            None => Ok(()),
+        }
+    }
 
     fn request(&mut self, incremental: bool) -> io::Result<()> {
         let rect = Rect {
@@ -306,6 +408,7 @@ impl Client {
             match read_array::<1>(&mut self.stream)?[0] {
                 0 => {
                     self.requested = false;
+                    self.clipboard_ready()?;
                     self.socket().set_read_timeout(Some(IO_TIMEOUT))?;
                     let started = Instant::now();
                     // Ask for the next incremental update before decoding this one, so the
@@ -333,11 +436,10 @@ impl Client {
                     return Ok(&self.pixels);
                 }
                 2 => (), // Bell.
-                3 => {
-                    // ServerCutText: the clipboard is not shared.
+                clipboard::SERVER_CUT_TEXT => {
                     self.socket().set_read_timeout(Some(IO_TIMEOUT))?;
-                    read_array::<3>(&mut self.stream)?;
-                    skip_text(&mut self.stream)?;
+                    let message = clipboard::read(&mut self.stream)?;
+                    self.receive_clipboard(message)?;
                 }
                 kind => return Err(invalid(format!("unsupported RFB server message: {kind}"))),
             }

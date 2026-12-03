@@ -263,6 +263,13 @@ impl Desktop for SecureCapture {
         }
     }
 
+    fn clipboard(&self) -> Option<crate::rfb::ClipboardAccess> {
+        Some(crate::rfb::ClipboardAccess {
+            local: super::clipboard_hub()?,
+            writable: !self.view_only,
+        })
+    }
+
     fn input(&mut self, event: Input) -> io::Result<()> {
         self.check_desktop();
         if let Some(capture) = &mut self.capture {

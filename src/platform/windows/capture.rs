@@ -528,6 +528,13 @@ impl Desktop for Capture {
             .map(|()| updated)
     }
 
+    fn clipboard(&self) -> Option<crate::rfb::ClipboardAccess> {
+        Some(crate::rfb::ClipboardAccess {
+            local: super::clipboard_hub()?,
+            writable: !self.view_only,
+        })
+    }
+
     fn input(&mut self, event: Input) -> io::Result<()> {
         if let Some(injector) = &mut self.injector {
             // Windows が入力を拒否しても接続は切らない (UltraVNC も SendInput の結果を無視する)。

@@ -22,7 +22,7 @@ pub fn run(
     };
     if matches!(target_override.as_deref(), Some("-h" | "--help")) {
         println!(
-            "ruvnc client [host[:display] | host::port] [--encoding auto|raw|zrle|tight] [--quality 0-9 | --lossless] [--stats|--no-stats] [--password PASSWORD] [--view-only|--no-view-only] [--snapshot FILE.ppm]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--audio [--audio-port PORT] | --no-audio] [--update-signature FILE | --update-server]"
+            "ruvnc client [host[:display] | host::port] [--encoding auto|raw|zrle|tight] [--quality 0-9 | --lossless] [--stats|--no-stats] [--password PASSWORD] [--view-only|--no-view-only] [--clipboard|--no-clipboard] [--snapshot FILE.ppm]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--audio [--audio-port PORT] | --no-audio] [--update-signature FILE | --update-server]"
         );
         return Ok(());
     }
@@ -34,6 +34,7 @@ pub fn run(
         .unwrap_or_else(|| "127.0.0.1".to_owned());
     let mut snapshot = None;
     let mut view_only = config.view_only;
+    let mut clipboard = config.clipboard.unwrap_or(true);
     let mut options = ClientOptions {
         encoding: config
             .encoding
@@ -83,6 +84,8 @@ pub fn run(
             "--update-server" => update_now = true,
             "--view-only" => view_only = true,
             "--no-view-only" => view_only = false,
+            "--clipboard" => clipboard = true,
+            "--no-clipboard" => clipboard = false,
             "--snapshot" => snapshot = Some(args.next().ok_or("missing snapshot path")?),
             other => return Err(format!("unknown argument: {other}").into()),
         }
@@ -170,6 +173,7 @@ pub fn run(
                 versions,
                 server_version,
                 view_only,
+                clipboard,
                 stats,
                 update_peer,
                 transfer,
@@ -178,7 +182,7 @@ pub fn run(
     }
     #[cfg(not(windows))]
     {
-        let _ = (versions, view_only, audio_peer, transfer);
+        let _ = (versions, view_only, clipboard, audio_peer, transfer);
         Err("the GUI requires Windows; use --snapshot on this platform".into())
     }
 }
@@ -319,6 +323,7 @@ struct ViewerSession<'a> {
     versions: String,
     server_version: String,
     view_only: bool,
+    clipboard: bool,
     stats: bool,
     update_peer: Option<ruvnc::update::UpdatePeer>,
     transfer: Option<ruvnc::transfer::FilePeer>,
@@ -336,6 +341,7 @@ fn window(
         versions,
         server_version,
         view_only,
+        clipboard,
         stats,
         update_peer,
         transfer,
@@ -399,12 +405,14 @@ fn window(
     set_application_icon(&window)?;
     enable_smooth_scaling(&window);
     let remote = client.input_sender();
+    let sharing = ClipboardSharing::start(&mut client, clipboard, view_only);
     let mut controls = Controls::install(
         &window,
         current.width,
         current.height,
         !view_only,
         update_peer.is_some(),
+        sharing.as_ref().map(|sharing| sharing.enabled.clone()),
     )?;
     let traffic = client.traffic();
     let mut cursor = RemoteCursor::install(&window)?;
@@ -607,8 +615,86 @@ fn window(
     controls.release(&remote);
     let _ = shutdown.shutdown(Shutdown::Both);
     let _ = worker.join();
+    drop(sharing);
     if let Some(transfer) = transferring {
         let _ = transfer.join();
     }
     result
+}
+
+/// ビューアーのクリップボード共有。ローカルの変更をサーバーへ送り、サーバーのテキストを設定する。
+/// 共有をオフにしている間は送受信とも止める。閲覧専用では受信だけ行う。
+#[cfg(windows)]
+struct ClipboardSharing {
+    enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hub: std::sync::Arc<ruvnc::platform::windows::ClipboardHub>,
+    id: u64,
+    sender: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl ClipboardSharing {
+    fn start(client: &mut Client, enabled: bool, view_only: bool) -> Option<Self> {
+        use ruvnc::rfb::LocalClipboard;
+        use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering, mpsc};
+        use std::time::Duration;
+
+        let hub = ruvnc::platform::windows::clipboard_hub()?;
+        let enabled = Arc::new(AtomicBool::new(enabled));
+        let (wake, woken) = mpsc::sync_channel(1);
+        let id = hub.attach(Box::new(move || {
+            let _ = wake.try_send(());
+        }));
+        let (receiving, local) = (enabled.clone(), hub.clone());
+        client.on_clipboard(move |text| {
+            if receiving.load(Ordering::Relaxed) {
+                local.set_text(id, text);
+            }
+        });
+        let link = client.clipboard_link();
+        let (sending, local) = (enabled.clone(), hub.clone());
+        // 監視スレッドを止めないよう、送信は別のスレッドで行う。オンにしたときは今のテキストを送る。
+        let sender = (!view_only).then(|| {
+            std::thread::spawn(move || {
+                let mut was_enabled = false;
+                loop {
+                    let woke = match woken.recv_timeout(Duration::from_millis(250)) {
+                        Ok(()) => true,
+                        Err(mpsc::RecvTimeoutError::Timeout) => false,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    let now_enabled = sending.load(Ordering::Relaxed);
+                    let result = if now_enabled && (woke || !was_enabled) {
+                        link.send(local.text())
+                    } else if !now_enabled && was_enabled {
+                        link.send(None)
+                    } else {
+                        Ok(())
+                    };
+                    if result.is_err() {
+                        break;
+                    }
+                    was_enabled = now_enabled;
+                }
+            })
+        });
+        Some(Self {
+            enabled,
+            hub,
+            id,
+            sender,
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ClipboardSharing {
+    fn drop(&mut self) {
+        use ruvnc::rfb::LocalClipboard;
+        // 監視をやめると送信スレッドの待ち受けが切れて終わる。
+        self.hub.detach(self.id);
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.join();
+        }
+    }
 }

@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use minifb::Window;
 use windows::Win32::{
@@ -39,6 +40,7 @@ const STATUS_COMMAND: usize = 101;
 const FILE_COMMAND: usize = 102;
 const ABOUT_COMMAND: usize = 103;
 const ORIGINAL_COMMAND: usize = 104;
+const CLIPBOARD_COMMAND: usize = 105;
 
 pub enum Command {
     Update,
@@ -89,6 +91,8 @@ struct State {
     command: Option<Command>,
     /// メニューに表示中の (原寸表示か, 倍率 %)。変わったときだけ書き換える。
     label: Option<(bool, u32)>,
+    /// クリップボード共有のオン/オフ。None ならメニューに出さない。
+    clipboard: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -351,6 +355,14 @@ pub fn sync_framebuffer_viewport(window: &Window) {
     };
 }
 
+/// メニューバーの項目にはチェック印が出ないため、状態を文字で示す。
+fn clipboard_label(enabled: bool) -> Vec<u16> {
+    format!("クリップボード共有{}", if enabled { "On" } else { "Off" })
+        .encode_utf16()
+        .chain(Some(0))
+        .collect()
+}
+
 impl Controls {
     pub fn install(
         window: &Window,
@@ -358,6 +370,7 @@ impl Controls {
         height: u16,
         input_enabled: bool,
         updates: bool,
+        clipboard: Option<Arc<AtomicBool>>,
     ) -> io::Result<Self> {
         let hwnd = HWND(window.get_window_handle());
         let mut state = Box::new(State {
@@ -376,6 +389,7 @@ impl Controls {
             input_enabled,
             command: None,
             label: None,
+            clipboard,
         });
         let menu = unsafe { CreateMenu() }.map_err(io::Error::other)?;
         let setup = (|| -> windows::core::Result<()> {
@@ -387,6 +401,10 @@ impl Controls {
             unsafe {
                 // メニューバーの項目にはチェック印が出ないため、状態を文字で示す。
                 AppendMenuW(menu, MF_STRING, ORIGINAL_COMMAND, w!("原寸表示Off"))?;
+                if let Some(sharing) = &state.clipboard {
+                    let label = clipboard_label(sharing.load(Ordering::Relaxed));
+                    AppendMenuW(menu, MF_STRING, CLIPBOARD_COMMAND, PCWSTR(label.as_ptr()))?;
+                }
                 if updates {
                     AppendMenuW(menu, MF_STRING, UPDATE_COMMAND, w!("サーバ更新"))?;
                 }
@@ -838,6 +856,23 @@ unsafe extern "system" fn callback(
             state.original = !state.original;
             state.pan = [0; 2];
             state.update_original_label(hwnd);
+            return LRESULT(0);
+        }
+        if wparam.0 & 0xffff == CLIPBOARD_COMMAND
+            && let Some(sharing) = &state.clipboard
+        {
+            let enabled = !sharing.fetch_xor(true, Ordering::Relaxed);
+            let label = clipboard_label(enabled);
+            unsafe {
+                let _ = ModifyMenuW(
+                    GetMenu(hwnd),
+                    CLIPBOARD_COMMAND as u32,
+                    MF_BYCOMMAND | MF_STRING,
+                    CLIPBOARD_COMMAND,
+                    PCWSTR(label.as_ptr()),
+                );
+                let _ = DrawMenuBar(hwnd);
+            }
             return LRESULT(0);
         }
         if let Some(command) = match wparam.0 & 0xffff {

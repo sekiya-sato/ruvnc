@@ -59,6 +59,8 @@ pub struct ClientConfig {
     pub audio: bool,
     pub audio_port: Option<u16>,
     pub view_only: bool,
+    /// クリップボード共有の初期状態。省略時は有効。メニューで切り替えられる。
+    pub clipboard: Option<bool>,
     pub stats: bool,
     pub tls: TlsConfig,
     pub update_signature: Option<PathBuf>,

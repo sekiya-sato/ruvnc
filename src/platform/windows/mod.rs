@@ -1,4 +1,5 @@
 mod capture;
+mod clipboard;
 pub mod console;
 pub mod cursor;
 mod file_dialog;
@@ -8,6 +9,7 @@ pub(crate) mod process;
 mod secure;
 pub mod viewer;
 pub use capture::Capture;
+pub use clipboard::{ClipboardHub, clipboard_hub};
 pub use file_dialog::Transfer;
 pub use input::keep_system_awake;
 pub use password::{confirm, prompt_password, show_error};

@@ -58,7 +58,7 @@ EXE と同じフォルダーに UTF-8 の `ruvnc.json` を置くと、`client` �
 }
 ```
 
-`target` は `host`、`host:display`、`host::port` の形式で、既定は `127.0.0.1` です。`encoding` は `auto`、`raw`、`zrle`、`tight`、`quality` は 0～9 の整数で既定は 6、`lossless` は真偽値です。同時指定時は `lossless: true` が優先されます。`quality` を指定しない場合は、UltraVNC の自動モードと同様に受信速度から回線を推定し、20 Mbit/s 未満では JPEG 画質を下げます (8 Mbit/s 以上は 5、3 Mbit/s 以上は 3、それ未満は 1)。推定が 50 Mbit/s 未満の回線では、音声用に回線の約 25% を空けるよう画面の更新間隔を空けます。推定値と現在の画質はメニューの状態表示で確認できます。`audio`、`view_only`、`stats` は真偽値で既定は `false` です。`audio_port` は番号で、音声有効時の既定は画面と同じポートです。`update_signature` は EXE の更新署名ファイルのパスです。
+`target` は `host`、`host:display`、`host::port` の形式で、既定は `127.0.0.1` です。`encoding` は `auto`、`raw`、`zrle`、`tight`、`quality` は 0～9 の整数で既定は 6、`lossless` は真偽値です。同時指定時は `lossless: true` が優先されます。`quality` を指定しない場合は、UltraVNC の自動モードと同様に受信速度から回線を推定し、20 Mbit/s 未満では JPEG 画質を下げます (8 Mbit/s 以上は 5、3 Mbit/s 以上は 3、それ未満は 1)。推定が 50 Mbit/s 未満の回線では、音声用に回線の約 25% を空けるよう画面の更新間隔を空けます。推定値と現在の画質はメニューの状態表示で確認できます。`audio`、`view_only`、`stats` は真偽値で既定は `false` です。`clipboard` は真偽値で既定は `true` (クリップボード共有を有効にして接続) です。`audio_port` は番号で、音声有効時の既定は画面と同じポートです。`update_signature` は EXE の更新署名ファイルのパスです。
 
 ### 接続先を複数登録する例
 
@@ -145,7 +145,7 @@ ssh -N -L 15901:192.0.2.10:5901 -L 15902:192.0.2.20:5901 踏み台ホスト
 
 両モードの `tls` は `ca`、`cert`、`key` のパスを指定します。TLS を使う場合は3つすべて指定します。`password` は省略可能な文字列です。例の `****` を設定する VNC パスワードに置き換えます。入力を省略してファイルの値で認証するには、接続するクライアントとサーバーで同じ値を使います。`--password` を指定した場合はその値が優先されます。両方を省略した場合、クライアントは `RUVNC_PASSWORD` を確認し、設定がなければ入力ダイアログを表示します。`password` を書くとファイルに平文で保存されます。
 
-同じ設定については CLI が優先されます。サーバーの `--allow-client` を1つでも指定すると JSON の許可リストを全体で置き換えます。JSON で有効にした項目は `--no-audio`、`--no-view-only`、クライアントの `--no-stats`、サーバーの `--no-test-pattern`、`--no-sas`、`--no-prevent-sleep`、`--no-file-transfer`、`--no-uac` で無効にできます。たとえば、設定を使ってサーバー更新だけ実行する場合は `.\ruvnc.exe client --no-audio --update-server` とします。
+同じ設定については CLI が優先されます。サーバーの `--allow-client` を1つでも指定すると JSON の許可リストを全体で置き換えます。JSON で有効にした項目は `--no-audio`、`--no-view-only`、クライアントの `--no-stats`、`--no-clipboard`、サーバーの `--no-test-pattern`、`--no-sas`、`--no-prevent-sleep`、`--no-file-transfer`、`--no-uac` で無効にできます。たとえば、設定を使ってサーバー更新だけ実行する場合は `.\ruvnc.exe client --no-audio --update-server` とします。
 
 Windows サービスでは `server --service` で登録した時点の設定を保存します。その後 JSON の値をサービスに反映するには、サービスを削除してから再登録します。
 
@@ -171,7 +171,13 @@ CA 証明書、接続先の IP または DNS 名を SAN に持つサーバー証
 
 音声は双方で有効にした場合に、サーバーの既定の音声出力を WASAPI で取得して Opus で転送します。クライアントは 100 ms ためてから再生を始め、途切れるたびに 40 ms ずつ (最大 400 ms) ためる量を増やします。30 秒途切れなければ 20 ms ずつ戻します。既定では画面と同じ TCP ポートへの別接続を使います。別ポートを使う場合は、先のコマンドに双方とも `--audio-port 5902` を加えます。
 
-`client` で主に使うオプションは `--view-only`、`--encoding auto|raw|zrle|tight`、`--lossless`、`--stats` です。ポート指定は `host::port`、VNC のディスプレイ番号指定は `host:display` です。
+`client` で主に使うオプションは `--view-only`、`--encoding auto|raw|zrle|tight`、`--lossless`、`--stats`、`--no-clipboard` です。
+
+### クリップボード共有
+
+ビューアーとサーバーの間で、クリップボードのテキストを自動で共有します。相手が Extended Clipboard (UltraVNC、TigerVNC など) に対応していれば UTF-8 で送るので日本語もそのまま通ります。対応していない相手とは従来の Latin-1 で送るため、Latin-1 にない文字は `?` になります。扱うのはテキストだけで、1 MiB を超えるテキストは送らず、受け取っても捨てます (接続は切りません)。
+
+ビューアーのメニューの「クリップボード共有On/Off」で、接続中でも共有を止めたり再開したりできます。再開したときは手元のテキストを送ります。接続時は手元のテキストをサーバーへ送ります。`--no-clipboard` (JSON では `"clipboard": false`) を指定すると共有を止めた状態で接続します。ビューアーの `--view-only` では受信だけ、サーバーの `--view-only` ではビューアーから届いたテキストを受け付けません。ポート指定は `host::port`、VNC のディスプレイ番号指定は `host:display` です。
 
 ### 接続情報とファイル転送
 

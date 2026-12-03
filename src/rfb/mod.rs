@@ -1,5 +1,6 @@
 mod auth;
 mod client;
+mod clipboard;
 mod codec;
 mod pixel;
 mod server;
@@ -7,7 +8,10 @@ mod shared;
 pub use shared::{MAX_CONNECTIONS, SharedDesktop};
 
 pub use auth::Password;
-pub use client::{Client, ClientOptions, CursorShape, Encoding, MAX_CURSOR_SIDE, Traffic};
+pub use client::{
+    Client, ClientOptions, ClipboardLink, CursorShape, Encoding, MAX_CURSOR_SIDE, Traffic,
+};
+pub use clipboard::{ClipboardAccess, LocalClipboard, MAX_CLIPBOARD};
 pub(crate) use server::serve_initialized;
 pub use server::{Damage, Desktop, MoveRect, serve, serve_test_screen, test_desktop};
 
@@ -212,18 +216,6 @@ fn read_text(stream: &mut impl Read) -> io::Result<String> {
     let mut bytes = vec![0; length];
     stream.read_exact(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-/// Discards a length-prefixed text such as cut text, which ruVNC does not use. Unlike
-/// `read_text` it has no size limit: the bytes are read and dropped, never stored, so a
-/// large clipboard on the other side does not end the session.
-fn skip_text(stream: &mut impl Read) -> io::Result<()> {
-    let length = u64::from(read_u32(stream)?);
-    let skipped = io::copy(&mut stream.take(length), &mut io::sink())?;
-    if skipped != length {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
-    Ok(())
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {

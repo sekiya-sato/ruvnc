@@ -587,3 +587,211 @@ fn large_cut_text_is_skipped_without_ending_the_session() {
     drop(client);
     worker.join().unwrap();
 }
+
+type Listener = Box<dyn Fn() + Send + Sync>;
+
+/// テスト用のローカルクリップボード。設定されたテキストは `set` に届く。
+struct FakeClipboard {
+    text: std::sync::Mutex<Option<String>>,
+    listeners: std::sync::Mutex<Vec<(u64, Listener)>>,
+    set: std::sync::Mutex<std::sync::mpsc::Sender<(u64, String)>>,
+}
+
+impl FakeClipboard {
+    fn new() -> (Arc<Self>, std::sync::mpsc::Receiver<(u64, String)>) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let clipboard = Arc::new(Self {
+            text: Default::default(),
+            listeners: Default::default(),
+            set: std::sync::Mutex::new(sender),
+        });
+        (clipboard, receiver)
+    }
+
+    /// 手元のアプリがコピーした。
+    fn copy(&self, text: &str) {
+        *self.text.lock().unwrap() = Some(text.into());
+        for (_, listener) in self.listeners.lock().unwrap().iter() {
+            listener();
+        }
+    }
+
+    fn attached(&self) -> usize {
+        self.listeners.lock().unwrap().len()
+    }
+}
+
+impl LocalClipboard for FakeClipboard {
+    fn attach(&self, changed: Box<dyn Fn() + Send + Sync>) -> u64 {
+        let mut listeners = self.listeners.lock().unwrap();
+        let id = listeners.len() as u64 + 1;
+        listeners.push((id, changed));
+        id
+    }
+    fn detach(&self, id: u64) {
+        self.listeners
+            .lock()
+            .unwrap()
+            .retain(|(entry, _)| *entry != id);
+    }
+    fn text(&self) -> Option<String> {
+        self.text.lock().unwrap().clone()
+    }
+    fn set_text(&self, from: u64, text: String) {
+        *self.text.lock().unwrap() = Some(text.clone());
+        self.set.lock().unwrap().send((from, text)).unwrap();
+        for (id, listener) in self.listeners.lock().unwrap().iter() {
+            if *id != from {
+                listener();
+            }
+        }
+    }
+}
+
+struct ClipboardScreen(ClipboardAccess);
+
+impl Desktop for ClipboardScreen {
+    fn size(&self) -> (u16, u16) {
+        (1, 1)
+    }
+    fn name(&self) -> &str {
+        "Clipboard test"
+    }
+    fn pixels(&self) -> &[u32] {
+        &[0]
+    }
+    fn refresh(&mut self) -> io::Result<bool> {
+        Ok(false)
+    }
+    fn clipboard(&self) -> Option<ClipboardAccess> {
+        Some(self.0.clone())
+    }
+}
+
+fn clipboard_server(
+    server: TcpStream,
+    clipboard: &Arc<FakeClipboard>,
+    writable: bool,
+) -> thread::JoinHandle<()> {
+    let access = ClipboardAccess {
+        local: clipboard.clone(),
+        writable,
+    };
+    thread::spawn(move || {
+        serve(
+            server,
+            &Password::new(b"testvnc").unwrap(),
+            || Ok(Box::new(ClipboardScreen(access))),
+            || {},
+        )
+        .unwrap();
+    })
+}
+
+#[test]
+fn japanese_clipboard_text_round_trips_over_extended_clipboard() {
+    let (server, client) = local_pair();
+    let (clipboard, set) = FakeClipboard::new();
+    let worker = clipboard_server(server, &clipboard, true);
+    let mut client = Client::new(client, &Password::new(b"testvnc").unwrap()).unwrap();
+    let (received, observed) = std::sync::mpsc::channel();
+    client.on_clipboard(move |text| received.send(text).unwrap());
+    let link = client.clipboard_link();
+    client.update(false).unwrap();
+    let shutdown = client.socket().try_clone().unwrap();
+    let waiter = thread::spawn(move || assert!(client.update(true).is_err()));
+
+    // ビューアー → サーバー。改行は CRLF になり、送ったビューアー自身へは戻らない。
+    link.send(Some("ビューアーの日本語\n2 行目".into()))
+        .unwrap();
+    let (from, text) = set.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(text, "ビューアーの日本語\r\n2 行目");
+    assert_eq!(from, 1);
+    assert!(observed.recv_timeout(Duration::from_millis(200)).is_err());
+
+    // サーバー → ビューアー。
+    clipboard.copy("サーバーの日本語 🍣");
+    assert_eq!(
+        observed.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "サーバーの日本語 🍣"
+    );
+
+    // 上限を超えるテキストは送らず、接続も続く。
+    clipboard.copy(&"あ".repeat(MAX_CLIPBOARD));
+    clipboard.copy("続き");
+    assert_eq!(
+        observed.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "続き"
+    );
+
+    shutdown.shutdown(std::net::Shutdown::Both).unwrap();
+    waiter.join().unwrap();
+    worker.join().unwrap();
+    assert_eq!(clipboard.attached(), 0);
+}
+
+#[test]
+fn view_only_server_ignores_viewer_clipboard() {
+    let (server, client) = local_pair();
+    let (clipboard, set) = FakeClipboard::new();
+    let worker = clipboard_server(server, &clipboard, false);
+    let mut client = Client::new(client, &Password::new(b"testvnc").unwrap()).unwrap();
+    let (received, observed) = std::sync::mpsc::channel();
+    client.on_clipboard(move |text| received.send(text).unwrap());
+    let link = client.clipboard_link();
+    client.update(false).unwrap();
+    let shutdown = client.socket().try_clone().unwrap();
+    let waiter = thread::spawn(move || assert!(client.update(true).is_err()));
+
+    link.send(Some("拒否される".into())).unwrap();
+    assert!(set.recv_timeout(Duration::from_millis(300)).is_err());
+    // 閲覧専用でもサーバーのテキストはビューアーへ届く。
+    clipboard.copy("読み取りは可");
+    assert_eq!(
+        observed.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "読み取りは可"
+    );
+
+    shutdown.shutdown(std::net::Shutdown::Both).unwrap();
+    waiter.join().unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn legacy_viewer_gets_latin1_cut_text() {
+    let (server, mut client) = local_pair();
+    let (clipboard, set) = FakeClipboard::new();
+    let worker = clipboard_server(server, &clipboard, true);
+    assert_eq!(Version::read(&mut client).unwrap(), Version::V38);
+    Version::V38.write(&mut client).unwrap();
+    auth::client(
+        &mut client,
+        Version::V38,
+        &Password::new(b"testvnc").unwrap(),
+    )
+    .unwrap();
+    client.write_all(&[1]).unwrap();
+    read_array::<20>(&mut client).unwrap();
+    read_text(&mut client).unwrap();
+    // SetEncodings (Raw のみ) の後、更新要求で処理済みを確かめる。
+    client.write_all(&[2, 0, 0, 1, 0, 0, 0, 0]).unwrap();
+    client.write_all(&[3, 0, 0, 0, 0, 0, 0, 1, 0, 1]).unwrap();
+    assert_eq!(read_array::<4>(&mut client).unwrap(), [0, 0, 0, 1]);
+    read_array::<16>(&mut client).unwrap();
+
+    clipboard.copy("café\r\n日本");
+    assert_eq!(
+        read_array::<8>(&mut client).unwrap(),
+        [3, 0, 0, 0, 0, 0, 0, 7]
+    );
+    assert_eq!(&read_array::<7>(&mut client).unwrap(), b"caf\xe9\n??");
+
+    client.write_all(&[6, 0, 0, 0, 0, 0, 0, 4]).unwrap();
+    client.write_all(b"a\nb\xe9").unwrap();
+    assert_eq!(
+        set.recv_timeout(Duration::from_secs(2)).unwrap().1,
+        "a\r\nbé"
+    );
+    drop(client);
+    worker.join().unwrap();
+}

@@ -1,4 +1,4 @@
-use super::{CursorShape, Damage, Desktop, Input};
+use super::{ClipboardAccess, CursorShape, Damage, Desktop, Input};
 use std::{
     io,
     sync::{Arc, Mutex},
@@ -56,7 +56,9 @@ where
             state.source = Some(source);
             state.next_poll = None;
         }
-        let name = state.source.as_ref().unwrap().name().to_owned();
+        let source = state.source.as_ref().unwrap();
+        let name = source.name().to_owned();
+        let clipboard = source.clipboard();
         state.clients += 1;
         state.next_id = state.next_id.wrapping_add(1);
         Ok(Box::new(View {
@@ -64,6 +66,7 @@ where
             id: state.next_id,
             name,
             frame: state.frame.clone(),
+            clipboard,
         }))
     }
 }
@@ -73,6 +76,7 @@ struct View {
     id: u64,
     name: String,
     frame: Frame,
+    clipboard: Option<ClipboardAccess>,
 }
 
 impl Desktop for View {
@@ -90,6 +94,9 @@ impl Desktop for View {
     }
     fn damage(&self) -> Option<&Damage> {
         self.frame.damage.as_deref()
+    }
+    fn clipboard(&self) -> Option<ClipboardAccess> {
+        self.clipboard.clone()
     }
 
     fn refresh(&mut self) -> io::Result<bool> {

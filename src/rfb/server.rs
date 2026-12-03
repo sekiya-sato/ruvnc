@@ -1,13 +1,15 @@
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
+use super::clipboard::{self, ClipboardAccess, CutText, Peer};
 use super::codec::*;
 use super::{
     CursorShape, IO_TIMEOUT, Input, MAX_RECTANGLES, Password, PixelFormat, Rect, Version, auth,
-    configure, framebuffer_area, invalid, read_array, read_u32, skip_text,
+    configure, framebuffer_area, invalid, read_array, read_u32,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -50,6 +52,10 @@ pub trait Desktop {
     fn input(&mut self, _event: Input) -> io::Result<()> {
         Ok(())
     }
+    /// 共有するクリップボード。None ならクリップボードは共有しない。
+    fn clipboard(&self) -> Option<ClipboardAccess> {
+        None
+    }
 }
 
 pub fn serve(
@@ -89,6 +95,21 @@ pub(crate) fn serve_initialized(
 
     let mut source = stream.try_clone()?;
     let (sender, receiver) = mpsc::sync_channel(64);
+    let mut sharing = desktop.clipboard().map(|access| {
+        let changed = Arc::new(AtomicBool::new(false));
+        let (flag, wake) = (changed.clone(), sender.clone());
+        let id = access.local.attach(Box::new(move || {
+            flag.store(true, Ordering::Release);
+            // 満杯なら送信ループは動いており、次の周回でフラグを見る。
+            let _ = wake.try_send(Ok(Message::Ignore));
+        }));
+        Sharing {
+            access,
+            id,
+            changed,
+            peer: Peer::new(clipboard::SERVER_CUT_TEXT),
+        }
+    });
     let reader = std::thread::spawn(move || {
         loop {
             match read_message(&mut source) {
@@ -97,7 +118,11 @@ pub(crate) fn serve_initialized(
                         break;
                     }
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    // クリップボードの監視も送信側を持つので、切断は明示して知らせる。
+                    let _ = sender.send(Ok(Message::Closed));
+                    break;
+                }
                 Err(error) => {
                     let _ = sender.send(Err(error));
                     break;
@@ -106,7 +131,14 @@ pub(crate) fn serve_initialized(
         }
     });
 
-    let result = send_updates(&mut stream, &mut *desktop, &receiver, on_update);
+    let result = send_updates(
+        &mut stream,
+        &mut *desktop,
+        &receiver,
+        &mut sharing,
+        on_update,
+    );
+    drop(sharing);
     drop(desktop); // Release injected input before waiting for the network thread.
     drop(receiver);
     let _ = stream.shutdown(Shutdown::Both);
@@ -120,7 +152,65 @@ enum Message {
     Resize,
     Request { rect: Rect, incremental: bool },
     Input(Input),
+    CutText(CutText),
+    Closed,
     Ignore,
+}
+
+/// 接続ごとのクリップボード共有。破棄すると監視をやめる。
+struct Sharing {
+    access: ClipboardAccess,
+    id: u64,
+    changed: Arc<AtomicBool>,
+    peer: Peer,
+}
+
+impl Sharing {
+    fn send_local(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if !self.changed.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        if let Some(message) = self
+            .access
+            .local
+            .text()
+            .and_then(|text| self.peer.announce(&text))
+        {
+            out.write_all(&message)?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self, message: CutText, out: &mut impl Write) -> io::Result<()> {
+        let local = self.access.local.text();
+        let response = self
+            .peer
+            .receive(message, local.as_deref(), self.access.writable);
+        if let Some(text) = response.set {
+            self.access.local.set_text(self.id, text);
+        }
+        if let Some(reply) = response.reply {
+            out.write_all(&reply)?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
+    /// SetEncodings で Extended Clipboard に対応したら能力を送る。
+    fn encodings(&mut self, encodings: &Encodings, out: &mut impl Write) -> io::Result<()> {
+        if let Some(caps) = self.peer.set_extended(encodings.extended_clipboard) {
+            out.write_all(&caps)?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Sharing {
+    fn drop(&mut self) {
+        self.access.local.detach(self.id);
+    }
 }
 
 fn read_message(stream: &mut TcpStream) -> io::Result<Option<Message>> {
@@ -162,12 +252,7 @@ fn read_message(stream: &mut TcpStream) -> io::Result<Option<Message>> {
                 buttons,
             })
         }
-        6 => {
-            // ClientCutText: the clipboard is not shared.
-            read_array::<3>(stream)?;
-            skip_text(stream)?;
-            Message::Ignore
-        }
+        clipboard::CLIENT_CUT_TEXT => Message::CutText(clipboard::read(stream)?),
         251 => {
             let [_, _, _, _, _, screens, _] = read_array(stream)?;
             let mut entry = [0; 16];
@@ -185,10 +270,14 @@ fn send_updates(
     stream: &mut TcpStream,
     desktop: &mut dyn Desktop,
     receiver: &Receiver<io::Result<Message>>,
+    sharing: &mut Option<Sharing>,
     mut on_update: impl FnMut(),
 ) -> io::Result<()> {
     let mut session = UpdateSession::new(desktop, stream);
     loop {
+        if let Some(sharing) = sharing.as_mut() {
+            sharing.send_local(&mut session.writer)?;
+        }
         if session.pending.is_some() && session.try_send()? {
             on_update();
         }
@@ -204,7 +293,17 @@ fn send_updates(
                 Err(_) => return Ok(()),
             }
         };
-        session.handle(message)?;
+        match (message, sharing.as_mut()) {
+            (Message::Closed, _) => return Ok(()),
+            (Message::CutText(message), Some(sharing)) => {
+                sharing.receive(message, &mut session.writer)?
+            }
+            (Message::Encodings(encodings), Some(sharing)) => {
+                sharing.encodings(&encodings, &mut session.writer)?;
+                session.handle(Message::Encodings(encodings))?;
+            }
+            (message, _) => session.handle(message)?,
+        }
     }
 }
 
@@ -299,7 +398,7 @@ impl<'a, W: Write> UpdateSession<'a, W> {
                 }
             }
             Message::Input(event) if !self.resizing => self.desktop.input(event)?,
-            Message::Input(_) | Message::Ignore => (),
+            Message::Input(_) | Message::CutText(_) | Message::Closed | Message::Ignore => (),
         }
         Ok(())
     }
@@ -553,6 +652,7 @@ struct Encodings {
     cursor: bool,
     desktop_size: bool,
     extended_size: bool,
+    extended_clipboard: bool,
 }
 
 impl Encodings {
@@ -569,6 +669,7 @@ impl Encodings {
                 CURSOR => preferences.cursor = true,
                 DESKTOP_SIZE => preferences.desktop_size = true,
                 EXTENDED_DESKTOP_SIZE => preferences.extended_size = true,
+                clipboard::EXTENDED_CLIPBOARD => preferences.extended_clipboard = true,
                 id @ -32..=-23 => {
                     preferences.quality =
                         Some([20, 30, 40, 50, 60, 70, 78, 85, 92, 96][(id + 32) as usize])
