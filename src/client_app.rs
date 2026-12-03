@@ -653,10 +653,12 @@ impl ClipboardSharing {
         });
         let link = client.clipboard_link();
         let (sending, local) = (enabled.clone(), hub.clone());
-        // 監視スレッドを止めないよう、送信は別のスレッドで行う。オンにしたときは今のテキストを送る。
+        // 監視スレッドを止めないよう、送信は別のスレッドで行う。接続した時点のテキストは送らず
+        // (サーバーのクリップボードを上書きしない)、次のコピーから送る。
+        // メニューで Off から On に戻したときだけ、その時点のテキストを送る。
         let sender = (!view_only).then(|| {
             std::thread::spawn(move || {
-                let mut was_enabled = false;
+                let mut was_enabled = sending.load(Ordering::Relaxed);
                 loop {
                     let woke = match woken.recv_timeout(Duration::from_millis(250)) {
                         Ok(()) => true,
