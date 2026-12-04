@@ -82,6 +82,7 @@ pub struct ServerConfig {
     /// 待ち受け中に PC のスリープを防ぐ。スリープ中は接続できないため。
     pub prevent_sleep: bool,
     pub tls: TlsConfig,
+    // 既存の設定ファイルを読み込むために残す。
     pub allow_client: Vec<PathBuf>,
     pub enable_audio: bool,
     pub audio_port: Option<u16>,
@@ -141,9 +142,6 @@ impl Config {
         #[cfg(windows)]
         if let Some(server) = &mut config.server {
             server.tls.resolve_paths(directory);
-            for path in &mut server.allow_client {
-                resolve(directory, path);
-            }
             if let Some(path) = &mut server.update_key {
                 resolve(directory, path);
             }

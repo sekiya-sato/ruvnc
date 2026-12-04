@@ -130,7 +130,7 @@ ssh -N -L 15901:192.0.2.10:5901 -L 15902:192.0.2.20:5901 踏み台ホスト
 }
 ```
 
-トンネル経由では接続先が `127.0.0.1` になるため、各サーバー証明書の SAN に `127.0.0.1` (または接続に使う名前) を入れておきます。この場合、証明書の検証で確かめられるのは「同じ CA が発行したサーバー」であることまでで、どのサーバーかはローカルポートで区別します。各サーバーの `allow_client` には同じ `client.pem` を指定します。
+トンネル経由では、ローカルポートでサーバーを切り替えます。相互 TLS ではどちらのサーバーも設定した CA を使って検証します。
 
 ### サーバーの例
 
@@ -148,19 +148,18 @@ ssh -N -L 15901:192.0.2.10:5901 -L 15902:192.0.2.20:5901 踏み台ホスト
       "cert": "server.pem",
       "key": "server-key.pem"
     },
-    "allow_client": ["client.pem"],
     "update_key": "update-public.bin"
   }
 }
 ```
 
-`listen` は IP アドレスで既定は `127.0.0.1`、`port` は待受ポート番号で既定は 5900 です。`display` は Windows の画面番号で、省略時は主画面です。`view_only`、`test_pattern`、`allow_sas`、`prevent_sleep`、`enable_audio`、`enable_file_transfer` は真偽値で既定は `false` です。`uac` も真偽値で、省略時は `--service` で登録するときだけ有効になります。`audio_port` は音声用ポート番号、`allow_client` は許可するクライアント証明書のパスの配列、`update_key` は更新用公開鍵のパスです。
+`listen` は IP アドレスで既定は `127.0.0.1`、`port` は待受ポート番号で既定は 5900 です。`display` は Windows の画面番号で、省略時は主画面です。`view_only`、`test_pattern`、`allow_sas`、`prevent_sleep`、`enable_audio`、`enable_file_transfer` は真偽値で既定は `false` です。`uac` も真偽値で、省略時は `--service` で登録するときだけ有効になります。`audio_port` は音声用ポート番号、`update_key` は更新用公開鍵のパスです。
 
 `uac` を `true` にすると、接続元から UAC の確認画面を操作できます (後述の「UAC の確認画面を接続元から操作する」)。管理者として実行する必要があります。`enable_file_transfer` と同時に有効にでき、その場合のファイル操作はログオン中の利用者の権限で行います。この例は UAC 操作を有効にした構成で、`ruvnc.exe server --service` だけでサービスとして登録できます。
 
 両モードの `tls` は `ca`、`cert`、`key` のパスを指定します。TLS を使う場合は3つすべて指定します。`password` は省略可能な文字列です。例の `****` を設定する VNC パスワードに置き換えます。入力を省略してファイルの値で認証するには、接続するクライアントとサーバーで同じ値を使います。`--password` を指定した場合はその値が優先されます。両方を省略した場合、クライアントは `RUVNC_PASSWORD` を確認し、設定がなければ入力ダイアログを表示します。`password` を書くとファイルに平文で保存されます。
 
-同じ設定については CLI が優先されます。サーバーの `--allow-client` を1つでも指定すると JSON の許可リストを全体で置き換えます。JSON で有効にした項目は `--no-audio`、`--no-view-only`、クライアントの `--no-stats`、`--no-clipboard`、サーバーの `--no-test-pattern`、`--no-sas`、`--no-prevent-sleep`、`--no-file-transfer`、`--no-uac` で無効にできます。たとえば、設定を使ってサーバー更新だけ実行する場合は `.\ruvnc.exe client --no-audio --update-server` とします。
+同じ設定については CLI が優先されます。旧設定の `allow_client` と `--allow-client` は互換性のため読み取ります。クライアント証明書の認証には設定した CA を使います。JSON で有効にした項目は `--no-audio`、`--no-view-only`、クライアントの `--no-stats`、`--no-clipboard`、サーバーの `--no-test-pattern`、`--no-sas`、`--no-prevent-sleep`、`--no-file-transfer`、`--no-uac` で無効にできます。たとえば、設定を使ってサーバー更新だけ実行する場合は `.\ruvnc.exe client --no-audio --update-server` とします。
 
 Windows サービスでは `server --service` で登録した時点の設定を保存します。その後 JSON の値をサービスに反映するには、サービスを削除してから再登録します。
 
@@ -177,10 +176,10 @@ Windows サービスでは `server --service` で登録した時点の設定を�
 
 ### ruVNC 相互 TLS モード
 
-CA 証明書、接続先の IP または DNS 名を SAN に持つサーバー証明書と鍵、クライアント証明書と鍵を用意します。サーバーの `--allow-client` には許可するクライアントの証明書を指定します。TLS モードでは双方の証明書を照合し、続いて TLS 内で VNC パスワードを確認します。
+両端に同じ CA の公開証明書と、それぞれの証明書・秘密鍵を配置します。相互 TLS で双方の証明書チェーン、有効期限、用途、秘密鍵の所持を検証し、続いて TLS 内で VNC パスワードを確認します。接続先の IP や DNS 名は TCP 接続だけに使います。 [TLS 証明書の発行と設定](docs/TLS証明書の発行と設定.md)
 
 ```powershell
-.\ruvnc.exe server --listen 0.0.0.0 --port 5901 --tls-ca ca.pem --tls-cert server.pem --tls-key server-key.pem --allow-client client.pem --enable-audio --update-key update-public.bin
+.\ruvnc.exe server --listen 0.0.0.0 --port 5901 --tls-ca ca.pem --tls-cert server.pem --tls-key server-key.pem --enable-audio --update-key update-public.bin
 .\ruvnc.exe client 192.0.2.10::5901 --tls-ca ca.pem --tls-cert client.pem --tls-key client-key.pem --audio
 ```
 
@@ -206,9 +205,9 @@ CA 証明書、接続先の IP または DNS 名を SAN に持つサーバー証
 
 ### Windows サービスとしてインストールする
 
-サーバー PC の `%ProgramFiles%\ruVNC` に `ruvnc.exe`、`ruvnc.json`、`ca.pem`、`server.pem`、`server-key.pem`、`client.pem`、`update-public.bin` を配置します。起動に指定する証明書・鍵は EXE と同じフォルダーに置きます。サーバー秘密鍵の読み取りは管理者、SYSTEM、実際にサーバーを使う Windows ユーザーに限定してください。既存の手動起動サーバーを終了し、管理者 PowerShell で実行します。
+サーバー PC の `%ProgramFiles%\ruVNC` に `ruvnc.exe`、`ruvnc.json`、`ca.pem`、`server.pem`、`server-key.pem`、`update-public.bin` を配置します。起動に指定する証明書・鍵は EXE と同じフォルダーに置きます。サーバー秘密鍵の読み取りは管理者、SYSTEM、実際にサーバーを使う Windows ユーザーに限定してください。既存の手動起動サーバーを終了し、管理者 PowerShell で実行します。
 
-別のフォルダー (例: `target\release-deploy`) の `ruvnc.exe` から管理者として `server --service` を実行すると、その EXE と設定が参照する証明書・鍵 (`tls`、`allow_client`、`update_key`) を `%ProgramFiles%\ruVNC` にコピーしてから登録します。`ruvnc.json` はコピーしません (サービスの設定は登録時の値を保護フォルダーに保存します)。インストール先に内容の異なる同名ファイルがある場合は、上書きしてよいか確認します。登録済みのサービスが動いていて EXE を上書きできない場合は、先に `--service-uninstall` で削除してください。
+別のフォルダー (例: `target\release-deploy`) の `ruvnc.exe` から管理者として `server --service` を実行すると、その EXE と設定が参照する証明書・鍵 (`tls`、`update_key`) を `%ProgramFiles%\ruVNC` にコピーしてから登録します。`ruvnc.json` はコピーしません (サービスの設定は登録時の値を保護フォルダーに保存します)。インストール先に内容の異なる同名ファイルがある場合は、上書きしてよいか確認します。登録済みのサービスが動いていて EXE を上書きできない場合は、先に `--service-uninstall` で削除してください。
 
 ```powershell
 Set-Location (Join-Path $env:ProgramFiles 'ruVNC')
@@ -219,7 +218,7 @@ Get-Service ruVNC
 `ruvnc.json` を置かない場合は、設定を引数で指定します。次の例は UAC 操作を有効にした登録です。
 
 ```powershell
-.\ruvnc.exe server --service --uac --enable-file-transfer --listen 0.0.0.0 --port 5901 --tls-ca ca.pem --tls-cert server.pem --tls-key server-key.pem --allow-client client.pem --enable-audio --update-key update-public.bin
+.\ruvnc.exe server --service --uac --enable-file-transfer --listen 0.0.0.0 --port 5901 --tls-ca ca.pem --tls-cert server.pem --tls-key server-key.pem --enable-audio --update-key update-public.bin
 ```
 
 引数と `ruvnc.json` のどちらにも `listen` と `port` がないと、既定の `127.0.0.1:5900` で登録されます。この場合、他の PC からは接続できず、同じ PC の UltraVNC など 5900 を使うサーバーとも重なります。登録後は `service.log` で待受アドレスを確認してください。
@@ -257,7 +256,7 @@ Windows サービス登録とサービスの起動設定、ログを削除しま
 - **管理者コンソールで待ち受ける**: その画面を開いている間だけ有効です。Enter または Ctrl+C で終了すると、一時サービス `ruVNC-UAC` の登録を削除します。コンソールを閉じた場合も、補助プロセスは自動で停止します。
 
   ```powershell
-  .\ruvnc.exe server --uac --listen 0.0.0.0 --port 5901 --tls-ca ca.pem --tls-cert server.pem --tls-key server-key.pem --allow-client client.pem
+  .\ruvnc.exe server --uac --listen 0.0.0.0 --port 5901 --tls-ca ca.pem --tls-cert server.pem --tls-key server-key.pem
   ```
 
 - **Windows サービスとしてインストールする**: `--service` で登録すると既定で有効です (`--no-uac` で無効)。サービスはワーカーを SYSTEM 権限でコンソールセッションに起動します。Windows 起動後、ログオン画面の段階から待ち受けます。
@@ -288,74 +287,15 @@ openssl x509 -in client.pem -noout -dates -checkend 2592000
 
 ### 再発行する
 
-CA 秘密鍵を保管している PC のリポジトリ直下で実行します。次の例では、サーバー・クライアントの証明書と秘密鍵を新しく作ります。接続先が異なる場合は `subjectAltName` を実際の接続先に合わせてください。DNS 名で接続する場合は `DNS:vnc.example.com` のように指定します。
-
-`$currentCa` は現在運用中の発行用 CA フォルダーに合わせます。通常は `$renewCa = $false` のまま、現在の CA で発行します。CA も更新するときは `$true` にします。新しい証明書の有効期間は、端末用が `$leafDays`、新しい CA が `$caDays` です。現在の CA の残り期間が端末証明書の発行期間より短い場合は、先に CA を更新してください。
-
-```powershell
-$openssl = 'openssl' # PATH にない場合は openssl.exe の絶対パス
-$currentCa = (Resolve-Path '既存の CA フォルダー').Path
-$renewCa = $false
-$leafDays = 90
-$caDays = 365
-$next = (New-Item -ItemType Directory "data/tls-renewal-$(Get-Date -Format yyyyMMdd-HHmmss)" -ErrorAction Stop).FullName
-
-function Invoke-OpenSsl {
-    & $openssl @args
-    if ($LASTEXITCODE -ne 0) { throw 'OpenSSL に失敗しました。配置前に出力を確認してください。' }
-}
-
-$issuer = $currentCa
-if ($renewCa) {
-    @"
-[req]
-distinguished_name = dn
-x509_extensions = ca_ext
-[dn]
-[ca_ext]
-basicConstraints = critical,CA:TRUE
-keyUsage = critical,keyCertSign,cRLSign
-subjectKeyIdentifier = hash
-authorityKeyIdentifier = keyid:always
-"@ | Set-Content "$next/ca.cnf" -Encoding ascii
-
-    Invoke-OpenSsl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$next/ca-key.pem"
-    Invoke-OpenSsl req -new -x509 -config "$next/ca.cnf" -key "$next/ca-key.pem" -days $caDays -subj '/CN=ruVNC CA' -out "$next/ca.pem"
-    $issuer = $next
-}
-
-Invoke-OpenSsl x509 -in "$issuer/ca.pem" -noout -checkend ($leafDays * 86400)
-foreach ($role in 'server', 'client') {
-    $purpose = "${role}Auth"
-    $extensions = @(
-        'basicConstraints=critical,CA:FALSE'
-        'keyUsage=critical,digitalSignature'
-        "extendedKeyUsage=$purpose"
-        'subjectKeyIdentifier=hash'
-        'authorityKeyIdentifier=keyid:always'
-    )
-    if ($role -eq 'server') { $extensions += 'subjectAltName=IP:192.0.2.10' }
-    $extensions | Set-Content "$next/$role.ext" -Encoding ascii
-
-    Invoke-OpenSsl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$next/$role-key.pem"
-    Invoke-OpenSsl req -new -key "$next/$role-key.pem" -subj "/CN=ruVNC $role" -out "$next/$role.csr"
-    $serial = '0x' + [guid]::NewGuid().ToString('N')
-    Invoke-OpenSsl x509 -req -in "$next/$role.csr" -CA "$issuer/ca.pem" -CAkey "$issuer/ca-key.pem" -set_serial $serial -days $leafDays -extfile "$next/$role.ext" -out "$next/$role.pem"
-    Invoke-OpenSsl x509 -in "$next/$role.pem" -noout -dates
-}
-Invoke-OpenSsl verify -x509_strict -purpose sslserver -verify_ip 192.0.2.10 -CAfile "$issuer/ca.pem" "$next/server.pem"
-Invoke-OpenSsl verify -x509_strict -purpose sslclient -CAfile "$issuer/ca.pem" "$next/client.pem"
-```
-
-CA 秘密鍵 `ca-key.pem` は発行用 PC に保管します。サーバーにはサーバー秘密鍵だけを、クライアントには自分のクライアント秘密鍵だけを配置します。クライアントを複数使っている場合は端末ごとに発行し、それぞれの証明書を許可リストに追加します。
+発行担当 PC で手順書のコマンドを使います。通常の再発行では `$existingCaDir` に既存の CA フォルダーを指定し、CA も更新するときは空欄にします。出力先は `$out` です。 [TLS 証明書の発行手順](docs/TLS証明書の発行と設定.md#2-証明書を発行する)
 
 ### サーバーとクライアントで入れ替える
 
 1. 現行の PEM ファイルと起動設定を退避します。サーバーは起動時に証明書を読み込むため、以下のサーバー側変更にはプロセスの再起動が必要です。再起動に備え、サーバーを現地などから操作できる状態で作業します。
-2. CA を更新する場合は、旧 CA と新 CA の公開証明書をまとめた移行用 PEM を先に作ります。`Get-Content "$currentCa/ca.pem","$next/ca.pem" | Set-Content "$next/ca-overlap.pem" -Encoding ascii` を実行し、両端の `--tls-ca` をこの PEM に切り替えます。旧証明書のままで両端を再起動し、接続できることを確認します。現在の CA で再発行した場合は、既存の `ca.pem` をそのまま使います。
-3. サーバー側で `server.pem` と `server-key.pem` を新しいペアに交換します。新しいクライアント証明書は `client-next.pem` としてサーバーにも配置し、起動設定に `--allow-client client.pem --allow-client client-next.pem` の両方を指定して再起動します。ポート、パスワード、音声、更新公開鍵の設定は引き継ぎます。
+2. CA を更新する場合は、旧 CA フォルダー `$currentCa` と新 CA フォルダー `$out` の公開証明書をまとめた移行用 PEM を先に作ります。`Get-Content "$currentCa/ca.pem","$out/ca.pem" | Set-Content "$out/ca-overlap.pem" -Encoding ascii` を実行し、両端の `--tls-ca` をこの PEM に切り替えます。旧証明書のままで両端を再起動し、接続できることを確認します。現在の CA で再発行した場合は、既存の `ca.pem` をそのまま使います。
+3. サーバー側で `server.pem` と `server-key.pem` を新しいペアに交換して再起動します。接続先名を照合する旧クライアントは、新しい証明書に交換する前に更新します。
 4. クライアントを終了し、手元の `client.pem` と `client-key.pem` を新しいペアに交換します。同じポートへ再接続し、画面、入力、音声を確認します。接続できない場合は、旧証明書が有効な間に退避したファイルと起動設定を復元して起動します。
-5. すべてのクライアントの切り替え後、サーバーの `--allow-client` から旧証明書を外します。CA も更新した場合は、両端の `--tls-ca` を新 CA だけの `ca.pem` に切り替えます。サーバーを再起動し、新証明書で再接続します。
+5. CA を更新した場合は、すべてのクライアントの切り替え後に両端の `--tls-ca` を新 CA だけの `ca.pem` に切り替えます。サーバーを再起動し、新証明書で再接続します。
 
 この手順は TLS 証明書の更新です。**サーバ更新** メニューは EXE を差し替える機能で、証明書の入れ替えには上記の配置と再起動が必要です。[OpenSSL x509](https://docs.openssl.org/3.0/man1/openssl-x509/) · [OpenSSL verify](https://docs.openssl.org/3.0/man1/openssl-verify/)
 

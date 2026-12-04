@@ -19,7 +19,6 @@ pub struct ServerOptions {
     pub address: SocketAddr,
     pub audio_port: Option<u16>,
     pub files: TlsFiles,
-    pub allowed: Vec<PathBuf>,
     pub audio: bool,
     pub file_transfer: bool,
     /// SYSTEM で動くとき、ファイル操作をセッションの利用者の子プロセスに任せる。
@@ -30,7 +29,6 @@ pub struct ServerOptions {
 
 struct Service<F> {
     desktop: F,
-    allowed: Vec<CertificateDer<'static>>,
     audio: bool,
     file_transfer: bool,
     file_transfer_as_user: bool,
@@ -82,18 +80,9 @@ pub fn serve(
     }
     let mut audio_config = main_config.clone();
     audio_config.alpn_protocols = vec![AUDIO_ALPN.to_vec()];
-    let allowed = options
-        .allowed
-        .iter()
-        .map(|path| load_certs(path).map(|mut certs| certs.remove(0)))
-        .collect::<io::Result<Vec<_>>>()?;
-    if allowed.is_empty() {
-        return Err(io::Error::other("TLS server requires --allow-client"));
-    }
     let (restart, mut restarting) = watch::channel(false);
     let service = Arc::new(Service {
         desktop,
-        allowed,
         audio: options.audio,
         file_transfer: options.file_transfer,
         file_transfer_as_user: options.file_transfer_as_user,
@@ -169,7 +158,6 @@ where
         let cert = session
             .peer_certificates()
             .and_then(|certs| certs.first())
-            .filter(|cert| self.allowed.contains(cert))
             .cloned()
             .ok_or_else(denied)?;
         crate::log_info!(

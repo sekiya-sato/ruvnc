@@ -2,8 +2,17 @@ mod server;
 
 pub use server::{ServerOptions, serve};
 
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls::client::{
+    danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    verify_server_cert_signed_by_trust_anchor,
+};
+use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::server::ParsedCertificate;
+use rustls::{
+    ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, ServerConfig,
+    SignatureScheme,
+};
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -26,6 +35,55 @@ const EMPTY_TICKET: [u8; 32] = [0; 32];
 const SCREEN_BUFFER: usize = 256 * 1024;
 /// Buffer for the input direction (viewer to server): requests, keys and pointer events.
 const INPUT_BUFFER: usize = 16 * 1024;
+
+#[derive(Debug)]
+struct CaServerVerifier {
+    roots: RootCertStore,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for CaServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        // ruVNC trusts the configured CA independently of the TCP destination.
+        verify_server_cert_signed_by_trust_anchor(
+            &ParsedCertificate::try_from(end_entity)?,
+            &self.roots,
+            intermediates,
+            now,
+            self.algorithms.all,
+        )?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(message, cert, signature, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(message, cert, signature, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
 
 #[derive(Default)]
 pub struct TlsFiles {
@@ -64,10 +122,20 @@ impl TlsFiles {
 
     fn client_config(&self) -> io::Result<ClientConfig> {
         let (roots, certificates, key) = self.material()?;
-        ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_root_certificates(roots)
+        let provider = rustls::crypto::ring::default_provider();
+        let verifier = CaServerVerifier {
+            roots,
+            algorithms: provider.signature_verification_algorithms,
+        };
+        let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(io::Error::other)?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
             .with_client_auth_cert(certificates, key)
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+        config.enable_sni = false;
+        Ok(config)
     }
 
     fn server_config(&self) -> io::Result<ServerConfig> {
@@ -140,7 +208,6 @@ pub(crate) const UPDATE_ALPN: &[u8] = b"ruvnc-update/1";
 pub(crate) struct Endpoint {
     host: String,
     port: u16,
-    name: ServerName<'static>,
     config: Arc<ClientConfig>,
 }
 
@@ -149,14 +216,7 @@ impl Endpoint {
         &self,
         alpn: &[u8],
     ) -> io::Result<TlsStream<tokio::net::TcpStream>> {
-        connect(
-            &self.host,
-            self.port,
-            self.name.clone(),
-            self.config.clone(),
-            alpn,
-        )
-        .await
+        connect(&self.host, self.port, self.config.clone(), alpn).await
     }
 }
 
@@ -187,7 +247,6 @@ pub fn connect_screen(
     password: &Password,
 ) -> io::Result<ScreenConnection> {
     let mut config = files.client_config()?;
-    let name = ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
     config.alpn_protocols = vec![RFB_V2_ALPN.to_vec(), RFB_ALPN.to_vec()];
     let endpoint = |port: u16, alpn: &[u8]| {
         let mut config = config.clone();
@@ -195,7 +254,6 @@ pub fn connect_screen(
         Endpoint {
             host: host.to_owned(),
             port,
-            name: name.clone(),
             config: Arc::new(config),
         }
     };
@@ -205,14 +263,12 @@ pub fn connect_screen(
     let (local, bridge) = local_pair()?;
     let (notify, accepted) = std::sync::mpsc::sync_channel(1);
     let remote_host = host.to_owned();
-    let server_name = name.clone();
     std::thread::Builder::new()
         .name("ruvnc-screen-tls".to_owned())
         .spawn(move || {
             let result = runtime().and_then(|runtime| {
                 runtime.block_on(async {
-                    let mut tunnel =
-                        connect_tls(&remote_host, port, server_name, Arc::new(config)).await?;
+                    let mut tunnel = connect_tls(&remote_host, port, Arc::new(config)).await?;
                     let mut ticket = EMPTY_TICKET;
                     tokio::time::timeout(TIMEOUT, tunnel.read_exact(&mut ticket)).await??;
                     let mut update_ticket = EMPTY_TICKET;
@@ -284,11 +340,10 @@ pub fn connect_screen(
 async fn connect(
     host: &str,
     port: u16,
-    name: ServerName<'static>,
     config: Arc<ClientConfig>,
     alpn: &[u8],
 ) -> io::Result<TlsStream<tokio::net::TcpStream>> {
-    let stream = connect_tls(host, port, name, config).await?;
+    let stream = connect_tls(host, port, config).await?;
     if stream.get_ref().1.alpn_protocol() != Some(alpn) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -301,11 +356,12 @@ async fn connect(
 async fn connect_tls(
     host: &str,
     port: u16,
-    name: ServerName<'static>,
     config: Arc<ClientConfig>,
 ) -> io::Result<TlsStream<tokio::net::TcpStream>> {
     let tcp = tokio::time::timeout(TIMEOUT, tokio::net::TcpStream::connect((host, port))).await??;
     tcp.set_nodelay(true)?;
     crate::rfb::enable_keepalive(&tcp)?;
+    // rustls requires a name for its client API even with SNI disabled.
+    let name = ServerName::try_from("ruvnc").expect("valid static DNS name");
     tokio::time::timeout(TIMEOUT, TlsConnector::from(config).connect(name, tcp)).await?
 }

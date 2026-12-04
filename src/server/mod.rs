@@ -10,7 +10,7 @@ type AppResult = Result<(), Box<dyn std::error::Error>>;
 const USAGE: &str = "ruvnc server [--listen IP] [--port PORT] [--display NUMBER] [--password PASSWORD] [--view-only] [--test-pattern] [--allow-sas] [--prevent-sleep] [--uac|--no-uac] [--service | --service-uninstall]
 --prevent-sleep: keep the PC from sleeping while listening so clients can connect
 --uac: run from an administrator console so the viewer can answer UAC prompts (--service uses this by default, like UltraVNC; --no-uac runs the worker as the signed-in user)
-TLS: --tls-ca FILE --tls-cert FILE --tls-key FILE --allow-client CERT [--enable-audio [--audio-port PORT]] [--update-key FILE] [--enable-file-transfer]
+TLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--enable-audio [--audio-port PORT]] [--update-key FILE] [--enable-file-transfer]
 Shares the Windows primary display via DXGI. Defaults: 127.0.0.1:5900.";
 
 /// `ruvnc server` の設定。`ruvnc.json` の値をコマンドライン引数で上書きしたもの。
@@ -24,7 +24,7 @@ struct ServerArgs {
     allow_sas: bool,
     prevent_sleep: bool,
     tls: TlsFiles,
-    allowed: Vec<PathBuf>,
+    legacy_allow_client: bool,
     audio: bool,
     audio_port: Option<u16>,
     file_transfer: bool,
@@ -44,7 +44,6 @@ impl ServerArgs {
         config: crate::config::ServerConfig,
     ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let mut uac = config.uac;
-        let mut explicit_clients = false;
         let mut this = Self {
             address: config.listen.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             port: config.port.unwrap_or(5900),
@@ -55,7 +54,7 @@ impl ServerArgs {
             allow_sas: config.allow_sas,
             prevent_sleep: config.prevent_sleep,
             tls: TlsFiles::from(config.tls),
-            allowed: config.allow_client,
+            legacy_allow_client: !config.allow_client.is_empty(),
             audio: config.enable_audio,
             audio_port: config.audio_port,
             file_transfer: config.enable_file_transfer,
@@ -78,12 +77,9 @@ impl ServerArgs {
                 "--tls-cert" => this.tls.cert = Some(value("TLS certificate")?.into()),
                 "--tls-key" => this.tls.key = Some(value("TLS key")?.into()),
                 "--allow-client" => {
-                    // コマンドラインで指定した証明書は、設定ファイルの一覧を置き換える。
-                    if !explicit_clients {
-                        this.allowed.clear();
-                        explicit_clients = true;
-                    }
-                    this.allowed.push(value("client certificate")?.into());
+                    // 既存のサービスが保存した起動引数に対応する。
+                    value("client certificate")?;
+                    this.legacy_allow_client = true;
                 }
                 "--enable-audio" => this.audio = true,
                 "--no-audio" => {
@@ -142,7 +138,7 @@ impl ServerArgs {
             return Err("--enable-file-transfer requires mutual TLS and an interactive server");
         }
         if !self.tls.configured()
-            && (self.audio || self.update_key.is_some() || !self.allowed.is_empty())
+            && (self.audio || self.update_key.is_some() || self.legacy_allow_client)
         {
             return Err("audio, remote updates and client certificates require mutual TLS");
         }
@@ -164,7 +160,6 @@ impl ServerArgs {
             ]
             .into_iter()
             .flatten()
-            .chain(self.allowed.iter_mut())
             .collect();
             let sources: Vec<PathBuf> = paths.iter().map(|path| path.to_path_buf()).collect();
             let sources: Vec<&Path> = sources.iter().map(PathBuf::as_path).collect();
@@ -221,9 +216,6 @@ impl ServerArgs {
                 options.extend([flag.into(), file(path)?]);
             }
         }
-        for path in &self.allowed {
-            options.extend(["--allow-client".into(), file(path)?]);
-        }
         Ok(options)
     }
 }
@@ -241,6 +233,11 @@ pub fn run(args: impl Iterator<Item = String>, config: crate::config::ServerConf
         return Ok(ruvnc::service::uninstall()?);
     }
     args.validate()?;
+    if args.legacy_allow_client {
+        ruvnc::log_info!(
+            "allow_client / --allow-client is obsolete; client certificates are verified against --tls-ca"
+        );
+    }
 
     ruvnc::platform::windows::enable_per_monitor_dpi();
     let password = match args
@@ -294,7 +291,6 @@ pub fn run(args: impl Iterator<Item = String>, config: crate::config::ServerConf
                 address: (args.address, args.port).into(),
                 audio_port: args.audio_port,
                 files: args.tls,
-                allowed: args.allowed,
                 audio: args.audio,
                 file_transfer: args.file_transfer,
                 // SYSTEM で動く --uac のワーカーは、ファイルを SYSTEM 権限で読み書きしない。
@@ -403,20 +399,35 @@ mod tests {
     }
 
     #[test]
-    fn command_line_clients_replace_configured_ones() {
+    fn obsolete_allow_client_is_accepted_without_loading_or_forwarding_paths() {
         let config = crate::config::ServerConfig {
             allow_client: vec!["config.pem".into()],
             ..Default::default()
         };
-        let args = ServerArgs::parse(
-            ["--allow-client", "a.pem", "--allow-client", "b.pem"]
-                .into_iter()
-                .map(str::to_owned),
+        let mut args = ServerArgs::parse(
+            [
+                "--tls-ca",
+                "ca.pem",
+                "--allow-client",
+                "missing.pem",
+                "--allow-client",
+                "also-missing.pem",
+            ]
+            .into_iter()
+            .map(str::to_owned),
             config,
         )
         .unwrap()
         .unwrap();
-        assert_eq!(args.allowed, [PathBuf::from("a.pem"), "b.pem".into()]);
+        assert!(args.legacy_allow_client);
+        assert!(args.validate().is_ok());
+        let worker = args.worker_arguments("test".into()).unwrap();
+        assert!(!worker.iter().any(|arg| arg == "--allow-client"));
+        assert!(
+            parse(&["--allow-client", "missing.pem"])
+                .validate()
+                .is_err()
+        );
     }
 
     #[test]
