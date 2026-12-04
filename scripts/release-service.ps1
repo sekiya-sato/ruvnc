@@ -35,6 +35,21 @@ foreach ($file in $sourceExe, $installedExe, $configPath) {
     }
 }
 
+function Get-RuvncVersion {
+    param([string]$Path)
+
+    # パイプで GUI アプリの終了を待ってバージョンの出力を取得する。
+    $reported = (& $Path --version | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $reported -notmatch '^ruVNC (\d+\.\d+\.\d+)$') {
+        throw "ruVNC のバージョンを取得できません: $Path"
+    }
+    return $Matches[1]
+}
+
+$currentVersion = Get-RuvncVersion $installedExe
+$newVersion = Get-RuvncVersion $sourceExe
+Write-Host "バージョン ${currentVersion} から ${newVersion} へ変更します。"
+
 try {
     $config = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
 }
@@ -106,3 +121,5 @@ try {
 finally {
     $service.Dispose()
 }
+
+Write-Host "バージョン ${newVersion} に変更しました。"
