@@ -123,6 +123,8 @@ pub(super) fn window(
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let (mut start, mut presented, mut last_sequence) = (Instant::now(), 0_u64, 0_u64);
         let mut last_viewport = None;
+        // 「再表示」の後は、新しいフレームが来なくても今の画面を描き直す。
+        let mut repaint = false;
         while window.is_open() {
             let next = match frames.next() {
                 Some(Ok(image)) => Some(image),
@@ -142,7 +144,7 @@ pub(super) fn window(
             let frame = next.as_ref().unwrap_or(&current);
             let viewport = controls.update_viewport(&frame.pixels)?;
             sync_framebuffer_viewport(&window);
-            if next.is_some() || viewport != last_viewport {
+            if next.is_some() || viewport != last_viewport || std::mem::take(&mut repaint) {
                 window.update_with_buffer(
                     &frame.pixels,
                     usize::from(frame.width),
@@ -175,6 +177,19 @@ pub(super) fn window(
                 connection_error = Some(error);
             }
             match controls.take_command() {
+                Some(Command::Refresh) => {
+                    // 差分ではなく画面全体をサーバーへ求め、手元のウィンドウもすべて描き直す。
+                    if connection_error.is_none()
+                        && let Err(error) = remote.request_full_update(current.width, current.height)
+                    {
+                        if updating.is_none() {
+                            return Err(error.into());
+                        }
+                        connection_error = Some(error);
+                    }
+                    repaint = true;
+                    controls.repaint();
+                }
                 Some(Command::About) => controls.show_info(
                     "ruVNC About",
                     &format!(

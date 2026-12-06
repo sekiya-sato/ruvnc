@@ -158,6 +158,14 @@ impl InputSender {
         }
     }
 
+    /// 画面全体を差分ではなく送るようサーバーへ求める (非差分の FramebufferUpdateRequest)。
+    /// サーバーは未処理の要求とまとめて応えるため、画面更新の読み取り側と並行して送ってよい。
+    pub fn request_full_update(&self, width: u16, height: u16) -> io::Result<()> {
+        let [wh, wl] = width.to_be_bytes();
+        let [hh, hl] = height.to_be_bytes();
+        self.write(&[3, 0, 0, 0, 0, 0, wh, wl, hh, hl])
+    }
+
     fn write(&self, message: &[u8]) -> io::Result<()> {
         self.0
             .lock()

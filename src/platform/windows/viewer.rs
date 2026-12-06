@@ -10,9 +10,9 @@ use windows::Win32::{
     Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, DIB_RGB_COLORS, EndPaint,
         ExcludeClipRect, FillRect, GetDC, GetMonitorInfoW, GetStockObject, HALFTONE, HBRUSH,
-        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, RDW_INVALIDATE,
-        RDW_UPDATENOW, RedrawWindow, SRCCOPY, ScreenToClient, SetBrushOrgEx, SetStretchBltMode,
-        StretchDIBits,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, RDW_ALLCHILDREN,
+        RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, SRCCOPY, ScreenToClient,
+        SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
     },
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
@@ -43,12 +43,14 @@ const FILE_COMMAND: usize = 102;
 const ABOUT_COMMAND: usize = 103;
 const ORIGINAL_COMMAND: usize = 104;
 const CLIPBOARD_COMMAND: usize = 105;
+const REFRESH_COMMAND: usize = 106;
 
 pub enum Command {
     Update,
     Status,
     File,
     About,
+    Refresh,
 }
 const COMMANDS: &[(PCWSTR, &[u32])] = &[
     (w!("Ct+Al+Del"), &[CONTROL, ALT, DELETE]),
@@ -476,6 +478,7 @@ impl Controls {
                 }
             }
             unsafe {
+                AppendMenuW(menu, MF_STRING, REFRESH_COMMAND, w!("再表示"))?;
                 // メニューバーの項目にはチェック印が出ないため、状態を文字で示す。
                 AppendMenuW(menu, MF_STRING, ORIGINAL_COMMAND, w!("原寸表示Off"))?;
                 if let Some(sharing) = &state.clipboard {
@@ -623,6 +626,19 @@ impl Controls {
         self.state.original_pixels = viewport.map(|_| Arc::clone(pixels));
         self.state.viewport = viewport;
         Ok(viewport)
+    }
+
+    /// ウィンドウ全体 (枠とメニューを含む) を描き直す。
+    pub fn repaint(&self) {
+        unsafe {
+            let _ = DrawMenuBar(self.hwnd);
+            let _ = RedrawWindow(
+                Some(self.hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            );
+        }
     }
 
     pub fn show_info(&self, title: &str, message: &str) {
@@ -947,6 +963,7 @@ unsafe extern "system" fn callback(
             STATUS_COMMAND => Some(Command::Status),
             FILE_COMMAND => Some(Command::File),
             ABOUT_COMMAND => Some(Command::About),
+            REFRESH_COMMAND => Some(Command::Refresh),
             _ => None,
         } {
             state.command = Some(command);
