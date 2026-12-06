@@ -52,6 +52,11 @@ pub trait Desktop {
     fn input(&mut self, _event: Input) -> io::Result<()> {
         Ok(())
     }
+    /// 画面全体を取り込み直す。ビューアーが差分でない更新 (再表示) を求めたときに呼ぶ。
+    /// 取り込み直した画像に置き換えたら true を返す。
+    fn resync(&mut self) -> bool {
+        false
+    }
     /// 共有するクリップボード。None ならクリップボードは共有しない。
     fn clipboard(&self) -> Option<ClipboardAccess> {
         None
@@ -395,6 +400,10 @@ impl<'a, W: Write> UpdateSession<'a, W> {
                         self.writer.flush()?;
                     }
                 } else {
+                    if !incremental {
+                        // 取り込み済みの画像が古いままでも、今の画面を送れるようにする。
+                        self.desktop.resync();
+                    }
                     self.pending = Some(self.pending.map_or(rect, |previous| previous.union(rect)));
                     self.force |= !incremental || !self.synced;
                 }

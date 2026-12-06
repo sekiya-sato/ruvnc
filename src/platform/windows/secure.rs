@@ -263,6 +263,17 @@ impl Desktop for SecureCapture {
         }
     }
 
+    fn resync(&mut self) -> bool {
+        match &mut self.capture {
+            Some(capture) => capture.resync(),
+            None => {
+                // UAC などで止めている間は、次の取り込みで開き直しをすぐ試す。
+                self.next_open = Instant::now();
+                false
+            }
+        }
+    }
+
     fn clipboard(&self) -> Option<crate::rfb::ClipboardAccess> {
         Some(crate::rfb::ClipboardAccess {
             local: super::clipboard_hub()?,

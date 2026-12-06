@@ -128,6 +128,23 @@ impl Desktop for View {
         Ok(changes != 0)
     }
 
+    fn resync(&mut self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let State { source, frame, .. } = &mut *state;
+        let source = source.as_mut().expect("an active view owns the source");
+        if !source.resync() {
+            return false;
+        }
+        // 他の接続にも新しい画像として届ける。差分の情報は前のフレームに対するものではない。
+        frame.sequence = frame.sequence.wrapping_add(1);
+        frame.size = source.size();
+        frame.cursor = source.cursor().cloned();
+        frame.pixels = Arc::from(source.pixels());
+        frame.damage = None;
+        self.frame = frame.clone();
+        true
+    }
+
     fn input(&mut self, event: Input) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         let State {

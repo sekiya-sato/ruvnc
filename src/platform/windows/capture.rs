@@ -65,10 +65,16 @@ pub struct Capture {
     injector: Option<Injector>,
     /// 直前の入力を Windows が拒否した。ログを繰り返さないために使う。
     input_rejected: bool,
+    /// 画面の複製を作った時刻。作り直した直後の再表示では作り直さない。
+    opened: Instant,
 }
 
 /// 接続時に画面を取り込めるようになるまで待つ時間。
 const CONNECT_WAIT: Duration = Duration::from_secs(8);
+/// 再表示で画面の複製を作り直す最短の間隔。
+const RESYNC_INTERVAL: Duration = Duration::from_secs(1);
+/// 作り直した複製から最初の画像が届くまで待つ時間。
+const RESYNC_WAIT: Duration = Duration::from_millis(700);
 
 impl Capture {
     /// クライアントの接続時に開く。モニターが消灯中で取り込めなければ点灯させて待つ。
@@ -193,6 +199,7 @@ impl Capture {
             display,
             recovery: None,
             input_rejected: false,
+            opened: Instant::now(),
             injector: (!view_only)
                 .then(|| Injector::new(bounds, allow_sas))
                 .transpose()?,
@@ -334,6 +341,67 @@ impl Capture {
             Err(error) if now.duration_since(*started) >= Duration::from_secs(3) => Err(error),
             Err(_) => Ok(false),
         }
+    }
+
+    /// 画面の複製 (Desktop Duplication) を作り直し、最初の画像で画面全体を取り込み直す。
+    ///
+    /// 普段は DXGI が知らせる変更範囲だけを写す。その知らせが漏れたり、変更を取りこぼしたり
+    /// すると古い画像が残る。作り直した複製の最初のフレームは画面全体を含むため、それで
+    /// 置き換える。作り直せないときは今の画像を残し、開き直しを続ける。
+    pub(super) fn resync(&mut self) -> bool {
+        if self.recovery.is_some()
+            || self.duplication.is_none()
+            || self.opened.elapsed() < RESYNC_INTERVAL
+        {
+            return false;
+        }
+        let previous = std::mem::take(&mut self.pixels);
+        // 同じ出力の複製は同時に一つしか作れないため、先に古い複製を手放す。
+        self.duplication = None;
+        let mut fresh = match Self::open(self.view_only, self.allow_sas, self.display) {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                crate::log_error!("resync: screen capture unavailable: {error}");
+                self.pixels = previous;
+                self.recovery = Some((Instant::now(), Instant::now()));
+                return false;
+            }
+        };
+        // 押したままのキーとボタンを引き継ぐ。カーソルは次の変更まで今の形を使う。
+        if self.injector.is_some() {
+            fresh.injector = self.injector.take();
+        }
+        fresh.cursor = self.cursor.take();
+        fresh.pointer_shape = self.pointer_shape.take();
+        fresh.cursor_visible = self.cursor_visible;
+        fresh.input_rejected = self.input_rejected;
+        *self = fresh;
+
+        let deadline = Instant::now() + RESYNC_WAIT;
+        loop {
+            match self.refresh() {
+                Ok(true) if !self.pixels.is_empty() => return true,
+                Ok(_) if self.recovery.is_some() => break,
+                Ok(_) => (),
+                Err(error) => {
+                    crate::log_error!("resync: screen capture failed: {error}");
+                    self.duplication = None;
+                    self.recovery = Some((Instant::now(), Instant::now()));
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                crate::log_error!("resync: no desktop image yet; keeping the previous one");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if self.pixels.is_empty()
+            && previous.len() == usize::from(self.width) * usize::from(self.height)
+        {
+            self.pixels = previous;
+        }
+        false
     }
 
     fn reset_duplication(&mut self) -> io::Result<bool> {

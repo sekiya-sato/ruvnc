@@ -798,3 +798,58 @@ fn legacy_viewer_gets_latin1_cut_text() {
     drop(client);
     worker.join().unwrap();
 }
+
+#[test]
+fn full_update_request_resyncs_the_desktop() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    struct Screen {
+        pixels: [u32; 1],
+        resyncs: Arc<AtomicU32>,
+    }
+
+    impl Desktop for Screen {
+        fn size(&self) -> (u16, u16) {
+            (1, 1)
+        }
+        fn name(&self) -> &str {
+            "Resync test"
+        }
+        fn pixels(&self) -> &[u32] {
+            &self.pixels
+        }
+        fn refresh(&mut self) -> io::Result<bool> {
+            Ok(false)
+        }
+        fn resync(&mut self) -> bool {
+            // 取り込み直すたびに画像が変わる。差分の知らせがなくても今の画像が届くことを確かめる。
+            let count = self.resyncs.fetch_add(1, Ordering::SeqCst) + 1;
+            self.pixels = [count];
+            true
+        }
+    }
+
+    let resyncs = Arc::new(AtomicU32::new(0));
+    let (server, client) = local_pair();
+    let counter = resyncs.clone();
+    let worker = thread::spawn(move || {
+        let _ = serve(
+            server,
+            &Password::new(b"testvnc").unwrap(),
+            || {
+                Ok(Box::new(Screen {
+                    pixels: [0],
+                    resyncs: counter,
+                }))
+            },
+            || {},
+        );
+    });
+    let mut client = Client::new(client, &Password::new(b"testvnc").unwrap()).unwrap();
+    assert_eq!(client.update(false).unwrap(), [1]);
+    client.input_sender().request_full_update(1, 1).unwrap();
+    assert_eq!(client.update(true).unwrap(), [2]);
+    assert_eq!(resyncs.load(Ordering::SeqCst), 2);
+    client.socket().shutdown(std::net::Shutdown::Both).unwrap();
+    worker.join().unwrap();
+}
