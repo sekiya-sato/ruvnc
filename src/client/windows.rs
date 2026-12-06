@@ -114,7 +114,7 @@ pub(super) fn window(
     let mut updating = None::<std::thread::JoinHandle<io::Result<()>>>;
     let mut connection_error = None;
     let transfer = transfer.filter(|_| !view_only).map(Arc::new);
-    let mut transferring = None::<std::thread::JoinHandle<io::Result<()>>>;
+    let mut transferring = None::<std::thread::JoinHandle<io::Result<String>>>;
     let mut sample = Instant::now();
     let mut previous_bytes = traffic.bytes().1;
     let mut sample_draws = 0u64;
@@ -251,7 +251,7 @@ pub(super) fn window(
                     .join()
                     .map_err(|_| io::Error::other("file transfer worker stopped"))?;
                 match result {
-                    Ok(()) => controls.show_info("ruVNC File", "転送が完了しました。"),
+                    Ok(summary) => controls.show_info("ruVNC File", &summary),
                     Err(error) => {
                         controls.show_info("ruVNC File", &format!("転送に失敗しました。\n{error}"))
                     }

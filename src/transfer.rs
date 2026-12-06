@@ -1,7 +1,9 @@
 use crate::session::{Endpoint, FILE_ALPN, TIMEOUT};
 use std::{
+    collections::HashMap,
     io,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -11,6 +13,21 @@ const CHUNK: usize = 65_536;
 const LIST: u8 = 1;
 const UPLOAD: u8 = 2;
 const DOWNLOAD: u8 = 3;
+/// フォルダーを作る。同じ名前のフォルダーがあれば何もしない (0.7.3 以降)。
+const MAKE_FOLDER: u8 = 4;
+/// 同じ名前のファイルを置き換えて送る (0.7.3 以降)。
+const UPLOAD_REPLACE: u8 = 5;
+/// フォルダーの作成・上書き・接続の使い回しに対応するサーバーの版。
+const EXTENDED_SINCE: [u32; 3] = [0, 7, 3];
+/// サーバーが次の操作を待つ時間。
+const IDLE: Duration = Duration::from_secs(30);
+/// クライアントが接続を使い回す時間。サーバーが閉じる前に新しくつなぎ直す。
+const REUSE: Duration = Duration::from_secs(20);
+/// フォルダーごと転送するときの上限。
+const MAX_DEPTH: usize = 64;
+const MAX_FILES: usize = 200_000;
+
+type Stream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
 
 pub struct Entry {
     pub name: String,
@@ -21,12 +38,109 @@ pub struct Entry {
 pub struct FilePeer {
     pub(crate) endpoint: Endpoint,
     pub(crate) ticket: [u8; 32],
+    /// フォルダーの作成・上書き・接続の使い回しに対応するサーバーか。
+    pub(crate) extended: bool,
+}
+
+/// サーバーの版がフォルダーの作成と上書きに対応するか。
+pub(crate) fn supports_extended(version: Option<&str>) -> bool {
+    let Some(version) = version else {
+        return false;
+    };
+    let parts: Option<Vec<u32>> = version.split('.').map(|part| part.parse().ok()).collect();
+    parts.is_some_and(|parts| parts.as_slice() >= EXTENDED_SINCE.as_slice())
 }
 
 impl FilePeer {
+    /// フォルダーの作成と上書きに対応するか (サーバー 0.7.3 以降)。
+    pub fn extended(&self) -> bool {
+        self.extended
+    }
+
+    pub fn session(&self) -> io::Result<FileSession<'_>> {
+        Ok(FileSession {
+            peer: self,
+            runtime: crate::session::runtime()?,
+            stream: None,
+        })
+    }
+
     pub fn list(&self, directory: &str) -> io::Result<Vec<Entry>> {
-        crate::session::runtime()?.block_on(async {
-            let mut stream = self.request(LIST, directory).await?;
+        self.session()?.list(directory)
+    }
+
+    async fn connect(&self) -> io::Result<Stream> {
+        // サーバーは同時に 1 本しか受けない。閉じたばかりの接続をサーバーが片付ける前だと
+        // 断られるため、少し待ってつなぎ直す。
+        let mut attempts = 0;
+        loop {
+            let mut stream = self.endpoint.connect(FILE_ALPN).await?;
+            let accepted = tokio::time::timeout(TIMEOUT, async {
+                stream.write_all(&self.ticket).await?;
+                stream.flush().await?;
+                Ok::<_, io::Error>(stream.read_u8().await? == 0)
+            })
+            .await??;
+            if accepted {
+                return Ok(stream);
+            }
+            attempts += 1;
+            if attempts >= 20 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "file transfer is unavailable",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// 続けて行うファイル操作。対応するサーバーでは 1 本の接続を使い回す。
+pub struct FileSession<'a> {
+    peer: &'a FilePeer,
+    runtime: tokio::runtime::Runtime,
+    stream: Option<(Stream, Instant)>,
+}
+
+impl FileSession<'_> {
+    pub fn extended(&self) -> bool {
+        self.peer.extended
+    }
+
+    /// 操作を始める。失敗した操作の接続は使い回さない (やり取りの途中かもしれないため)。
+    fn begin(&mut self, kind: u8, path: &str) -> io::Result<Stream> {
+        let reuse = self
+            .stream
+            .take()
+            .filter(|(_, used)| self.peer.extended && used.elapsed() < REUSE)
+            .map(|(stream, _)| stream);
+        let peer = self.peer;
+        self.runtime.block_on(async {
+            let mut stream = match reuse {
+                Some(stream) => stream,
+                None => peer.connect().await?,
+            };
+            tokio::time::timeout(TIMEOUT, async {
+                stream.write_u8(kind).await?;
+                write_string(&mut stream, path).await?;
+                stream.flush().await
+            })
+            .await??;
+            Ok(stream)
+        })
+    }
+
+    fn finish<T>(&mut self, stream: Stream, result: io::Result<T>) -> io::Result<T> {
+        if result.is_ok() {
+            self.stream = Some((stream, Instant::now()));
+        }
+        result
+    }
+
+    pub fn list(&mut self, directory: &str) -> io::Result<Vec<Entry>> {
+        let mut stream = self.begin(LIST, directory)?;
+        let result = self.runtime.block_on(async {
             tokio::time::timeout(TIMEOUT, async {
                 check(&mut stream).await?;
                 let count = stream.read_u32().await? as usize;
@@ -50,71 +164,70 @@ impl FilePeer {
                 Ok(entries)
             })
             .await?
-        })
+        });
+        self.finish(stream, result)
     }
 
-    pub fn upload(&self, directory: &str, local: &Path) -> io::Result<()> {
-        let name = local
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| safe_name(name))
-            .ok_or_else(|| invalid("invalid filename"))?;
-        if directory.is_empty() {
-            return Err(invalid("select a destination folder first"));
+    /// サーバーにフォルダーを作る。同じ名前のフォルダーがあればそのまま使う。
+    pub fn make_folder(&mut self, remote: &str) -> io::Result<()> {
+        if !self.peer.extended {
+            return Err(needs_extended());
         }
-        let remote = format!("{}{name}", with_separator(directory));
-        crate::session::runtime()?.block_on(async {
-            let mut file = tokio::fs::File::open(local).await?;
+        let mut stream = self.begin(MAKE_FOLDER, remote)?;
+        let result = self
+            .runtime
+            .block_on(async { tokio::time::timeout(TIMEOUT, check(&mut stream)).await? });
+        self.finish(stream, result)
+    }
+
+    /// ローカルのファイルをサーバーの `remote` へ送る。`replace` なら同名のファイルを置き換える。
+    pub fn upload(&mut self, remote: &str, local: &Path, replace: bool) -> io::Result<()> {
+        if replace && !self.peer.extended {
+            return Err(needs_extended());
+        }
+        let (mut file, size) = self.runtime.block_on(async {
+            let file = tokio::fs::File::open(local).await?;
             let info = file.metadata().await?;
             if !info.is_file() {
                 return Err(invalid("select a regular file"));
             }
-            let mut stream = self.request(UPLOAD, &remote).await?;
+            Ok((file, info.len()))
+        })?;
+        let kind = if replace { UPLOAD_REPLACE } else { UPLOAD };
+        let mut stream = self.begin(kind, remote)?;
+        let result = self.runtime.block_on(async {
             tokio::time::timeout(TIMEOUT, async {
-                stream.write_u64(info.len()).await?;
+                stream.write_u64(size).await?;
                 stream.flush().await?;
                 check(&mut stream).await
             })
             .await??;
-            copy_exact(&mut file, &mut stream, info.len()).await?;
+            copy_exact(&mut file, &mut stream, size).await?;
             tokio::time::timeout(TIMEOUT, check(&mut stream)).await?
-        })
+        });
+        self.finish(stream, result)
     }
 
-    pub fn download(&self, remote: &str, local: &Path) -> io::Result<()> {
-        crate::session::runtime()?.block_on(async {
-            let mut stream = self.request(DOWNLOAD, remote).await?;
+    /// サーバーの `remote` をローカルへ受け取る。`replace` なら同名のファイルを置き換える。
+    pub fn download(&mut self, remote: &str, local: &Path, replace: bool) -> io::Result<()> {
+        let mut stream = self.begin(DOWNLOAD, remote)?;
+        let result = self.runtime.block_on(async {
             let size = tokio::time::timeout(TIMEOUT, async {
                 check(&mut stream).await?;
                 stream.read_u64().await
             })
             .await??;
-            save(&mut stream, local, size).await
-        })
+            save(&mut stream, local, size, replace).await
+        });
+        self.finish(stream, result)
     }
+}
 
-    async fn request(
-        &self,
-        kind: u8,
-        path: &str,
-    ) -> io::Result<impl AsyncRead + AsyncWrite + Unpin> {
-        let mut stream = self.endpoint.connect(FILE_ALPN).await?;
-        tokio::time::timeout(TIMEOUT, async {
-            stream.write_all(&self.ticket).await?;
-            stream.flush().await?;
-            if stream.read_u8().await? != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "file transfer is unavailable",
-                ));
-            }
-            stream.write_u8(kind).await?;
-            write_string(&mut stream, path).await?;
-            stream.flush().await?;
-            Ok(stream)
-        })
-        .await?
-    }
+fn needs_extended() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "フォルダーの送信と上書きには、サーバーの ruVNC 0.7.3 以降が必要です",
+    )
 }
 
 pub fn with_separator(path: &str) -> String {
@@ -125,18 +238,332 @@ pub fn with_separator(path: &str) -> String {
     }
 }
 
+fn remote_join(directory: &str, name: &str) -> String {
+    format!("{}{name}", with_separator(directory))
+}
+
+/// 転送する 1 ファイル。
+pub struct FileStep {
+    pub remote: String,
+    pub local: PathBuf,
+    /// 転送先に同じ名前のファイルがある。
+    pub exists: bool,
+}
+
+/// 転送の計画。転送先に作るフォルダーと、送受信するファイル。
+pub struct Plan {
+    /// サーバーへ送るなら true。
+    pub send: bool,
+    /// 転送先に作るフォルダー (親から順)。送信ならサーバーのパス、受信ならローカルのパスを使う。
+    folders: Vec<(String, PathBuf)>,
+    pub files: Vec<FileStep>,
+    /// 転送できずに飛ばすもの (ファイルとフォルダーの名前の衝突、使えない名前、リンク)。
+    pub blocked: Vec<String>,
+}
+
+impl Plan {
+    fn new(send: bool) -> Self {
+        Self {
+            send,
+            folders: Vec::new(),
+            files: Vec::new(),
+            blocked: Vec::new(),
+        }
+    }
+
+    /// ローカルのファイルとフォルダーをサーバーの `directory` へ送る計画を立てる。
+    pub fn send(
+        session: &mut FileSession<'_>,
+        directory: &str,
+        locals: &[PathBuf],
+    ) -> io::Result<Self> {
+        let mut plan = Self::new(true);
+        let existing = remote_names(session, directory)?;
+        for local in locals {
+            let name = local.file_name().and_then(|name| name.to_str());
+            let Some(name) = name.filter(|name| safe_name(name)) else {
+                plan.blocked.push(local.display().to_string());
+                continue;
+            };
+            let info = std::fs::symlink_metadata(local)?;
+            let remote = remote_join(directory, name);
+            if info.is_dir() {
+                plan.send_folder(session, local, remote, existing.get(name).copied(), 0)?;
+            } else if info.is_file() {
+                plan.add_file(remote, local.clone(), existing.get(name).copied());
+            } else {
+                plan.blocked.push(local.display().to_string());
+            }
+        }
+        Ok(plan)
+    }
+
+    fn send_folder(
+        &mut self,
+        session: &mut FileSession<'_>,
+        local: &Path,
+        remote: String,
+        existing: Option<bool>,
+        depth: usize,
+    ) -> io::Result<()> {
+        if depth >= MAX_DEPTH {
+            return Err(invalid("folders are nested too deeply"));
+        }
+        let children = match existing {
+            Some(false) => {
+                // 同じ名前のファイルがあるため、フォルダーを作れない。
+                self.blocked.push(remote);
+                return Ok(());
+            }
+            Some(true) => remote_names(session, &remote)?,
+            None => {
+                self.folders.push((remote.clone(), local.to_owned()));
+                HashMap::new()
+            }
+        };
+        let mut entries = std::fs::read_dir(local)?.collect::<io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            let name = entry.file_name().into_string().ok();
+            let Some(name) = name.filter(|name| safe_name(name)) else {
+                self.blocked.push(path.display().to_string());
+                continue;
+            };
+            let target = remote_join(&remote, &name);
+            let existing = children.get(&name).copied();
+            if kind.is_dir() {
+                self.send_folder(session, &path, target, existing, depth + 1)?;
+            } else if kind.is_file() {
+                self.add_file(target, path, existing);
+            } else {
+                // シンボリックリンクなどはたどらない。
+                self.blocked.push(path.display().to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// サーバーのファイルとフォルダー (パスとフォルダーか) をローカルの `directory` へ受け取る計画を立てる。
+    pub fn receive(
+        session: &mut FileSession<'_>,
+        remotes: &[(String, bool)],
+        directory: &Path,
+    ) -> io::Result<Self> {
+        let mut plan = Self::new(false);
+        for (remote, folder) in remotes {
+            let name = remote.trim_end_matches('\\').rsplit('\\').next();
+            let Some(name) = name.filter(|name| safe_name(name)) else {
+                plan.blocked.push(remote.clone());
+                continue;
+            };
+            let local = directory.join(name);
+            if *folder {
+                plan.receive_folder(session, remote, local, 0)?;
+            } else {
+                let existing = local_kind(&local);
+                plan.add_file(remote.clone(), local, existing);
+            }
+        }
+        Ok(plan)
+    }
+
+    /// 1 つのファイルを指定の名前で受け取る。上書きの確認はファイルの保存ダイアログで済んでいる。
+    pub fn receive_as(remote: String, local: PathBuf) -> Self {
+        let mut plan = Self::new(false);
+        let existing = local_kind(&local);
+        plan.add_file(remote, local, existing);
+        plan
+    }
+
+    fn receive_folder(
+        &mut self,
+        session: &mut FileSession<'_>,
+        remote: &str,
+        local: PathBuf,
+        depth: usize,
+    ) -> io::Result<()> {
+        if depth >= MAX_DEPTH {
+            return Err(invalid("folders are nested too deeply"));
+        }
+        match local_kind(&local) {
+            Some(false) => {
+                self.blocked.push(local.display().to_string());
+                return Ok(());
+            }
+            Some(true) => (),
+            None => self.folders.push((remote.to_owned(), local.clone())),
+        }
+        for entry in session.list(remote)? {
+            let path = remote_join(remote, &entry.name);
+            let target = local.join(&entry.name);
+            if entry.directory {
+                self.receive_folder(session, &path, target, depth + 1)?;
+            } else {
+                let existing = local_kind(&target);
+                self.add_file(path, target, existing);
+            }
+        }
+        Ok(())
+    }
+
+    fn add_file(&mut self, remote: String, local: PathBuf, existing: Option<bool>) {
+        match existing {
+            // 同じ名前のフォルダーがあるため、ファイルを置けない。
+            Some(true) => self.blocked.push(if self.send {
+                remote
+            } else {
+                local.display().to_string()
+            }),
+            exists => self.files.push(FileStep {
+                remote,
+                local,
+                exists: exists.is_some(),
+            }),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.folders.is_empty()
+    }
+
+    /// サーバーにフォルダーを作る必要があるか。
+    pub fn makes_remote_folders(&self) -> bool {
+        self.send && !self.folders.is_empty()
+    }
+
+    pub fn conflicts(&self) -> impl Iterator<Item = &FileStep> {
+        self.files.iter().filter(|file| file.exists)
+    }
+
+    /// 転送先での表示名。
+    pub fn target_name<'a>(&self, file: &'a FileStep) -> std::borrow::Cow<'a, str> {
+        if self.send {
+            file.remote.as_str().into()
+        } else {
+            file.local.to_string_lossy()
+        }
+    }
+
+    /// 計画どおりに転送する。`overwrite` でなければ同名のファイルは飛ばす。結果の説明を返す。
+    pub fn run(&self, peer: &FilePeer, overwrite: bool) -> io::Result<String> {
+        if self.files.len() > MAX_FILES {
+            return Err(invalid("too many files"));
+        }
+        let mut session = peer.session()?;
+        let mut sent = 0;
+        let mut replaced = 0;
+        let mut skipped = 0;
+        let failed = |sent: usize, name: &str, error: io::Error| {
+            io::Error::new(
+                error.kind(),
+                format!("{sent} 件を転送した後、{name} で失敗しました。\n{error}"),
+            )
+        };
+        for (remote, local) in &self.folders {
+            let result = if self.send {
+                session.make_folder(remote)
+            } else {
+                std::fs::create_dir_all(local)
+            };
+            if let Err(error) = result {
+                let name = if self.send {
+                    remote.clone()
+                } else {
+                    local.display().to_string()
+                };
+                return Err(failed(sent, &name, error));
+            }
+        }
+        for file in &self.files {
+            if file.exists && !overwrite {
+                skipped += 1;
+                continue;
+            }
+            let result = if self.send {
+                session.upload(&file.remote, &file.local, file.exists)
+            } else {
+                session.download(&file.remote, &file.local, file.exists)
+            };
+            if let Err(error) = result {
+                return Err(failed(sent, &self.target_name(file), error));
+            }
+            sent += 1;
+            if file.exists {
+                replaced += 1;
+            }
+        }
+        let mut message = format!("{sent} 件のファイルを転送しました。");
+        if !self.folders.is_empty() {
+            message += &format!("\nフォルダーを {} 件作りました。", self.folders.len());
+        }
+        if replaced > 0 {
+            message += &format!("\n上書き  {replaced} 件");
+        }
+        if skipped > 0 {
+            message += &format!("\n同名のためスキップ  {skipped} 件");
+        }
+        if let Some(first) = self.blocked.first() {
+            message += &format!(
+                "\n転送できないためスキップ  {} 件 (例: {first})",
+                self.blocked.len()
+            );
+        }
+        Ok(message)
+    }
+}
+
+/// サーバーのフォルダーにある名前 (フォルダーなら true)。
+fn remote_names(
+    session: &mut FileSession<'_>,
+    directory: &str,
+) -> io::Result<HashMap<String, bool>> {
+    Ok(session
+        .list(directory)?
+        .into_iter()
+        .map(|entry| (entry.name, entry.directory))
+        .collect())
+}
+
+/// ローカルにある同じ名前のもの (フォルダーなら true)。
+fn local_kind(path: &Path) -> Option<bool> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|info| info.is_dir())
+}
+
 pub(crate) async fn serve(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> io::Result<()> {
-    let (kind, path, size) = tokio::time::timeout(TIMEOUT, async {
+    tokio::time::timeout(TIMEOUT, async {
         stream.write_u8(0).await?;
-        stream.flush().await?;
-        let kind = stream.read_u8().await?;
+        stream.flush().await
+    })
+    .await??;
+    // 0.7.3 以降のクライアントは 1 本の接続で続けて操作する。古いクライアントは 1 件で閉じる。
+    let mut first = true;
+    loop {
+        let wait = if first { TIMEOUT } else { IDLE };
+        let kind = match tokio::time::timeout(wait, stream.read_u8()).await {
+            Ok(Ok(kind)) => kind,
+            Ok(Err(error)) if first => return Err(error),
+            Err(elapsed) if first => return Err(elapsed.into()),
+            // 相手が閉じたか、しばらく操作がない。
+            _ => return Ok(()),
+        };
+        first = false;
+        serve_one(stream, kind).await?;
+    }
+}
+
+async fn serve_one(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), kind: u8) -> io::Result<()> {
+    let (path, size) = tokio::time::timeout(TIMEOUT, async {
         let path = read_string(stream).await?;
-        let size = if kind == UPLOAD {
+        let size = if matches!(kind, UPLOAD | UPLOAD_REPLACE) {
             stream.read_u64().await?
         } else {
             0
         };
-        Ok::<_, io::Error>((kind, path, size))
+        Ok::<_, io::Error>((path, size))
     })
     .await??;
     match kind {
@@ -157,10 +584,30 @@ pub(crate) async fn serve(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) ->
             })
             .await?
         }
-        UPLOAD => {
+        MAKE_FOLDER => {
+            let result = async {
+                let path = validate_path(&path, false)?;
+                match tokio::fs::create_dir(path).await {
+                    Err(error)
+                        if error.kind() == io::ErrorKind::AlreadyExists
+                            && tokio::fs::metadata(path)
+                                .await
+                                .is_ok_and(|info| info.is_dir()) =>
+                    {
+                        Ok(())
+                    }
+                    result => result,
+                }
+            }
+            .await;
+            tokio::time::timeout(TIMEOUT, report(stream, result)).await??;
+            Ok(())
+        }
+        UPLOAD | UPLOAD_REPLACE => {
+            let replace = kind == UPLOAD_REPLACE;
             let path = validate_path(&path, false).map(PathBuf::from);
             let target = match path {
-                Ok(path) => match Pending::create(&path).await {
+                Ok(path) => match Pending::create(&path, replace).await {
                     Ok(value) => Ok((path, value)),
                     Err(error) => Err(error),
                 },
@@ -169,9 +616,10 @@ pub(crate) async fn serve(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) ->
             let Some((path, pending)) =
                 tokio::time::timeout(TIMEOUT, report(stream, target)).await??
             else {
+                // 拒んだ送信のデータは送られてこない。
                 return Ok(());
             };
-            let result = finish_save(stream, &path, size, pending).await;
+            let result = finish_save(stream, &path, size, pending, replace).await;
             tokio::time::timeout(TIMEOUT, report(stream, result)).await??;
             Ok(())
         }
@@ -200,7 +648,8 @@ pub(crate) async fn serve(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) ->
                 report::<()>(stream, Err(invalid("unknown file operation"))),
             )
             .await??;
-            Ok(())
+            // 知らない操作の続きは読めないため、接続を終える。
+            Err(invalid("unknown file operation"))
         }
     }
 }
@@ -375,12 +824,23 @@ fn list(path: &str) -> io::Result<Vec<Entry>> {
 
 struct Pending(PathBuf);
 impl Pending {
-    async fn create(destination: &Path) -> io::Result<(Self, tokio::fs::File)> {
-        if tokio::fs::symlink_metadata(destination).await.is_ok() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "destination already exists",
-            ));
+    /// 転送先の隣に一時ファイルを作る。`replace` なら同じ名前のファイルがあってもよい。
+    async fn create(destination: &Path, replace: bool) -> io::Result<(Self, tokio::fs::File)> {
+        match tokio::fs::symlink_metadata(destination).await {
+            Ok(info) if replace && info.is_file() => (),
+            Ok(info) if info.is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "a folder with the same name already exists",
+                ));
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "destination already exists",
+                ));
+            }
+            Err(_) => (),
         }
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(io::Error::other)?;
@@ -402,9 +862,14 @@ impl Drop for Pending {
     }
 }
 
-async fn save(stream: &mut (impl AsyncRead + Unpin), path: &Path, size: u64) -> io::Result<()> {
-    let pending = Pending::create(path).await?;
-    finish_save(stream, path, size, pending).await
+async fn save(
+    stream: &mut (impl AsyncRead + Unpin),
+    path: &Path,
+    size: u64,
+    replace: bool,
+) -> io::Result<()> {
+    let pending = Pending::create(path, replace).await?;
+    finish_save(stream, path, size, pending, replace).await
 }
 
 async fn finish_save(
@@ -412,18 +877,21 @@ async fn finish_save(
     path: &Path,
     size: u64,
     pending: (Pending, tokio::fs::File),
+    replace: bool,
 ) -> io::Result<()> {
     let (work, mut file) = pending;
     copy_exact(stream, &mut file, size).await?;
     file.sync_all().await?;
     drop(file);
-    publish(&work.0, path)
+    publish(&work.0, path, replace)
 }
 
 #[cfg(windows)]
-fn publish(source: &Path, destination: &Path) -> io::Result<()> {
+fn publish(source: &Path, destination: &Path, replace: bool) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    use windows::Win32::Storage::FileSystem::{
+        MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
+    };
     use windows::core::PCWSTR;
     let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
     let dest: Vec<u16> = destination
@@ -435,15 +903,23 @@ fn publish(source: &Path, destination: &Path) -> io::Result<()> {
         MoveFileExW(
             PCWSTR(source.as_ptr()),
             PCWSTR(dest.as_ptr()),
-            MOVE_FILE_FLAGS(0),
+            if replace {
+                MOVEFILE_REPLACE_EXISTING
+            } else {
+                MOVE_FILE_FLAGS(0)
+            },
         )
     }
     .map_err(io::Error::other)
 }
 
 #[cfg(not(windows))]
-fn publish(source: &Path, destination: &Path) -> io::Result<()> {
-    std::fs::hard_link(source, destination)
+fn publish(source: &Path, destination: &Path, replace: bool) -> io::Result<()> {
+    if replace {
+        std::fs::rename(source, destination)
+    } else {
+        std::fs::hard_link(source, destination)
+    }
 }
 
 /// SYSTEM で動く `--uac` のワーカーでは、ファイル操作をセッションの利用者として動く
@@ -497,4 +973,113 @@ pub fn run_user_worker(port: u16, secret: &str) -> io::Result<()> {
         serve(&mut socket).await?;
         socket.shutdown().await
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extended_operations_need_server_0_7_3() {
+        assert!(!supports_extended(None));
+        assert!(!supports_extended(Some("0.7.2")));
+        assert!(!supports_extended(Some("0.6.17")));
+        assert!(supports_extended(Some("0.7.3")));
+        assert!(supports_extended(Some("0.10.0")));
+        assert!(supports_extended(Some("1.0.0")));
+        assert!(!supports_extended(Some("invalid")));
+    }
+
+    async fn send_request(
+        stream: &mut (impl AsyncWrite + Unpin),
+        kind: u8,
+        path: &str,
+        size: Option<u64>,
+    ) {
+        stream.write_u8(kind).await.unwrap();
+        write_string(stream, path).await.unwrap();
+        if let Some(size) = size {
+            stream.write_u64(size).await.unwrap();
+        }
+        stream.flush().await.unwrap();
+    }
+
+    async fn upload(
+        stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+        kind: u8,
+        path: &str,
+        data: &[u8],
+    ) -> io::Result<()> {
+        send_request(stream, kind, path, Some(data.len() as u64)).await;
+        check(stream).await?;
+        stream.write_all(data).await?;
+        stream.flush().await?;
+        check(stream).await
+    }
+
+    /// 1 本の接続で、フォルダーの作成、送信、上書きの拒否と許可、一覧を続けて行える。
+    #[cfg(windows)]
+    #[test]
+    fn one_connection_creates_folders_and_replaces_files() {
+        let root = std::env::temp_dir().join(format!("ruvnc-transfer-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = root.join("sub").display().to_string();
+        let file = format!(r"{folder}\a.txt");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (mut client, mut server) = tokio::io::duplex(1 << 16);
+            let server = tokio::spawn(async move { serve(&mut server).await });
+            assert_eq!(client.read_u8().await.unwrap(), 0);
+
+            for _ in 0..2 {
+                // 2 回目は既にあるフォルダーなのでそのまま使う。
+                send_request(&mut client, MAKE_FOLDER, &folder, None).await;
+                check(&mut client).await.unwrap();
+            }
+            upload(&mut client, UPLOAD, &file, b"first").await.unwrap();
+            let refused = upload(&mut client, UPLOAD, &file, b"second").await;
+            assert!(refused.is_err());
+            upload(&mut client, UPLOAD_REPLACE, &file, b"second")
+                .await
+                .unwrap();
+            // フォルダーはファイルで置き換えない。
+            assert!(
+                upload(&mut client, UPLOAD_REPLACE, &folder, b"x")
+                    .await
+                    .is_err()
+            );
+
+            send_request(&mut client, LIST, &folder, None).await;
+            check(&mut client).await.unwrap();
+            assert_eq!(client.read_u32().await.unwrap(), 1);
+            assert_eq!(read_string(&mut client).await.unwrap(), "a.txt");
+            assert_eq!(client.read_u8().await.unwrap(), 0);
+            assert_eq!(client.read_u64().await.unwrap(), 6);
+
+            drop(client);
+            server.await.unwrap().unwrap();
+        });
+        assert_eq!(
+            std::fs::read(root.join("sub").join("a.txt")).unwrap(),
+            b"second"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 送信先に同じ名前のファイルがあれば上書きの候補に、フォルダーがあれば転送できないものにする。
+    #[test]
+    fn plan_marks_conflicts() {
+        let mut plan = Plan::new(false);
+        plan.add_file(r"C:\a".into(), PathBuf::from("a"), None);
+        plan.add_file(r"C:\b".into(), PathBuf::from("b"), Some(false));
+        plan.add_file(r"C:\c".into(), PathBuf::from("c"), Some(true));
+        assert_eq!(plan.files.len(), 2);
+        assert_eq!(plan.conflicts().count(), 1);
+        assert_eq!(plan.blocked, ["c"]);
+    }
 }
