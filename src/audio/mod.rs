@@ -3,7 +3,7 @@ mod media;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use media::MediaControls;
+pub use media::{MediaControls, run_user_worker as run_media_worker};
 
 use std::{
     io,
@@ -104,6 +104,7 @@ pub(crate) async fn transmit(
     stream: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin),
     mut closed: watch::Receiver<bool>,
     controls: bool,
+    controls_as_user: bool,
 ) -> io::Result<()> {
     let stop = Stop(Arc::new(AtomicBool::new(false)));
     let (packets, mut receiver) = tokio::sync::mpsc::channel::<Packet>(SEND_QUEUE);
@@ -136,7 +137,7 @@ pub(crate) async fn transmit(
     initialized?;
     #[cfg(windows)]
     let media = controls
-        .then(|| match media::server(stop.0.clone()) {
+        .then(|| match media::server(stop.0.clone(), controls_as_user) {
             Ok(worker) => Some(worker),
             Err(error) => {
                 crate::log_error!("Remote media controls: {error}");
@@ -145,7 +146,7 @@ pub(crate) async fn transmit(
         })
         .flatten();
     #[cfg(not(windows))]
-    let _ = controls;
+    let _ = (controls, controls_as_user);
     let (mut reader, mut writer) = tokio::io::split(stream);
     let commands = async {
         #[cfg(windows)]

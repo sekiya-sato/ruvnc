@@ -314,6 +314,8 @@ pub fn run(args: impl Iterator<Item = String>, config: crate::config::ServerConf
                 file_transfer: args.file_transfer,
                 // SYSTEM で動く --uac のワーカーは、ファイルを SYSTEM 権限で読み書きしない。
                 file_transfer_as_user: secure_desktop,
+                // Windows のメディアセッションは利用者ごとなので、SYSTEM からは見えない。
+                audio_controls_as_user: secure_desktop,
                 password: vnc_password,
                 update: policy,
             },

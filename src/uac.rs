@@ -365,7 +365,7 @@ pub fn helper_arguments() -> io::Result<Vec<String>> {
 
 // ---------- ファイル転送の利用者プロセス ----------
 
-/// 利用者の権限で動くファイル転送プロセス。破棄すると終了させる。
+/// 利用者の権限で動く補助プロセス (ファイル転送、メディア操作)。破棄すると終了させる。
 pub(crate) struct UserProcess(Handle);
 // プロセスハンドルはどのスレッドから閉じてもよい。
 unsafe impl Send for UserProcess {}
@@ -387,7 +387,7 @@ pub(crate) fn launch_as_session_user(arguments: &str) -> io::Result<UserProcess>
     let mut user = HANDLE::default();
     unsafe { WTSQueryUserToken(session, &mut user) }.map_err(|error| {
         io::Error::other(format!(
-            "no user is signed in to session {session} for file transfer: {error}"
+            "no user is signed in to session {session}: {error}"
         ))
     })?;
     let user = Handle(user);

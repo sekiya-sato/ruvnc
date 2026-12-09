@@ -24,6 +24,8 @@ pub struct ServerOptions {
     pub file_transfer: bool,
     /// SYSTEM で動くとき、ファイル操作をセッションの利用者の子プロセスに任せる。
     pub file_transfer_as_user: bool,
+    /// SYSTEM で動くとき、メディア操作をセッションの利用者の子プロセスに任せる。
+    pub audio_controls_as_user: bool,
     pub password: rfb::Password,
     pub update: Option<update::Policy>,
 }
@@ -33,6 +35,7 @@ struct Service<F> {
     audio: bool,
     file_transfer: bool,
     file_transfer_as_user: bool,
+    audio_controls_as_user: bool,
     password: rfb::Password,
     active: Mutex<Vec<Arc<Active>>>,
     update: Option<update::Policy>,
@@ -93,6 +96,7 @@ pub fn serve(
         audio: options.audio,
         file_transfer: options.file_transfer,
         file_transfer_as_user: options.file_transfer_as_user,
+        audio_controls_as_user: options.audio_controls_as_user,
         password: options.password,
         active: Mutex::new(Vec::new()),
         update: options.update,
@@ -204,7 +208,13 @@ where
                     && !active.audio_owned.swap(true, Ordering::AcqRel)
                 {
                     let _release = Release(&active.audio_owned);
-                    return audio::transmit(&mut tls, active.close.subscribe(), controls).await;
+                    return audio::transmit(
+                        &mut tls,
+                        active.close.subscribe(),
+                        controls,
+                        self.audio_controls_as_user,
+                    )
+                    .await;
                 }
                 reject(&mut tls).await
             }

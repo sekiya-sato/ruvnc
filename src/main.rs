@@ -94,6 +94,13 @@ fn run() -> AppResult {
             let _ = ruvnc::transfer::run_user_worker(port, &secret);
             Ok(())
         }
+        #[cfg(windows)]
+        Some("media-worker") => {
+            let (port, secret) = worker_link(args, "media worker")?;
+            // 画面のない子プロセスなので、失敗はダイアログで表示しない。SYSTEM 側がログに残す。
+            let _ = ruvnc::audio::run_media_worker(port, &secret);
+            Ok(())
+        }
         Some("update-keygen") => {
             let directory = args.next().unwrap_or_else(|| "data".into());
             if args.next().is_some() {
