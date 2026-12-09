@@ -1,8 +1,45 @@
+# Proprietary Source-Available License v1.0 (権利留保型ソースコード公開ライセンス 第1.0版)
+
 Copyright (c) 2026 Sekiya Sato
-All rights reserved.
 
-法令または GitHub の利用規約により認められる範囲を除き、
-ruVNC の利用、複製、改変、再配布には、著作権者の事前の書面による許諾が必要です。
-許諾のお問い合わせ先: GitHubの Sekiya Sato 連絡先
+All rights reserved. (すべての権利を留保します。)
 
-第三者のコードやライブラリには、それぞれのライセンスが適用されます。
+## 1. Source Code Availability
+
+The source code of this software is made publicly available for inspection and reference purposes only.
+
+Public availability does not imply that this software is open-source software or free software.
+
+## 2. Restrictions
+
+Except as permitted by applicable law or the GitHub Terms of Service, no person or organization may perform any of the following activities without prior written permission from the copyright holder:
+
+- Download or reproduce the software for use outside GitHub.
+- Build, compile, install, or execute the software.
+- Use the software for personal, educational, research, or commercial purposes.
+- Modify, adapt, or create derivative works from the software.
+- Redistribute the source code or compiled binaries.
+- Incorporate any portion of the software into another product or service.
+- Sell, sublicense, or commercially exploit the software.
+
+## 3. GitHub Platform Rights
+
+Viewing and forking this repository through GitHub are permitted to the extent required by the applicable GitHub Terms of Service.
+
+These permissions do not constitute a general license to use, modify, execute, or redistribute the software outside the rights granted by those terms.
+
+## 4. Permission Requests
+
+Requests for permission must be submitted to the copyright holder.
+
+Any permission granted may be subject to additional terms and conditions specified in a separate written agreement.
+
+## 5. Disclaimer
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, THE COPYRIGHT HOLDER SHALL NOT BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM THE SOFTWARE OR ITS USE.
+
+## 6. Reservation of Rights
+
+All rights not expressly granted under this license are reserved by the copyright holder.
