@@ -4,7 +4,7 @@ ruVNC は、サーバーとクライアントの両方を全面的に Rust で�
 
 セットアップ、JSON 設定、起動引数、ビルドの手順は [ruVNC 利用ガイド](docs/readme_detail.md)を参照してください。
 
-**注意! このruVNCは、MIT LICENSEではありません**
+**注意! このruVNCは、MIT LICENSEではありません**  [英語ライセンス](LICENSE)   [日本語訳](LICENSE_ja)
 
 ## 主な特徴
 
