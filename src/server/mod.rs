@@ -310,6 +310,7 @@ pub fn run(args: impl Iterator<Item = String>, config: crate::config::ServerConf
                 audio_port: args.audio_port,
                 files: args.tls,
                 audio: args.audio,
+                audio_controls: !view_only && !test_pattern,
                 file_transfer: args.file_transfer,
                 // SYSTEM で動く --uac のワーカーは、ファイルを SYSTEM 権限で読み書きしない。
                 file_transfer_as_user: secure_desktop,

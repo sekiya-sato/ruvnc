@@ -179,9 +179,10 @@ pub fn run(
             None => server_version,
         };
         let first = client.pixels().to_vec();
-        let _audio = if audio {
+        let audio_playback = if audio {
             Some(ruvnc::audio::Playback::start(
                 audio_peer.ok_or("server audio is disabled")?,
+                !view_only,
             )?)
         } else {
             None
@@ -195,6 +196,7 @@ pub fn run(
                 versions,
                 server_version,
                 view_only,
+                audio_playback: audio_playback.as_ref(),
                 clipboard,
                 stats,
                 update_peer,

@@ -16,9 +16,9 @@ type Queue = Arc<Mutex<JitterBuffer>>;
 const PERIOD: Duration = Duration::from_millis(20);
 const POLL: Duration = Duration::from_millis(4);
 
-struct Com;
+pub(super) struct Com;
 impl Com {
-    fn start() -> io::Result<Self> {
+    pub(super) fn start() -> io::Result<Self> {
         wasapi::initialize_mta().ok().map_err(io::Error::other)?;
         Ok(Self)
     }

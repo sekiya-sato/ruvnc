@@ -1,5 +1,9 @@
 #[cfg(windows)]
+mod media;
+#[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use media::MediaControls;
 
 use std::{
     io,
@@ -46,17 +50,35 @@ impl Drop for Stop {
     }
 }
 
-async fn send_packet(stream: &mut (impl AsyncWriteExt + Unpin), packet: &Packet) -> io::Result<()> {
+async fn send_packet(
+    stream: &mut (impl AsyncWriteExt + Unpin),
+    packet: &Packet,
+    state: Option<[u8; 2]>,
+) -> io::Result<()> {
     let mut header = [0u8; 14];
     header[..2].copy_from_slice(&(packet.bytes.len() as u16).to_be_bytes());
     header[2..6].copy_from_slice(&packet.seq.to_be_bytes());
     header[6..].copy_from_slice(&packet.capture_us.to_be_bytes());
-    stream.write_all(&header).await?;
+    if let Some(state) = state {
+        let mut extended = [0; 16];
+        extended[..2].copy_from_slice(&state);
+        extended[2..].copy_from_slice(&header);
+        stream.write_all(&extended).await?;
+    } else {
+        stream.write_all(&header).await?;
+    }
     stream.write_all(&packet.bytes).await?;
     stream.flush().await
 }
 
-async fn receive_packet(stream: &mut (impl AsyncReadExt + Unpin)) -> io::Result<Packet> {
+async fn receive_packet(
+    stream: &mut (impl AsyncReadExt + Unpin),
+    controls: bool,
+) -> io::Result<(Packet, [u8; 2])> {
+    let mut state = [0; 2];
+    if controls {
+        stream.read_exact(&mut state).await?;
+    }
     let mut header = [0u8; 14];
     stream.read_exact(&mut header).await?;
     let len = usize::from(u16::from_be_bytes(header[..2].try_into().unwrap()));
@@ -68,16 +90,20 @@ async fn receive_packet(stream: &mut (impl AsyncReadExt + Unpin)) -> io::Result<
     }
     let mut bytes = vec![0; len];
     stream.read_exact(&mut bytes).await?;
-    Ok(Packet {
-        seq: u32::from_be_bytes(header[2..6].try_into().unwrap()),
-        capture_us: u64::from_be_bytes(header[6..].try_into().unwrap()),
-        bytes,
-    })
+    Ok((
+        Packet {
+            seq: u32::from_be_bytes(header[2..6].try_into().unwrap()),
+            capture_us: u64::from_be_bytes(header[6..].try_into().unwrap()),
+            bytes,
+        },
+        state,
+    ))
 }
 
 pub(crate) async fn transmit(
-    stream: &mut (impl AsyncWriteExt + Unpin),
+    stream: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin),
     mut closed: watch::Receiver<bool>,
+    controls: bool,
 ) -> io::Result<()> {
     let stop = Stop(Arc::new(AtomicBool::new(false)));
     let (packets, mut receiver) = tokio::sync::mpsc::channel::<Packet>(SEND_QUEUE);
@@ -108,36 +134,72 @@ pub(crate) async fn transmit(
     stream.write_u8(u8::from(initialized.is_err())).await?;
     stream.flush().await?;
     initialized?;
-    loop {
-        let packet = tokio::select! {
-            _ = closed.wait_for(|value| *value) => return Ok(()),
-            packet = receiver.recv() => match packet {
-                Some(packet) => packet,
-                None => return Ok(()), // The capture thread stopped and logged why.
-            },
-        };
-        tokio::select! {
-            _ = closed.wait_for(|value| *value) => return Ok(()),
-            sent = tokio::time::timeout(TIMEOUT, send_packet(stream, &packet)) => sent??,
+    #[cfg(windows)]
+    let media = controls
+        .then(|| match media::server(stop.0.clone()) {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                crate::log_error!("Remote media controls: {error}");
+                None
+            }
+        })
+        .flatten();
+    #[cfg(not(windows))]
+    let _ = controls;
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let commands = async {
+        #[cfg(windows)]
+        if let Some((commands, _)) = &media {
+            loop {
+                let byte = reader.read_u8().await?;
+                if let Some(command) = media::Command::from_wire(byte) {
+                    let _ = commands.try_send(command);
+                }
+            }
         }
+        let _ = &mut reader;
+        std::future::pending::<io::Result<()>>().await
+    };
+    let packets = async {
+        while let Some(packet) = receiver.recv().await {
+            #[cfg(windows)]
+            let state = controls.then(|| {
+                media
+                    .as_ref()
+                    .map_or(media::CLOSED, |(_, state)| *state.borrow())
+            });
+            #[cfg(not(windows))]
+            let state = None;
+            tokio::time::timeout(TIMEOUT, send_packet(&mut writer, &packet, state)).await??;
+        }
+        Ok(())
+    };
+    tokio::select! {
+        _ = closed.wait_for(|value| *value) => Ok(()),
+        result = commands => result,
+        result = packets => result,
     }
 }
 
 pub struct Playback {
     shutdown: watch::Sender<bool>,
     worker: Option<std::thread::JoinHandle<()>>,
+    #[cfg(windows)]
+    media: watch::Receiver<Option<media::RemoteSession>>,
 }
 
 impl Playback {
-    pub fn start(peer: AudioPeer) -> io::Result<Self> {
+    pub fn start(peer: AudioPeer, controls: bool) -> io::Result<Self> {
         let (shutdown, mut stop) = watch::channel(false);
+        #[cfg(windows)]
+        let (publish_media, media) = watch::channel(None);
         let worker = std::thread::Builder::new().name("ruvnc-play-audio".into()).spawn(move || {
             match crate::session::runtime() {
                 Ok(runtime) => runtime.block_on(async {
                     loop {
                         tokio::select! {
                             _ = stop.wait_for(|value| *value) => break,
-                            result = receive(&peer) => if let Err(error) = result { crate::log_error!("Audio playback: {error}"); },
+                            result = receive(&peer, controls, #[cfg(windows)] &publish_media) => if let Err(error) = result { crate::log_error!("Audio playback: {error}"); },
                         }
                         tokio::select! {
                             _ = stop.wait_for(|value| *value) => break,
@@ -151,7 +213,17 @@ impl Playback {
         Ok(Self {
             shutdown,
             worker: Some(worker),
+            #[cfg(windows)]
+            media,
         })
+    }
+
+    #[cfg(windows)]
+    pub fn attach_media_controls(
+        &self,
+        hwnd: ::windows::Win32::Foundation::HWND,
+    ) -> ::windows::core::Result<MediaControls> {
+        MediaControls::attach(hwnd, self.media.clone())
     }
 }
 
@@ -164,8 +236,12 @@ impl Drop for Playback {
     }
 }
 
-async fn receive(peer: &AudioPeer) -> io::Result<()> {
-    let mut stream = peer.connect().await?;
+async fn receive(
+    peer: &AudioPeer,
+    controls: bool,
+    #[cfg(windows)] media_state: &watch::Sender<Option<media::RemoteSession>>,
+) -> io::Result<()> {
+    let (mut stream, controls) = peer.connect(cfg!(windows) && controls).await?;
     tokio::time::timeout(TIMEOUT, async {
         stream.write_all(&peer.ticket).await?;
         stream.flush().await?;
@@ -180,6 +256,26 @@ async fn receive(peer: &AudioPeer) -> io::Result<()> {
     .await??;
     #[cfg(windows)]
     {
+        struct ClearMedia<'a>(&'a watch::Sender<Option<media::RemoteSession>>);
+        impl Drop for ClearMedia<'_> {
+            fn drop(&mut self) {
+                self.0.send_replace(None);
+            }
+        }
+        let _clear_media = ClearMedia(media_state);
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let (commands, mut pending) = tokio::sync::mpsc::channel::<media::Command>(8);
+        let send_controls = async {
+            while let Some(command) = pending.recv().await {
+                tokio::time::timeout(TIMEOUT, async {
+                    writer.write_u8(command as u8).await?;
+                    writer.flush().await
+                })
+                .await??;
+            }
+            Ok::<(), io::Error>(())
+        };
+        tokio::pin!(send_controls);
         let stop = Stop(Arc::new(AtomicBool::new(false)));
         let flag = stop.0.clone();
         let queue = Arc::new(std::sync::Mutex::new(JitterBuffer::new(
@@ -196,11 +292,20 @@ async fn receive(peer: &AudioPeer) -> io::Result<()> {
         let mut samples = [0.0; SAMPLES];
         let mut expected = None::<u32>;
         let mut losses = Losses::default();
+        let mut last_state = media::CLOSED;
         loop {
-            let next = tokio::select! {
+            let (next, state) = tokio::select! {
+                result = &mut send_controls, if controls => return result,
                 result = &mut finished => return result.map_err(io::Error::other)?,
-                packet = tokio::time::timeout(TIMEOUT, receive_packet(&mut stream)) => packet??,
+                packet = tokio::time::timeout(TIMEOUT, receive_packet(&mut reader, controls)) => packet??,
             };
+            if state != last_state {
+                media_state.send_replace(Some(media::RemoteSession {
+                    state,
+                    commands: commands.clone(),
+                }));
+                last_state = state;
+            }
             let gap = expected.map_or(0, |value| next.seq.wrapping_sub(value));
             losses.record(gap);
             if gap > 3 {
@@ -218,10 +323,13 @@ async fn receive(peer: &AudioPeer) -> io::Result<()> {
         }
     }
     #[cfg(not(windows))]
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "WASAPI requires Windows",
-    ))
+    {
+        let _ = controls;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "WASAPI requires Windows",
+        ))
+    }
 }
 
 /// Decoded samples waiting for the audio device. Packets cross the Internet with uneven
@@ -364,6 +472,35 @@ fn decode(
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn audio_packets_keep_legacy_framing_without_media_controls() -> io::Result<()> {
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        let packet = Packet {
+            seq: 7,
+            capture_us: 9,
+            bytes: vec![0xa1, 0xb2],
+        };
+        let legacy = [0, 2, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 9, 0xa1, 0xb2];
+        for state in [None, Some([3, 0b11010])] {
+            send_packet(&mut writer, &packet, state).await?;
+            if let Some(expected) = state {
+                let mut prefix = [0; 2];
+                reader.read_exact(&mut prefix).await?;
+                assert_eq!(prefix, expected);
+            }
+            let mut bytes = [0; 16];
+            reader.read_exact(&mut bytes).await?;
+            assert_eq!(bytes, legacy);
+            send_packet(&mut writer, &packet, state).await?;
+            let (received, received_state) = receive_packet(&mut reader, state.is_some()).await?;
+            assert_eq!(received_state, state.unwrap_or_default());
+            assert_eq!(received.seq, packet.seq);
+            assert_eq!(received.capture_us, packet.capture_us);
+            assert_eq!(received.bytes, packet.bytes);
+        }
+        Ok(())
+    }
 
     #[test]
     fn jitter_buffer_waits_for_the_target_then_plays_in_order() {

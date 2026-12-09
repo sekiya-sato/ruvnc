@@ -20,6 +20,7 @@ pub struct ServerOptions {
     pub audio_port: Option<u16>,
     pub files: TlsFiles,
     pub audio: bool,
+    pub audio_controls: bool,
     pub file_transfer: bool,
     /// SYSTEM で動くとき、ファイル操作をセッションの利用者の子プロセスに任せる。
     pub file_transfer_as_user: bool,
@@ -69,17 +70,23 @@ pub fn serve(
         .audio_port
         .filter(|&port| port != options.address.port());
     main_config.alpn_protocols = vec![RFB_V2_ALPN.to_vec(), RFB_ALPN.to_vec()];
+    let mut audio_protocols = vec![AUDIO_ALPN.to_vec()];
+    if cfg!(windows) && options.audio_controls {
+        audio_protocols.insert(0, AUDIO_CONTROL_ALPN.to_vec());
+    }
     if options.file_transfer {
         main_config.alpn_protocols.push(FILE_ALPN.to_vec());
     }
     if options.audio && separate.is_none() {
-        main_config.alpn_protocols.push(AUDIO_ALPN.to_vec());
+        main_config
+            .alpn_protocols
+            .extend(audio_protocols.iter().cloned());
     }
     if options.update.is_some() {
         main_config.alpn_protocols.push(UPDATE_ALPN.to_vec());
     }
     let mut audio_config = main_config.clone();
-    audio_config.alpn_protocols = vec![AUDIO_ALPN.to_vec()];
+    audio_config.alpn_protocols = audio_protocols;
     let (restart, mut restarting) = watch::channel(false);
     let service = Arc::new(Service {
         desktop,
@@ -151,7 +158,7 @@ where
         *channel = match alpn {
             Some(RFB_ALPN | RFB_V2_ALPN) => "screen",
             Some(FILE_ALPN) => "file transfer",
-            Some(AUDIO_ALPN) => "audio",
+            Some(AUDIO_ALPN | AUDIO_CONTROL_ALPN) => "audio",
             Some(UPDATE_ALPN) => "update",
             _ => "TLS",
         };
@@ -189,14 +196,15 @@ where
                     outcome = self.serve_files(&mut tls) => outcome,
                 }
             }
-            Some(AUDIO_ALPN) if self.audio => {
+            Some(AUDIO_ALPN | AUDIO_CONTROL_ALPN) if self.audio => {
+                let controls = tls.get_ref().1.alpn_protocol() == Some(AUDIO_CONTROL_ALPN);
                 let ticket = read_ticket(&mut tls).await?;
                 let active = self.authorized(&cert, &ticket, |a| &a.audio_ticket);
                 if let Some(active) = active
                     && !active.audio_owned.swap(true, Ordering::AcqRel)
                 {
                     let _release = Release(&active.audio_owned);
-                    return audio::transmit(&mut tls, active.close.subscribe()).await;
+                    return audio::transmit(&mut tls, active.close.subscribe(), controls).await;
                 }
                 reject(&mut tls).await
             }

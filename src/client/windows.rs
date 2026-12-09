@@ -38,6 +38,7 @@ pub(super) struct ViewerSession<'a> {
     pub(super) versions: String,
     pub(super) server_version: String,
     pub(super) view_only: bool,
+    pub(super) audio_playback: Option<&'a ruvnc::audio::Playback>,
     pub(super) clipboard: bool,
     pub(super) stats: bool,
     pub(super) update_peer: Option<ruvnc::update::UpdatePeer>,
@@ -55,6 +56,7 @@ pub(super) fn window(
         versions,
         server_version,
         view_only,
+        audio_playback,
         clipboard,
         stats,
         update_peer,
@@ -95,6 +97,15 @@ pub(super) fn window(
     )?;
     set_application_icon(&window)?;
     enable_smooth_scaling(&window);
+    let mut media_controls = audio_playback.filter(|_| !view_only).and_then(|audio| {
+        match audio.attach_media_controls(HWND(window.get_window_handle())) {
+            Ok(controls) => Some(controls),
+            Err(error) => {
+                ruvnc::log_error!("Remote media controls: {error}");
+                None
+            }
+        }
+    });
     let remote = client.input_sender();
     let sharing = ClipboardSharing::start(&mut client, clipboard, view_only);
     let mut controls = Controls::install(
@@ -137,6 +148,12 @@ pub(super) fn window(
         // 「再表示」の後は、新しいフレームが来なくても今の画面を描き直す。
         let mut repaint = false;
         while window.is_open() {
+            if let Some(controls) = &mut media_controls
+                && let Err(error) = controls.update()
+            {
+                ruvnc::log_error!("Remote media controls: {error}");
+                media_controls = None;
+            }
             let next = match frames.next() {
                 Some(Ok(image)) => Some(image),
                 Some(Err(error)) if updating.is_some() => {
