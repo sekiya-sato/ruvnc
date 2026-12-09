@@ -162,6 +162,8 @@ struct State {
     pan: [usize; 2],
     viewport: Option<OriginalViewport>,
     original_pixels: Option<Arc<Vec<u32>>>,
+    gpu_paint: bool,
+    needs_paint: bool,
     keys: HashMap<(u16, u32, bool), u32>,
     buttons: u8,
     last_position: (u16, u16),
@@ -185,6 +187,25 @@ pub struct OriginalViewport {
 }
 
 impl OriginalViewport {
+    pub fn video_rectangles(&self) -> (RECT, RECT) {
+        let [x, y] = self.pan.map(|v| v as i32);
+        let [width, height] = self.visible.map(|v| v as i32);
+        let [left, top] = self.margin.map(|v| v as i32);
+        (
+            RECT {
+                left: x,
+                top: y,
+                right: x + width,
+                bottom: y + height,
+            },
+            RECT {
+                left,
+                top,
+                right: left + width,
+                bottom: top + height,
+            },
+        )
+    }
     fn new(size: [usize; 2], remote: [usize; 2], pan: [usize; 2]) -> Self {
         let visible = std::array::from_fn(|i| size[i].min(remote[i]));
         Self {
@@ -460,6 +481,8 @@ impl Controls {
             pan: [0; 2],
             viewport: None,
             original_pixels: None,
+            gpu_paint: false,
+            needs_paint: false,
             keys: HashMap::new(),
             buttons: 0,
             last_position: (0, 0),
@@ -557,6 +580,14 @@ impl Controls {
         self.state.command.take()
     }
 
+    pub fn set_gpu_paint(&mut self, enabled: bool) {
+        self.state.gpu_paint = enabled;
+    }
+
+    pub fn take_paint_request(&mut self) -> bool {
+        std::mem::take(&mut self.state.needs_paint)
+    }
+
     pub fn update_viewport(
         &mut self,
         pixels: &Arc<Vec<u32>>,
@@ -623,7 +654,9 @@ impl Controls {
                 }
             }
         }
-        self.state.original_pixels = viewport.map(|_| Arc::clone(pixels));
+        self.state.original_pixels = viewport
+            .filter(|_| !self.state.gpu_paint)
+            .map(|_| Arc::clone(pixels));
         self.state.viewport = viewport;
         Ok(viewport)
     }
@@ -916,11 +949,20 @@ unsafe extern "system" fn callback(
     // Windows invokes this on the viewer's UI thread. The subclass is removed before State is freed.
     let state = unsafe { &mut *(reference as *mut State) };
     if message == WM_PAINT {
+        if state.gpu_paint {
+            let mut paint = PAINTSTRUCT::default();
+            unsafe {
+                BeginPaint(hwnd, &mut paint);
+                let _ = EndPaint(hwnd, &paint);
+            }
+            state.needs_paint = true;
+            return LRESULT(0);
+        }
         if let Some((viewport, pixels)) = state.viewport.zip(state.original_pixels.clone()) {
             viewport.paint(hwnd, &pixels);
             return LRESULT(0);
         }
-    } else if message == WM_ERASEBKGND && state.viewport.is_some() {
+    } else if message == WM_ERASEBKGND && (state.gpu_paint || state.viewport.is_some()) {
         // WM_PAINT draws every pixel, so erasing first would only cause flicker.
         return LRESULT(1);
     } else if message == WM_KILLFOCUS || message == WM_ENTERMENULOOP {

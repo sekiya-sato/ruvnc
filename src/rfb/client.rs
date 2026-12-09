@@ -20,6 +20,8 @@ pub enum Encoding {
     Raw,
     Zrle,
     Tight,
+    #[cfg(windows)]
+    Gpu,
 }
 
 impl std::str::FromStr for Encoding {
@@ -31,7 +33,11 @@ impl std::str::FromStr for Encoding {
             "raw" => Ok(Self::Raw),
             "zrle" => Ok(Self::Zrle),
             "tight" => Ok(Self::Tight),
-            _ => Err(invalid("encoding must be auto, raw, zrle or tight")),
+            #[cfg(windows)]
+            "gpu" => Ok(Self::Gpu),
+            _ => Err(invalid(
+                "unsupported encoding; use auto, raw, zrle, tight or gpu (Windows)",
+            )),
         }
     }
 }
@@ -123,8 +129,8 @@ pub struct Client {
     counts: [u64; 6],
     encoding: &'static str,
     cursor: Option<Arc<CursorShape>>,
-    /// A FramebufferUpdateRequest has been sent and its update has not arrived yet.
-    requested: bool,
+    /// Outstanding requests. Legacy encodings coalesce requests; GPU mode can negotiate two.
+    requests: u8,
     formats: Vec<i32>,
     configured_quality: Option<u8>,
     quality: Option<u8>,
@@ -135,6 +141,20 @@ pub struct Client {
     not_before: Option<Instant>,
     clipboard: Arc<Mutex<ClipboardState>>,
     clipboard_sink: Option<Box<dyn FnMut(String) + Send>>,
+    #[cfg(windows)]
+    gpu_requested: bool,
+    #[cfg(windows)]
+    video_advertised: bool,
+    #[cfg(windows)]
+    video_window: bool,
+    #[cfg(windows)]
+    video: Option<VideoAccessUnit>,
+}
+
+#[cfg(windows)]
+pub struct VideoAccessUnit {
+    pub reset: bool,
+    pub bytes: Vec<u8>,
 }
 
 struct ClipboardState {
@@ -250,6 +270,8 @@ impl Client {
             Encoding::Raw => vec![RAW],
             Encoding::Zrle => vec![ZRLE, RAW],
             Encoding::Tight => vec![TIGHT, RAW],
+            #[cfg(windows)]
+            Encoding::Gpu => vec![TIGHT, ZRLE, RAW],
         };
         formats.extend([
             COPY_RECT,
@@ -284,7 +306,7 @@ impl Client {
             counts: [0; 6],
             encoding: "—",
             cursor: None,
-            requested: false,
+            requests: 0,
             formats,
             configured_quality: options.quality,
             quality: options.quality,
@@ -298,7 +320,47 @@ impl Client {
                 ready: false,
             })),
             clipboard_sink: None,
+            #[cfg(windows)]
+            gpu_requested: matches!(options.encoding, Encoding::Gpu) && options.quality.is_some(),
+            #[cfg(windows)]
+            video_advertised: false,
+            #[cfg(windows)]
+            video_window: false,
+            #[cfg(windows)]
+            video: None,
         })
+    }
+
+    #[cfg(windows)]
+    pub fn gpu_requested(&self) -> bool {
+        self.gpu_requested
+    }
+
+    #[cfg(windows)]
+    pub fn enable_gpu(&mut self) -> io::Result<()> {
+        self.formats
+            .splice(..0, [OPEN_H264, GPU_VIDEO, GPU_REQUEST_WINDOW]);
+        self.adaptive_quality = false;
+        self.input
+            .write(&encodings_message(&self.formats, self.quality))?;
+        self.video_advertised = true;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn disable_gpu(&mut self) -> io::Result<()> {
+        self.gpu_requested = false;
+        self.video_window = false;
+        self.formats
+            .retain(|&id| !matches!(id, OPEN_H264 | GPU_VIDEO | GPU_REQUEST_WINDOW));
+        self.input
+            .write(&encodings_message(&self.formats, self.quality))?;
+        self.request(false)
+    }
+
+    #[cfg(windows)]
+    pub fn take_video(&mut self) -> Option<VideoAccessUnit> {
+        self.video.take()
     }
 
     /// Estimated link speed in kbit/s, once a large enough update has arrived.
@@ -397,13 +459,32 @@ impl Client {
         request[1] = u8::from(incremental);
         request[2..].copy_from_slice(&rect.encode());
         self.input.write(&request)?;
-        self.requested = true;
+        self.requests = if incremental {
+            (self.requests + 1).min(self.request_limit())
+        } else {
+            1
+        };
+        Ok(())
+    }
+
+    fn request_limit(&self) -> u8 {
+        #[cfg(windows)]
+        if self.video_window {
+            return GPU_MAX_REQUESTS;
+        }
+        1
+    }
+
+    fn fill_requests(&mut self) -> io::Result<()> {
+        while self.requests < self.request_limit() {
+            self.request(true)?;
+        }
         Ok(())
     }
 
     pub fn update(&mut self, incremental: bool) -> io::Result<&[u32]> {
         let mut incremental = incremental;
-        if !incremental || !self.requested {
+        if !incremental || self.requests == 0 {
             if incremental && let Some(at) = self.not_before {
                 std::thread::sleep(at.saturating_duration_since(Instant::now()));
             }
@@ -414,16 +495,15 @@ impl Client {
                 .set_read_timeout(if incremental { None } else { Some(IO_TIMEOUT) })?;
             match read_array::<1>(&mut self.stream)?[0] {
                 0 => {
-                    self.requested = false;
+                    self.requests = self.requests.saturating_sub(1);
                     self.clipboard_ready()?;
                     self.socket().set_read_timeout(Some(IO_TIMEOUT))?;
                     let started = Instant::now();
                     // Ask for the next incremental update before decoding this one, so the
                     // server captures and encodes the next frame while this one is decoded
-                    // and presented. Only one request is ever outstanding. On a slow link
-                    // the request waits instead (see `pace`).
+                    // and presented. GPU mode can negotiate a second request to overlap RTT.
                     if incremental && self.not_before.is_none_or(|at| at <= started) {
-                        self.request(true)?;
+                        self.fill_requests()?;
                     }
                     let before =
                         self.stream.get_ref().traffic.bytes().1 - self.stream.buffer().len() as u64;
@@ -439,6 +519,13 @@ impl Client {
                         incremental = false;
                         self.request(false)?;
                         continue;
+                    }
+                    #[cfg(windows)]
+                    if incremental
+                        && self.video_window
+                        && self.not_before.is_none_or(|at| at <= Instant::now())
+                    {
+                        self.fill_requests()?;
                     }
                     return Ok(&self.pixels);
                 }
@@ -515,6 +602,8 @@ impl Client {
                 COPY_RECT => "CopyRect",
                 ZRLE => "ZRLE",
                 TIGHT => "Tight",
+                #[cfg(windows)]
+                OPEN_H264 => "H.264 GPU",
                 _ => self.encoding,
             };
             match encoding {
@@ -536,6 +625,37 @@ impl Client {
                     }
                 }
                 CURSOR => self.cursor = Some(Arc::new(read_cursor(&mut self.stream, rect)?)),
+                #[cfg(windows)]
+                OPEN_H264 => {
+                    if !self.video_advertised {
+                        return Err(invalid("unsolicited H.264 update"));
+                    }
+                    if rect.x != 0
+                        || rect.y != 0
+                        || (rect.width, rect.height) != (self.width, self.height)
+                    {
+                        return Err(invalid("expected a full-screen H.264 rectangle"));
+                    }
+                    let length = read_u32(&mut self.stream)? as usize;
+                    let flags = read_u32(&mut self.stream)?;
+                    let had_window = self.video_window;
+                    self.video_window = self.gpu_requested && flags & GPU_REQUEST_WINDOW_ACK != 0;
+                    if had_window && flags & 3 != 0 {
+                        // A full update can have been sent by the UI, outside this reader.
+                        // Refill the bounded window after a codec reset.
+                        self.requests = 0;
+                    }
+                    if length > MAX_VIDEO_PAYLOAD || self.video.is_some() {
+                        return Err(invalid("invalid H.264 framebuffer update"));
+                    }
+                    let mut bytes = vec![0; length];
+                    self.stream.read_exact(&mut bytes)?;
+                    self.video = Some(VideoAccessUnit {
+                        reset: flags & 3 != 0,
+                        bytes,
+                    });
+                    received_pixels |= length > 0;
+                }
                 DESKTOP_SIZE | EXTENDED_DESKTOP_SIZE => {
                     if encoding == EXTENDED_DESKTOP_SIZE {
                         let screens = read_array::<4>(&mut self.stream)?[0];
@@ -552,10 +672,19 @@ impl Client {
                         (self.width, self.height) = (rect.width, rect.height);
                         self.pixels.clear();
                         self.pixels.resize(area, 0);
+                        #[cfg(windows)]
+                        {
+                            self.encoding = "Resize";
+                        }
                         resized = true;
                     }
                 }
                 _ => {
+                    #[cfg(windows)]
+                    if std::mem::take(&mut self.video_window) {
+                        // The server returns to coalescing requests when it sends pixels.
+                        self.requests = 0;
+                    }
                     if !rect.fits(self.width, self.height) {
                         return Err(invalid("framebuffer rectangle outside desktop"));
                     }

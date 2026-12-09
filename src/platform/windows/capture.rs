@@ -54,6 +54,9 @@ pub struct Capture {
     height: u16,
     rotation: DXGI_MODE_ROTATION,
     pixels: Vec<u32>,
+    video_bitrate: Option<u32>,
+    video_frame: Option<super::video::CaptureFrame>,
+    gpu_only: bool,
     damage: Option<Damage>,
     cursor: Option<Arc<CursorShape>>,
     pointer_shape: Option<Arc<CursorShape>>,
@@ -190,6 +193,9 @@ impl Capture {
             height,
             rotation: desc.Rotation,
             pixels: Vec::new(),
+            video_bitrate: None,
+            video_frame: None,
+            gpu_only: false,
             damage: None,
             cursor: None,
             pointer_shape: None,
@@ -204,6 +210,10 @@ impl Capture {
                 .then(|| Injector::new(bounds, allow_sas))
                 .transpose()?,
         })
+    }
+
+    pub fn set_video_bitrate(&mut self, bitrate: Option<u32>) {
+        self.video_bitrate = bitrate;
     }
 
     fn active_duplication(&self) -> &IDXGIOutputDuplication {
@@ -327,7 +337,9 @@ impl Capture {
         }
         *next_try = now + Duration::from_millis(50);
         match Self::open(self.view_only, self.allow_sas, self.display) {
-            Ok(new) => {
+            Ok(mut new) => {
+                new.video_bitrate = self.video_bitrate;
+                new.gpu_only = self.gpu_only;
                 *self = new;
                 Ok(false)
             }
@@ -375,12 +387,14 @@ impl Capture {
         fresh.pointer_shape = self.pointer_shape.take();
         fresh.cursor_visible = self.cursor_visible;
         fresh.input_rejected = self.input_rejected;
+        fresh.video_bitrate = self.video_bitrate;
+        fresh.gpu_only = self.gpu_only;
         *self = fresh;
 
         let deadline = Instant::now() + RESYNC_WAIT;
         loop {
             match self.refresh() {
-                Ok(true) if !self.pixels.is_empty() => return true,
+                Ok(true) if !self.pixels.is_empty() || self.video_frame.is_some() => return true,
                 Ok(_) if self.recovery.is_some() => break,
                 Ok(_) => (),
                 Err(error) => {
@@ -408,6 +422,7 @@ impl Capture {
         // 入力は残す。消灯やロックで取り込めない間も、操作で画面を起こせるようにする。
         self.duplication = None;
         self.pixels.clear();
+        self.video_frame = None;
         self.reopen()
     }
 
@@ -425,6 +440,38 @@ impl Capture {
             ));
         }
 
+        if let Some(bitrate) = self
+            .video_bitrate
+            .filter(|_| self.gpu_only && self.supports_video())
+        {
+            let snapshot = unsafe { self.staging.GetDevice() }.and_then(|device| {
+                super::video::create_texture(&device, desc.Width, desc.Height, desc.Format, 0, None)
+            });
+            match snapshot {
+                Ok(snapshot) => {
+                    unsafe { self.context.CopyResource(&snapshot, &texture) };
+                    self.video_frame = Some(super::video::CaptureFrame {
+                        texture: snapshot,
+                        bitrate,
+                    });
+                    self.pixels.clear();
+                    self.damage = None;
+                    return Ok(());
+                }
+                Err(error) => {
+                    crate::log_error!("GPU capture fallback: {error}");
+                    self.video_bitrate = None;
+                    self.video_frame = None;
+                }
+            }
+        }
+        if self.pixels.is_empty() {
+            self.damage = None;
+        }
+        self.copy_pixels(&texture)
+    }
+
+    fn copy_pixels(&mut self, texture: &ID3D11Texture2D) -> io::Result<()> {
         self.pixels
             .resize(usize::from(self.width) * usize::from(self.height), 0);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -449,13 +496,13 @@ impl Capture {
                         area.left,
                         area.top,
                         0,
-                        &texture,
+                        texture,
                         0,
                         Some(&area),
                     );
                 }
             } else {
-                self.context.CopyResource(&self.staging, &texture);
+                self.context.CopyResource(&self.staging, texture);
             }
             self.context
                 .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
@@ -530,6 +577,30 @@ impl Capture {
 }
 
 impl Desktop for Capture {
+    fn video_frame(&self) -> Option<&super::video::CaptureFrame> {
+        self.video_frame.as_ref()
+    }
+
+    fn supports_video(&self) -> bool {
+        self.video_bitrate.is_some()
+            && matches!(
+                self.rotation,
+                DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED
+            )
+            && self.width.is_multiple_of(2)
+            && self.height.is_multiple_of(2)
+    }
+
+    fn use_video(&mut self, enabled: bool) -> io::Result<bool> {
+        self.gpu_only = enabled && self.supports_video();
+        if !self.gpu_only
+            && let Some(frame) = self.video_frame.take()
+        {
+            self.damage = None;
+            self.copy_pixels(&frame.texture)?;
+        }
+        Ok(self.gpu_only)
+    }
     fn release_input(&mut self) {
         if let Some(injector) = &mut self.injector {
             injector.release();

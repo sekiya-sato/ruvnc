@@ -87,6 +87,7 @@ pub struct ServerConfig {
     pub enable_audio: bool,
     pub audio_port: Option<u16>,
     pub enable_file_transfer: bool,
+    pub gpu_kbps: Option<u32>,
     pub update_key: Option<PathBuf>,
     /// 省略時は `--service` で登録するときだけ有効 (UltraVNC と同じく SYSTEM でワーカーを動かす)。
     pub uac: Option<bool>,

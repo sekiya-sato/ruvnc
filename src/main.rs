@@ -56,6 +56,14 @@ fn run() -> AppResult {
         #[cfg(not(windows))]
         Some("server") => Err("server mode requires Windows".into()),
         #[cfg(windows)]
+        Some("gpu-probe") => {
+            if args.next().is_some() {
+                return Err("usage: ruvnc gpu-probe".into());
+            }
+            ruvnc::platform::windows::video::probe()?;
+            Ok(())
+        }
+        #[cfg(windows)]
         Some("apply-update") => Ok(update::apply(args)?),
         #[cfg(windows)]
         Some("run-service") => Ok(ruvnc::service::dispatch()?),
@@ -173,7 +181,7 @@ fn worker_link(
 
 fn usage() {
     #[cfg(windows)]
-    println!("ruvnc client|server|update-keygen|update-sign|update-verify");
+    println!("ruvnc client|server|gpu-probe|update-keygen|update-sign|update-verify");
     #[cfg(not(windows))]
     println!("ruvnc client [host[:display] | host::port]");
 }

@@ -38,6 +38,18 @@ pub struct Damage {
 }
 
 pub trait Desktop {
+    #[cfg(windows)]
+    fn video_frame(&self) -> Option<&crate::platform::windows::video::CaptureFrame> {
+        None
+    }
+    #[cfg(windows)]
+    fn supports_video(&self) -> bool {
+        false
+    }
+    #[cfg(windows)]
+    fn use_video(&mut self, _enabled: bool) -> io::Result<bool> {
+        Ok(false)
+    }
     fn release_input(&mut self) {}
     fn size(&self) -> (u16, u16);
     fn name(&self) -> &str;
@@ -332,6 +344,16 @@ struct UpdateSession<'a, W: Write> {
     build_time_sent: bool,
     encoder: Encoder,
     mirror: Mirror,
+    #[cfg(windows)]
+    video: Option<crate::platform::windows::video::ScreenEncoder>,
+    #[cfg(windows)]
+    video_failed: bool,
+    #[cfg(windows)]
+    gpu_capture: bool,
+    #[cfg(windows)]
+    next_video_frame: Option<std::time::Instant>,
+    #[cfg(windows)]
+    video_requests: u8,
 }
 
 /// How the desktop changed since the viewer's last update.
@@ -360,6 +382,16 @@ impl<'a, W: Write> UpdateSession<'a, W> {
             build_time_sent: false,
             encoder: Encoder::default(),
             mirror: Mirror::default(),
+            #[cfg(windows)]
+            video: None,
+            #[cfg(windows)]
+            video_failed: false,
+            #[cfg(windows)]
+            gpu_capture: false,
+            #[cfg(windows)]
+            next_video_frame: None,
+            #[cfg(windows)]
+            video_requests: 0,
         }
     }
 
@@ -372,6 +404,16 @@ impl<'a, W: Write> UpdateSession<'a, W> {
                 self.cursor_sent = None;
             }
             Message::Encodings(encodings) => {
+                #[cfg(windows)]
+                if self.encodings.video && !encodings.video && self.video.take().is_some() {
+                    self.synced = false;
+                    self.mirror.valid = false;
+                    self.force |= self.pending.is_some();
+                }
+                #[cfg(windows)]
+                if !encodings.video_window {
+                    self.video_requests = 0;
+                }
                 self.encodings = encodings;
                 self.cursor_sent = None;
             }
@@ -400,6 +442,14 @@ impl<'a, W: Write> UpdateSession<'a, W> {
                         self.writer.flush()?;
                     }
                 } else {
+                    #[cfg(windows)]
+                    if self.encodings.video_window && self.next_video_frame.is_some() {
+                        self.video_requests = if incremental {
+                            (self.video_requests + 1).min(GPU_MAX_REQUESTS)
+                        } else {
+                            1
+                        };
+                    }
                     if !incremental {
                         // 取り込み済みの画像が古いままでも、今の画面を送れるようにする。
                         self.desktop.resync();
@@ -420,6 +470,24 @@ impl<'a, W: Write> UpdateSession<'a, W> {
         let Some(rect) = self.pending else {
             return Ok(false);
         };
+        #[cfg(windows)]
+        if self.gpu_capture
+            && self.video.is_some()
+            && !self.force
+            && self
+                .next_video_frame
+                .is_some_and(|next| std::time::Instant::now() < next)
+        {
+            return Ok(false);
+        }
+        #[cfg(windows)]
+        if self.encodings.video || self.gpu_capture {
+            let whole =
+                rect.x == 0 && rect.y == 0 && (rect.width, rect.height) == self.desktop.size();
+            self.gpu_capture = self
+                .desktop
+                .use_video(whole && self.encodings.video && !self.video_failed)?;
+        }
         let changed = self.desktop.refresh()?;
         if self.desktop.size() != (self.width, self.height) {
             self.announce_resize()?;
@@ -437,6 +505,10 @@ impl<'a, W: Write> UpdateSession<'a, W> {
                         .is_none_or(|last| !Arc::ptr_eq(last, shape))
             })
             .cloned();
+        #[cfg(windows)]
+        if let Some(sent) = self.try_video(rect, changed, cursor.clone())? {
+            return Ok(sent);
+        }
         let pixels = self.desktop.pixels();
         // A cursor-only update must not satisfy the first full request while the source is
         // still waiting for an initial image.
@@ -498,11 +570,7 @@ impl<'a, W: Write> UpdateSession<'a, W> {
             && count < usize::from(MAX_RECTANGLES);
         write_header(&mut self.writer, count as u16 + u16::from(send_build_time))?;
         if send_build_time {
-            self.writer.write_all(&[0; 8])?;
-            self.writer.write_all(&BUILD_TIME.to_be_bytes())?;
-            const BUILD_TIME_TEXT: &str = env!("RUVNC_BUILD_TIME");
-            const _: () = assert!(BUILD_TIME_TEXT.len() == BUILD_TIME_LEN);
-            self.writer.write_all(BUILD_TIME_TEXT.as_bytes())?;
+            write_build_time(&mut self.writer)?;
             self.build_time_sent = true;
         }
         if let Some(shape) = cursor {
@@ -532,7 +600,107 @@ impl<'a, W: Write> UpdateSession<'a, W> {
         }
         self.pending = None;
         self.force = false;
+        #[cfg(windows)]
+        {
+            self.video_requests = 0;
+            self.next_video_frame = None;
+        }
         Ok(true)
+    }
+
+    #[cfg(windows)]
+    fn try_video(
+        &mut self,
+        rect: Rect,
+        changed: bool,
+        cursor: Option<Arc<CursorShape>>,
+    ) -> io::Result<Option<bool>> {
+        use crate::platform::windows::video::ScreenEncoder;
+        let whole =
+            rect.x == 0 && rect.y == 0 && (rect.width, rect.height) == (self.width, self.height);
+        let video = self.desktop.video_frame().cloned().filter(|_| {
+            whole
+                && self.encodings.video
+                && !self.video_failed
+                && self.width.is_multiple_of(2)
+                && self.height.is_multiple_of(2)
+        });
+        let Some(frame) = video else {
+            if self.video.take().is_some() {
+                self.force = true;
+                self.synced = false;
+                self.mirror.valid = false;
+            }
+            return Ok(None);
+        };
+        if !changed && !self.force && cursor.is_none() {
+            return Ok(Some(false));
+        }
+        let started = std::time::Instant::now();
+        let reset = self.force
+            || self
+                .video
+                .as_ref()
+                .is_none_or(|encoder| !encoder.matches(&frame.texture));
+        let encoded = (|| {
+            if reset {
+                self.video = Some(ScreenEncoder::open(
+                    &frame.texture,
+                    rect.width,
+                    rect.height,
+                    frame.bitrate,
+                )?);
+            }
+            self.video.as_mut().unwrap().encode(&frame.texture)
+        })();
+        let bytes = match encoded {
+            Ok(bytes) if (1..=MAX_VIDEO_PAYLOAD).contains(&bytes.len()) => bytes,
+            result => {
+                let detail = result.err().map_or_else(
+                    || "invalid H.264 frame size".to_owned(),
+                    |error| error.to_string(),
+                );
+                crate::log_error!("GPU video fallback: {detail}");
+                self.video = None;
+                self.video_failed = true;
+                self.desktop.use_video(false)?;
+                self.gpu_capture = false;
+                self.force = true;
+                self.synced = false;
+                self.mirror.valid = false;
+                return Ok(None);
+            }
+        };
+        let send_build_time = self.encodings.build_time && !self.build_time_sent;
+        write_header(
+            &mut self.writer,
+            1 + u16::from(cursor.is_some()) + u16::from(send_build_time),
+        )?;
+        if send_build_time {
+            write_build_time(&mut self.writer)?;
+            self.build_time_sent = true;
+        }
+        if let Some(shape) = cursor {
+            write_cursor(&mut self.writer, self.format, &shape)?;
+            self.cursor_sent = Some(shape);
+        }
+        self.writer.write_all(&rect.encode())?;
+        self.writer.write_all(&OPEN_H264.to_be_bytes())?;
+        self.writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
+        let mut flags = u32::from(reset);
+        if self.encodings.video_window {
+            flags |= GPU_REQUEST_WINDOW_ACK;
+        }
+        self.writer.write_all(&flags.to_be_bytes())?;
+        self.writer.write_all(&bytes)?;
+        self.writer.flush()?;
+        self.next_video_frame = Some(started + Duration::from_millis(33));
+        self.synced = true;
+        self.resizing = false;
+        self.video_requests = self.video_requests.saturating_sub(1);
+        self.pending = (self.video_requests > 0).then_some(rect);
+        self.force = false;
+        Ok(Some(true))
     }
 
     /// Tells the viewer about a new desktop size; it requests the new framebuffer afterwards.
@@ -553,6 +721,12 @@ impl<'a, W: Write> UpdateSession<'a, W> {
         self.resizing = true;
         self.cursor_sent = None;
         self.mirror.valid = false;
+        #[cfg(windows)]
+        {
+            self.video = None;
+            self.video_requests = 0;
+            self.next_video_frame = None;
+        }
         Ok(())
     }
 }
@@ -676,12 +850,18 @@ struct Encodings {
     extended_size: bool,
     extended_clipboard: bool,
     build_time: bool,
+    #[cfg(windows)]
+    video: bool,
+    #[cfg(windows)]
+    video_window: bool,
 }
 
 impl Encodings {
     fn read(stream: &mut impl Read, count: u16) -> io::Result<Self> {
         let mut preferences = Self::default();
         let mut selected = false;
+        #[cfg(windows)]
+        let (mut h264, mut trial) = (false, false);
         for _ in 0..count {
             match read_u32(stream)? as i32 {
                 id @ (RAW | TIGHT | ZRLE) if !selected => {
@@ -694,12 +874,23 @@ impl Encodings {
                 EXTENDED_DESKTOP_SIZE => preferences.extended_size = true,
                 clipboard::EXTENDED_CLIPBOARD => preferences.extended_clipboard = true,
                 BUILD_TIME => preferences.build_time = true,
+                #[cfg(windows)]
+                OPEN_H264 if !selected => h264 = true,
+                #[cfg(windows)]
+                GPU_VIDEO => trial = true,
+                #[cfg(windows)]
+                GPU_REQUEST_WINDOW => preferences.video_window = true,
                 id @ -32..=-23 => {
                     preferences.quality =
                         Some([20, 30, 40, 50, 60, 70, 78, 85, 92, 96][(id + 32) as usize])
                 }
                 _ => (),
             }
+        }
+        #[cfg(windows)]
+        {
+            preferences.video = h264 && trial;
+            preferences.video_window &= preferences.video;
         }
         Ok(preferences)
     }
@@ -708,6 +899,14 @@ impl Encodings {
 fn write_header(out: &mut impl Write, count: u16) -> io::Result<()> {
     let [a, b] = count.to_be_bytes();
     out.write_all(&[0, 0, a, b])
+}
+
+fn write_build_time(out: &mut impl Write) -> io::Result<()> {
+    out.write_all(&[0; 8])?;
+    out.write_all(&BUILD_TIME.to_be_bytes())?;
+    const BUILD_TIME_TEXT: &str = env!("RUVNC_BUILD_TIME");
+    const _: () = assert!(BUILD_TIME_TEXT.len() == BUILD_TIME_LEN);
+    out.write_all(BUILD_TIME_TEXT.as_bytes())
 }
 
 fn write_size(
@@ -829,6 +1028,41 @@ impl Desktop for TestScreen {
 #[cfg(test)]
 mod plan_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn video_window_is_opt_in_and_caps_pending_requests() {
+        let encodings = |ids: &[i32]| {
+            let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_be_bytes()).collect();
+            Encodings::read(&mut bytes.as_slice(), ids.len() as u16).unwrap()
+        };
+        assert!(!encodings(&[OPEN_H264, GPU_REQUEST_WINDOW, TIGHT]).video_window);
+        assert!(!encodings(&[OPEN_H264, GPU_VIDEO, TIGHT]).video_window);
+        let encodings = encodings(&[OPEN_H264, GPU_VIDEO, GPU_REQUEST_WINDOW, TIGHT]);
+        assert!(encodings.video_window);
+        assert_eq!(encodings.pixels, TIGHT);
+
+        let mut desktop = TestScreen::new();
+        let mut update = UpdateSession::new(&mut desktop, Vec::new());
+        update.encodings = encodings;
+        update.next_video_frame = Some(std::time::Instant::now());
+        for _ in 0..3 {
+            update
+                .handle(Message::Request {
+                    rect: WHOLE,
+                    incremental: true,
+                })
+                .unwrap();
+        }
+        assert_eq!(update.video_requests, 2);
+        update
+            .handle(Message::Request {
+                rect: WHOLE,
+                incremental: false,
+            })
+            .unwrap();
+        assert_eq!(update.video_requests, 1);
+    }
 
     const WHOLE: Rect = Rect {
         x: 0,

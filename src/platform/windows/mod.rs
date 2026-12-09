@@ -7,6 +7,7 @@ mod input;
 mod password;
 pub(crate) mod process;
 mod secure;
+pub mod video;
 pub mod viewer;
 pub use capture::Capture;
 pub use clipboard::{ClipboardHub, clipboard_hub};

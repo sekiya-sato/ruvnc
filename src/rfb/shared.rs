@@ -15,6 +15,8 @@ struct Frame {
     pixels: Arc<[u32]>,
     cursor: Option<Arc<CursorShape>>,
     damage: Option<Arc<Damage>>,
+    #[cfg(windows)]
+    video: Option<crate::platform::windows::video::CaptureFrame>,
 }
 
 #[derive(Default)]
@@ -25,6 +27,8 @@ struct State {
     next_id: u64,
     controller: Option<u64>,
     next_poll: Option<Instant>,
+    #[cfg(windows)]
+    video_user: Option<u64>,
 }
 
 pub struct SharedDesktop<F> {
@@ -56,6 +60,10 @@ where
             state.source = Some(source);
             state.next_poll = None;
         }
+        #[cfg(windows)]
+        if state.video_user.is_some() {
+            state.stop_video()?;
+        }
         let source = state.source.as_ref().unwrap();
         let name = source.name().to_owned();
         let clipboard = source.clipboard();
@@ -71,6 +79,23 @@ where
     }
 }
 
+#[cfg(windows)]
+impl State {
+    fn stop_video(&mut self) -> io::Result<()> {
+        let source = self
+            .source
+            .as_mut()
+            .expect("an active view owns the source");
+        source.use_video(false)?;
+        self.video_user = None;
+        self.frame.video = None;
+        self.frame.pixels = Arc::from(source.pixels());
+        self.frame.damage = None;
+        self.frame.sequence = self.frame.sequence.wrapping_add(1);
+        Ok(())
+    }
+}
+
 struct View {
     state: Arc<Mutex<State>>,
     id: u64,
@@ -80,6 +105,33 @@ struct View {
 }
 
 impl Desktop for View {
+    #[cfg(windows)]
+    fn video_frame(&self) -> Option<&crate::platform::windows::video::CaptureFrame> {
+        self.frame.video.as_ref()
+    }
+
+    #[cfg(windows)]
+    fn use_video(&mut self, enabled: bool) -> io::Result<bool> {
+        let mut state = self.state.lock().unwrap();
+        if !enabled || state.clients != 1 {
+            if state.video_user == Some(self.id) {
+                state.stop_video()?;
+                self.frame = state.frame.clone();
+            }
+            return Ok(false);
+        }
+        let source = state
+            .source
+            .as_mut()
+            .expect("an active view owns the source");
+        let active = source.use_video(true)?;
+        if !active && state.video_user == Some(self.id) {
+            state.stop_video()?;
+            self.frame = state.frame.clone();
+        }
+        state.video_user = active.then_some(self.id);
+        Ok(active)
+    }
     fn size(&self) -> (u16, u16) {
         self.frame.size
     }
@@ -109,6 +161,10 @@ impl Desktop for View {
             let changed = source.refresh()?;
             frame.size = source.size();
             frame.cursor = source.cursor().cloned();
+            #[cfg(windows)]
+            {
+                frame.video = source.video_frame().cloned();
+            }
             if changed {
                 frame.sequence = frame.sequence.wrapping_add(1);
                 frame.pixels = Arc::from(source.pixels());
@@ -141,6 +197,10 @@ impl Desktop for View {
         frame.cursor = source.cursor().cloned();
         frame.pixels = Arc::from(source.pixels());
         frame.damage = None;
+        #[cfg(windows)]
+        {
+            frame.video = source.video_frame().cloned();
+        }
         self.frame = frame.clone();
         true
     }
@@ -175,6 +235,10 @@ impl Drop for View {
         if state.clients == 0 {
             state.source = None;
             state.frame = Frame::default();
+            #[cfg(windows)]
+            {
+                state.video_user = None;
+            }
         }
     }
 }

@@ -20,6 +20,10 @@
 
 .EXAMPLE
     .\scripts\release-local.ps1 -Destination .\target\release-deploy -SkipTests
+
+.EXAMPLE
+    .\scripts\release-local.ps1 -Trial
+    target\deploy-trial\server と client に署名済み試験版を出力する。
 #>
 [CmdletBinding()]
 param(
@@ -29,13 +33,21 @@ param(
     [string]$DataDir,
     [switch]$SkipTests,
     [switch]$AllowDirty,
-    [switch]$NoDeployFolder
+    [switch]$NoDeployFolder,
+    [switch]$Trial
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 if (-not $Destination) { $Destination = Join-Path $repo 'target\release-deploy' }
 if (-not $DataDir) { $DataDir = Join-Path $repo 'data' }
+if ($Trial) {
+    if ($PSBoundParameters.ContainsKey('Destination') -or $NoDeployFolder) {
+        throw '-Trial の配布先は target\deploy-trial です。'
+    }
+    $trialRoot = Join-Path $repo 'target\deploy-trial'
+    $Destination = Join-Path $trialRoot 'client'
+}
 
 function Invoke-Checked {
     param([string]$File, [string[]]$Arguments)
@@ -114,6 +126,14 @@ try {
     $privateKey = Join-Path $DataDir 'update-private.pk8'
     $publicKey = Join-Path $DataDir 'update-public.bin'
     $signature = Join-Path $DataDir 'ruvnc.exe.sig'
+    $cargoTarget = @()
+    $buildOutput = Join-Path $repo 'target'
+    if ($Trial) {
+        $buildOutput = Join-Path $repo 'target\trial-build'
+        New-Item -ItemType Directory -Force -Path $buildOutput | Out-Null
+        $signature = Join-Path $buildOutput 'ruvnc.exe.sig'
+        $cargoTarget = @('--target-dir', $buildOutput)
+    }
     foreach ($file in $privateKey, $publicKey) {
         if (-not (Test-Path $file)) { throw "署名鍵がありません: $file" }
     }
@@ -127,12 +147,12 @@ try {
 
     if (-not $SkipTests) {
         Step 'cargo test --locked'
-        Invoke-Checked cargo @('test', '--locked')
+        Invoke-Checked cargo (@('test', '--locked') + $cargoTarget)
     }
 
     Step 'cargo build --release --locked'
-    Invoke-Checked cargo @('build', '--release', '--locked')
-    $exe = Join-Path $repo 'target\release\ruvnc.exe'
+    Invoke-Checked cargo (@('build', '--release', '--locked') + $cargoTarget)
+    $exe = Join-Path $buildOutput 'release\ruvnc.exe'
 
     $reported = (& $exe --version | Out-String).Trim()
     if ($reported -ne "ruVNC $version") {
@@ -143,6 +163,30 @@ try {
     Step '更新署名'
     Invoke-Checked $exe @('update-sign', $privateKey, $signature)
     Invoke-Checked $exe @('update-verify', $publicKey, $signature)
+
+    if ($Trial) {
+        # Check both targets before publishing either role, so a running trial viewer
+        # cannot leave one role on the new build and the other on the previous build.
+        foreach ($role in 'server', 'client') {
+            $trialExe = Join-Path (Join-Path $trialRoot $role) 'ruvnc.exe'
+            $sessions = @(Get-RunningRelease $trialExe)
+            foreach ($session in $sessions) { $session.Process.Dispose() }
+            if ($sessions.Count -gt 0) { throw "試験版を終了してから配布してください: $trialExe" }
+        }
+        foreach ($role in 'server', 'client') {
+            $folder = Join-Path $trialRoot $role
+            New-Item -ItemType Directory -Force -Path $folder | Out-Null
+            $trialExe = Join-Path $folder 'ruvnc.exe'
+            $trialSignature = Join-Path $folder 'ruvnc.exe.sig'
+            $trialPublicKey = Join-Path $folder 'update-public.bin'
+            Copy-Item -LiteralPath $exe -Destination $trialExe -Force
+            Copy-Item -LiteralPath $signature -Destination $trialSignature -Force
+            Copy-Item -LiteralPath $publicKey -Destination $trialPublicKey -Force
+            Invoke-Checked $trialExe @('update-verify', $trialPublicKey, $trialSignature)
+            Write-Host "試験版: $folder"
+        }
+        return
+    }
 
     Step "配布: $Destination"
     New-Item -ItemType Directory -Force -Path $Destination | Out-Null

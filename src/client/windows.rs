@@ -64,6 +64,7 @@ pub(super) fn window(
     use ruvnc::platform::windows::{
         cursor::RemoteCursor,
         enable_per_monitor_dpi,
+        video::Presenter,
         viewer::{
             Command, Controls, enable_smooth_scaling, fit_to_work_area, set_application_icon,
             sync_framebuffer_viewport,
@@ -71,8 +72,15 @@ pub(super) fn window(
     };
     use std::sync::Arc;
     use std::time::Instant;
+    use windows::Win32::{
+        Foundation::{HWND, RECT},
+        UI::WindowsAndMessaging::GetClientRect,
+    };
 
     let mut current = Frame::snapshot(&client, pixels, 0);
+    // minifb retains a raw pointer for WM_PAINT. Keep its last software buffer alive
+    // while Direct3D presents and until minifb has accepted the replacement.
+    let mut gdi_buffer = current.pixels.clone();
     enable_per_monitor_dpi();
     // Open a provisional window so the monitor and menu can be measured.
     let mut window = Window::new(
@@ -104,7 +112,7 @@ pub(super) fn window(
     window.set_target_fps(60);
     sync_framebuffer_viewport(&window);
     window.update_with_buffer(
-        &current.pixels,
+        &gdi_buffer,
         usize::from(current.width),
         usize::from(current.height),
     )?;
@@ -122,7 +130,10 @@ pub(super) fn window(
     let mut speed = 0.0;
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let (mut start, mut presented, mut last_sequence) = (Instant::now(), 0_u64, 0_u64);
+        let mut stats_bytes = traffic.bytes().1;
         let mut last_viewport = None;
+        let mut presenter = None::<Presenter>;
+        let mut gpu_failed = false;
         // 「再表示」の後は、新しいフレームが来なくても今の画面を描き直す。
         let mut repaint = false;
         while window.is_open() {
@@ -142,14 +153,83 @@ pub(super) fn window(
                 cursor.show(image.cursor.clone())?;
             }
             let frame = next.as_ref().unwrap_or(&current);
+            controls.set_gpu_paint(frame.video.is_some());
             let viewport = controls.update_viewport(&frame.pixels)?;
             sync_framebuffer_viewport(&window);
-            if next.is_some() || viewport != last_viewport || std::mem::take(&mut repaint) {
+            let draw = next.is_some()
+                || viewport != last_viewport
+                || std::mem::take(&mut repaint)
+                || controls.take_paint_request();
+            if let Some(video) = &frame.video {
+                window.update();
+                let hwnd = HWND(window.get_window_handle());
+                let mut client_area = RECT::default();
+                unsafe { GetClientRect(hwnd, &mut client_area) }.map_err(io::Error::other)?;
+                if !gpu_failed && client_area.right > 0 && client_area.bottom > 0 && draw {
+                    let size = (client_area.right as u32, client_area.bottom as u32);
+                    let [width, height] = [i32::from(frame.width), i32::from(frame.height)];
+                    let (source, destination) = viewport.map_or_else(
+                        || {
+                            let scale = (client_area.right as f64 / width as f64)
+                                .min(client_area.bottom as f64 / height as f64);
+                            let visible = [
+                                (width as f64 * scale) as i32,
+                                (height as f64 * scale) as i32,
+                            ];
+                            let [left, top] = [
+                                (client_area.right - visible[0]) / 2,
+                                (client_area.bottom - visible[1]) / 2,
+                            ];
+                            (
+                                RECT {
+                                    left: 0,
+                                    top: 0,
+                                    right: width,
+                                    bottom: height,
+                                },
+                                RECT {
+                                    left,
+                                    top,
+                                    right: left + visible[0],
+                                    bottom: top + visible[1],
+                                },
+                            )
+                        },
+                        |viewport| viewport.video_rectangles(),
+                    );
+                    let drawn = (|| {
+                        if presenter.is_none() {
+                            presenter = Some(Presenter::new(hwnd, video, size.0, size.1)?);
+                        }
+                        presenter
+                            .as_mut()
+                            .unwrap()
+                            .draw(video, size, source, destination)
+                    })();
+                    match drawn {
+                        Ok(()) => {
+                            last_viewport = viewport;
+                            presented += 1;
+                            sample_draws += 1;
+                        }
+                        Err(error) => {
+                            ruvnc::log_error!("GPU video display fallback: {error}");
+                            presenter = None;
+                            gpu_failed = true;
+                            frames.request_gpu_fallback();
+                            remote.request_full_update(frame.width, frame.height)?;
+                        }
+                    }
+                }
+            } else if draw {
+                presenter = None;
+                let previous_buffer = std::mem::replace(&mut gdi_buffer, frame.pixels.clone());
                 window.update_with_buffer(
-                    &frame.pixels,
+                    &gdi_buffer,
                     usize::from(frame.width),
                     usize::from(frame.height),
                 )?;
+                drop(previous_buffer);
                 last_viewport = viewport;
                 presented += 1;
                 sample_draws += 1;
@@ -273,12 +353,15 @@ pub(super) fn window(
             }
             if stats && start.elapsed().as_secs_f64() >= 2.0 {
                 let elapsed = start.elapsed().as_secs_f64();
-                eprintln!(
-                    "RFB {:.1} updates/s, {:.1} draws/s; Raw/CopyRect/ZRLE/Tight/Cursor/Size totals: {:?}",
+                ruvnc::log_info!(
+                    "RFB {}; {:.1} updates/s, {:.1} draws/s, {:.0} kbit/s; Raw/CopyRect/ZRLE/Tight/Cursor/Size totals: {:?}",
+                    current.encoding,
                     (current.sequence - last_sequence) as f64 / elapsed,
                     presented as f64 / elapsed,
+                    received.saturating_sub(stats_bytes) as f64 * 0.008 / elapsed,
                     current.encodings,
                 );
+                stats_bytes = received;
                 (start, presented, last_sequence) = (Instant::now(), 0, current.sequence);
             }
         }

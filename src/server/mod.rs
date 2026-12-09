@@ -9,6 +9,7 @@ type AppResult = Result<(), Box<dyn std::error::Error>>;
 
 const USAGE: &str = "ruvnc server [--listen IP] [--port PORT] [--display NUMBER] [--password PASSWORD] [--view-only] [--test-pattern] [--allow-sas] [--prevent-sleep] [--uac|--no-uac] [--service | --service-uninstall]
 --prevent-sleep: keep the PC from sleeping while listening so clients can connect
+--gpu-kbps N: enable experimental GPU H.264 video with the specified target bitrate (kbit/s)
 --uac: run from an administrator console so the viewer can answer UAC prompts (--service uses this by default, like UltraVNC; --no-uac runs the worker as the signed-in user)
 TLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--enable-audio [--audio-port PORT]] [--update-key FILE] [--enable-file-transfer]
 Shares the Windows primary display via DXGI. Defaults: 127.0.0.1:5900.";
@@ -29,6 +30,7 @@ struct ServerArgs {
     audio_port: Option<u16>,
     file_transfer: bool,
     update_key: Option<PathBuf>,
+    gpu_kbps: Option<u32>,
     /// SYSTEM 権限の補助プロセス (UAC の画面も扱う) で動かす。
     uac: bool,
     /// 内部用: LocalSystem の補助プロセスが入力デスクトップに追従する。
@@ -59,6 +61,7 @@ impl ServerArgs {
             audio_port: config.audio_port,
             file_transfer: config.enable_file_transfer,
             update_key: config.update_key,
+            gpu_kbps: config.gpu_kbps,
             uac: false,
             secure_desktop: false,
             service: false,
@@ -90,6 +93,7 @@ impl ServerArgs {
                 "--no-file-transfer" => this.file_transfer = false,
                 "--audio-port" => this.audio_port = Some(value("audio port")?.parse()?),
                 "--update-key" => this.update_key = Some(value("update public key")?.into()),
+                "--gpu-kbps" => this.gpu_kbps = Some(value("GPU video bitrate")?.parse()?),
                 "--test-pattern" => this.test_pattern = true,
                 "--no-test-pattern" => this.test_pattern = false,
                 "--service" => this.service = true,
@@ -116,6 +120,16 @@ impl ServerArgs {
     }
 
     fn validate(&self) -> Result<(), &'static str> {
+        if let Some(rate) = self.gpu_kbps {
+            if !(250..=50_000).contains(&rate) {
+                return Err("--gpu-kbps must be between 250 and 50000");
+            }
+            if !self.tls.configured() || self.uac || self.secure_desktop || self.test_pattern {
+                return Err(
+                    "--gpu-kbps requires mutual TLS and a normal Windows desktop (--no-uac)",
+                );
+            }
+        }
         if self.display == Some(0) || (self.display.is_some() && self.test_pattern) {
             return Err("--display needs a positive Windows display number and a live desktop");
         }
@@ -206,6 +220,9 @@ impl ServerArgs {
         if let Some(port) = self.audio_port {
             options.extend(["--audio-port".into(), port.to_string()]);
         }
+        if let Some(rate) = self.gpu_kbps {
+            options.extend(["--gpu-kbps".into(), rate.to_string()]);
+        }
         for (flag, path) in [
             ("--tls-ca", self.tls.ca.as_deref()),
             ("--tls-cert", self.tls.cert.as_deref()),
@@ -271,13 +288,14 @@ pub fn run(args: impl Iterator<Item = String>, config: crate::config::ServerConf
         display,
         secure_desktop,
         test_pattern,
+        gpu_kbps,
         ..
     } = args;
     let desktop = ruvnc::rfb::SharedDesktop::new(move || {
         if test_pattern {
             Ok(ruvnc::rfb::test_desktop())
         } else {
-            open_desktop(view_only, allow_sas, display, secure_desktop)
+            open_desktop(view_only, allow_sas, display, secure_desktop, gpu_kbps)
         }
     });
     if args.tls.configured() {
@@ -366,15 +384,17 @@ fn open_desktop(
     allow_sas: bool,
     display: Option<u32>,
     secure_desktop: bool,
+    gpu_kbps: Option<u32>,
 ) -> io::Result<Box<dyn ruvnc::rfb::Desktop + Send>> {
     if secure_desktop {
         return Ok(Box::new(ruvnc::platform::windows::SecureCapture::open(
             view_only, allow_sas, display,
         )?));
     }
-    Ok(Box::new(
-        ruvnc::platform::windows::Capture::open_for_client(view_only, allow_sas, display)?,
-    ))
+    let mut capture =
+        ruvnc::platform::windows::Capture::open_for_client(view_only, allow_sas, display)?;
+    capture.set_video_bitrate(gpu_kbps.map(|rate| rate * 1000));
+    Ok(Box::new(capture))
 }
 
 #[cfg(test)]

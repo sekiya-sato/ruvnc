@@ -17,6 +17,19 @@ pub(super) const LAST_RECT: i32 = -224;
 // ruVNC pseudo-encoding with a fixed ASCII yy/mm/dd HH:mm payload.
 pub(super) const BUILD_TIME: i32 = 0xC072_7556_u32 as i32;
 pub(super) const BUILD_TIME_LEN: usize = 14;
+#[cfg(windows)]
+pub(super) const OPEN_H264: i32 = 50;
+// Opt-in for ruVNC's single, full-screen H.264 context and GPU-side presentation.
+#[cfg(windows)]
+pub(super) const GPU_VIDEO: i32 = 0xC072_4750_u32 as i32;
+#[cfg(windows)]
+pub(super) const GPU_REQUEST_WINDOW: i32 = 0xC072_4751_u32 as i32;
+#[cfg(windows)]
+pub(super) const GPU_REQUEST_WINDOW_ACK: u32 = 1 << 31;
+#[cfg(windows)]
+pub(super) const GPU_MAX_REQUESTS: u8 = 2;
+#[cfg(windows)]
+pub(super) const MAX_VIDEO_PAYLOAD: usize = 16 * 1024 * 1024;
 
 pub(super) struct Decoder {
     zrle: Decompress,
