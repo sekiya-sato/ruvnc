@@ -4,6 +4,8 @@ ruVNC は、サーバーとクライアントの両方を全面的に Rust で�
 
 セットアップ、JSON 設定、起動引数、ビルドの手順は [ruVNC 利用ガイド](docs/readme_detail.md)を参照してください。
 
+**注意! このruVNCは、MIT LICENSEではありません**
+
 ## 主な特徴
 
 標準 VNC に加えて、ruVNC 同士の相互 TLS 接続では次の機能を利用できます。
