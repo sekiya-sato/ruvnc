@@ -1,5 +1,6 @@
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod frames;
+mod wake;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod portable;
 #[cfg(windows)]
@@ -29,7 +30,7 @@ pub fn run(
     };
     if matches!(target_override.as_deref(), Some("-h" | "--help")) {
         println!(
-            "ruvnc client [host[:display] | host::port] [--encoding auto|raw|zrle|tight|gpu] [--quality 0-9 | --lossless] [--stats|--no-stats] [--password PASSWORD] [--view-only|--no-view-only] [--clipboard|--no-clipboard] [--snapshot FILE.ppm]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--audio [--audio-port PORT] | --no-audio] [--update-signature FILE | --update-server]"
+            "ruvnc client [host[:display] | host::port] [--encoding auto|raw|zrle|tight|gpu] [--quality 0-9 | --lossless] [--stats|--no-stats] [--password PASSWORD] [--view-only|--no-view-only] [--clipboard|--no-clipboard] [--snapshot FILE.ppm]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--audio [--audio-port PORT] | --no-audio] [--update-signature FILE | --update-server]\nWake-on-LAN: --wake MAC | --no-wake"
         );
         return Ok(());
     }
@@ -67,6 +68,8 @@ pub fn run(
     let mut audio_port = config.audio_port;
     let mut signature = config.update_signature;
     let mut update_now = false;
+    let mut wake_mac = config.wake_mac;
+    let mut wake_command = config.wake_command;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--encoding" => options.encoding = args.next().ok_or("missing encoding")?.parse()?,
@@ -96,10 +99,27 @@ pub fn run(
             "--clipboard" => clipboard = true,
             "--no-clipboard" => clipboard = false,
             "--snapshot" => snapshot = Some(args.next().ok_or("missing snapshot path")?),
+            "--wake" => wake_mac = Some(args.next().ok_or("missing MAC address")?),
+            "--no-wake" => {
+                wake_mac = None;
+                wake_command.clear();
+            }
             other => return Err(format!("unknown argument: {other}").into()),
         }
     }
     let (host, port) = target_address(&target)?;
+    let wake_wait = config.wake_wait.unwrap_or(wake::DEFAULT_WAIT);
+    if !(1..=wake::MAX_WAIT).contains(&wake_wait) {
+        return Err(format!("wake_wait must be 1–{} seconds", wake::MAX_WAIT).into());
+    }
+    let wake = wake::Wake {
+        mac: wake_mac.as_deref().map(wake::parse_mac).transpose()?,
+        broadcast: config
+            .wake_broadcast
+            .unwrap_or(std::net::Ipv4Addr::BROADCAST.into()),
+        command: wake_command,
+        wait: Duration::from_secs(wake_wait),
+    };
     if audio_port == Some(0) || (audio_port.is_some() && !audio) || (audio && snapshot.is_some()) {
         return Err("audio requires --audio, a nonzero port, and an interactive viewer".into());
     }
@@ -112,8 +132,9 @@ pub fn run(
         None => ruvnc::read_password(&target)?,
     };
     let (mut client, audio_peer, mut update_peer, transfer, tls_version) = if tls.configured() {
-        let connection =
-            ruvnc::session::connect_screen(host, port, audio_port, &tls, options, &password)?;
+        let connection = wake.connect(|| {
+            ruvnc::session::connect_screen(host, port, audio_port, &tls, options, &password)
+        })?;
         (
             connection.client,
             connection.audio,
@@ -126,7 +147,11 @@ pub fn run(
             return Err("audio and server updates require mutual TLS".into());
         }
         (
-            Client::with_options(connect_legacy(host, port)?, &password, options)?,
+            Client::with_options(
+                wake.connect(|| connect_legacy(host, port))?,
+                &password,
+                options,
+            )?,
             None,
             None,
             None,

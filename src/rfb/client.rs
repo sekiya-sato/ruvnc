@@ -42,6 +42,7 @@ impl std::str::FromStr for Encoding {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct ClientOptions {
     pub encoding: Encoding,
     pub quality: Option<u8>,

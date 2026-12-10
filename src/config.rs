@@ -63,6 +63,14 @@ pub struct ClientConfig {
     pub stats: bool,
     pub tls: TlsConfig,
     pub update_signature: Option<PathBuf>,
+    /// 接続前に Wake-on-LAN のマジックパケットを送る接続先の MAC アドレス。
+    pub wake_mac: Option<String>,
+    /// マジックパケットの宛先。省略時は 255.255.255.255。
+    pub wake_broadcast: Option<std::net::IpAddr>,
+    /// 接続前に実行するコマンド (先頭がプログラム)。SSH 転送の先の LAN で起こす場合に使う。
+    pub wake_command: Vec<String>,
+    /// 起動を待つ秒数。省略時は 90。
+    pub wake_wait: Option<u64>,
 }
 
 #[cfg(not(windows))]
