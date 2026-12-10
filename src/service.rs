@@ -42,6 +42,8 @@ const MAX_LOG: u64 = 1024 * 1024;
 const GET: u8 = 1;
 const READY: u8 = 2;
 const UPDATE: u8 = 3;
+/// Ctrl+Alt+Del の依頼。UltraVNC の `Global\SessionEventUltraCad` イベントに当たる。
+const SAS: u8 = 4;
 const MAX_CONFIG: usize = 65_536;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -324,6 +326,10 @@ pub fn install(args: Vec<String>, update_key: Option<&Path>) -> io::Result<()> {
             return Err(io::Error::other(
                 "could not protect the service configuration directory",
             ));
+        }
+        // サービスを登録する前に設定する。失敗したら登録しない。
+        if args.iter().any(|arg| arg == "--allow-sas") {
+            crate::platform::windows::allow_software_sas_for_services()?;
         }
         fs::write(directory.join(CONFIG), config)?;
         if let Some(key) = key {
@@ -632,6 +638,21 @@ fn handle(
             }
             stream.write_all(&[0])?;
         }
+        SAS => {
+            // UltraVNC と同じく、セッション 0 のサービスから SendSAS(FALSE) を呼ぶ。
+            if !crate::platform::windows::software_sas_allows_services() {
+                service_log(
+                    parent,
+                    "Ctrl+Alt+Del: SoftwareSASGeneration does not allow services; re-register with --allow-sas",
+                );
+            }
+            let result = crate::platform::windows::send_sas_as_service();
+            match &result {
+                Ok(()) => service_log(parent, "Ctrl+Alt+Del: SendSAS requested"),
+                Err(error) => service_log(parent, &format!("Ctrl+Alt+Del: {error}")),
+            }
+            stream.write_all(&[u8::from(result.is_err())])?;
+        }
         UPDATE => {
             let result = policy
                 .ok_or_else(|| io::Error::other("service updates are disabled"))
@@ -692,6 +713,26 @@ pub(crate) fn mark_ready() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// サービスのワーカーとして動いているか。
+pub(crate) fn has_link() -> bool {
+    LINK.get().is_some()
+}
+
+/// サービスに Ctrl+Alt+Del (SAS) を依頼する。サービスのワーカーでなければ `None`。
+pub(crate) fn request_sas() -> Option<io::Result<()>> {
+    let link = LINK.get()?;
+    Some((|| {
+        let mut stream = link.connect(SAS)?;
+        let mut status = [0];
+        stream.read_exact(&mut status)?;
+        if status == [0] {
+            Ok(())
+        } else {
+            Err(io::Error::other("the service could not send Ctrl+Alt+Del"))
+        }
+    })())
 }
 
 pub(crate) fn submit_update(

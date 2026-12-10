@@ -12,7 +12,10 @@ pub mod viewer;
 pub use capture::Capture;
 pub use clipboard::{ClipboardHub, clipboard_hub};
 pub use file_dialog::Transfer;
-pub use input::keep_system_awake;
+pub use input::{
+    allow_software_sas_for_services, keep_system_awake, send_sas_as_service,
+    software_sas_allows_services,
+};
 pub use password::{confirm, prompt_password, show_error};
 pub use secure::SecureCapture;
 

@@ -283,6 +283,24 @@ PC がスリープに入るとネットワークも止まるため、クライ�
 
 Windows サービスとして登録したサーバーは、既定で SYSTEM 権限のワーカーが待ち受けるため、モダンスタンバイの PC ではこのオプションがなくても待機中に接続できます (UltraVNC と同じ)。モニターが消えているだけなら、どの起動方法でも接続できます。接続時にモニターを点灯させ、画面を取り込めるようになるまで最大 8 秒待ちます。すでにスリープしている PC には、このオプションを付けても接続できません。
 
+### Ctrl+Alt+Del を送る (`--allow-sas`)
+
+クライアントの「Ct+Al+Del」ボタンは、UltraVNC と同じキー列 (Ctrl、Alt、Delete) を送ります。サーバーは UltraVNC と同じく、起動方法に応じて次のように処理します。
+
+| サーバーの起動方法 | 処理 |
+| --- | --- |
+| `--service --allow-sas` で登録したサービス | ワーカーがサービスに依頼し、サービスが Windows の `SendSAS` を呼びます。ロック画面やサインイン画面を開けます。 |
+| `--uac --allow-sas` の管理者コンソール | SYSTEM 権限の補助プロセスが `SendSAS` を呼びます。 |
+| 上記以外 (`--allow-sas` なし、利用者として単独起動) | 代わりにタスク マネージャーを開きます。SYSTEM 権限のワーカーでは、権限が上がるため何もしません。 |
+
+`--allow-sas` 付きで登録すると、Windows のポリシー `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System` の `SoftwareSASGeneration` にサービスを許可する値 (1) を加えます (UltraVNC の `-softwarecad` と同じ設定)。登録を削除しても、この値は元に戻しません。既存のサービスで使うには、`--service-uninstall` で削除してから登録し直します。
+
+```powershell
+.\ruvnc.exe server --service --allow-sas
+```
+
+JSON では `"allow_sas": true` を指定します。署名済み UIAccess で配備したサーバーは、従来どおり自分で `SendSAS` を呼びます。
+
 ## TLS 証明書の期限確認と更新
 
 ### 有効期限を確認する

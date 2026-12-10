@@ -6,7 +6,10 @@ use std::{
 
 use windows::Win32::{
     Foundation::{CloseHandle, FreeLibrary, HANDLE, RECT},
-    Security::{GetTokenInformation, TOKEN_QUERY, TokenUIAccess},
+    Security::{
+        GetTokenInformation, IsWellKnownSid, TOKEN_QUERY, TOKEN_USER, TokenUIAccess, TokenUser,
+        WinLocalSystemSid,
+    },
     System::{
         LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
         Power::{
@@ -32,6 +35,7 @@ pub(super) const CONTROL: u32 = 0xffe3;
 pub(super) const ALT: u32 = 0xffe9;
 pub(super) const WIN: u32 = 0xffeb;
 pub(super) const DELETE: u32 = 0xffff;
+const KP_DELETE: u32 = 0xff9f;
 pub(super) const TAB: u32 = 0xff09;
 pub(super) const ESCAPE: u32 = 0xff1b;
 
@@ -95,25 +99,58 @@ pub fn keep_system_awake() {
     }
 }
 
+/// Ctrl+Alt+Del を受けたときの処理先。UltraVNC の `vncKeymap::keyEvent` と同じ分け方をする。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SasRoute {
+    /// サービスのワーカー: 名前付きイベントの代わりにサービスとのリンクで依頼し、
+    /// セッション 0 のサービスが `SendSAS(FALSE)` を呼ぶ。
+    Service,
+    /// LocalSystem の補助プロセス (`--uac` の一時サービス): 自分で `SendSAS(FALSE)` を呼ぶ。
+    System,
+    /// 署名済み UIAccess 配備: `SendSAS(TRUE)`。
+    UiAccess,
+    /// 利用者として単独で動くサーバー: UltraVNC と同じくタスク マネージャーを開く。
+    TaskManager,
+    /// 何もしない (SYSTEM でタスク マネージャーを開くと権限が上がるため)。
+    Unavailable,
+}
+
+fn choose_sas_route(allow_sas: bool, service: bool, system: bool, ui_access: bool) -> SasRoute {
+    match (allow_sas, service, system, ui_access) {
+        (true, true, _, _) => SasRoute::Service,
+        (true, false, true, _) => SasRoute::System,
+        (true, false, false, true) => SasRoute::UiAccess,
+        (_, _, true, _) => SasRoute::Unavailable,
+        _ => SasRoute::TaskManager,
+    }
+}
+
 pub(super) struct Injector {
     bounds: RECT,
     keys: Vec<(u32, Key, bool)>,
     buttons: u8,
-    allow_sas: bool,
+    sas: SasRoute,
 }
 
 impl Injector {
     pub fn new(bounds: RECT, allow_sas: bool) -> io::Result<Self> {
-        if allow_sas && !has_ui_access()? {
-            return Err(io::Error::other(
-                "Ctrl+Alt+Del requires a signed UIAccess installation",
-            ));
+        let system = is_local_system().unwrap_or(false);
+        let sas = choose_sas_route(
+            allow_sas,
+            crate::service::has_link(),
+            system,
+            allow_sas && !system && has_ui_access().unwrap_or(false),
+        );
+        if allow_sas && sas == SasRoute::TaskManager {
+            crate::log_error!(
+                "Ctrl+Alt+Del: SAS needs the ruVNC service or a UIAccess installation; opening Task Manager instead"
+            );
         }
         Ok(Self {
             bounds,
             keys: Vec::new(),
             buttons: 0,
-            allow_sas,
+            sas,
         })
     }
 
@@ -138,7 +175,7 @@ impl Injector {
             }
             return Ok(());
         }
-        if keysym == DELETE
+        if matches!(keysym, DELETE | KP_DELETE)
             && self
                 .keys
                 .iter()
@@ -148,12 +185,8 @@ impl Injector {
                 .iter()
                 .any(|(symbol, _, _)| matches!(*symbol, ALT | 0xffea))
         {
-            if self.allow_sas {
-                if let Err(error) = send_sas() {
-                    crate::log_error!("Ctrl+Alt+Del: {error}");
-                }
-            } else {
-                crate::log_error!("Ctrl+Alt+Del requires a server with Windows SAS support");
+            if let Err(error) = secure_attention(self.sas) {
+                crate::log_error!("Ctrl+Alt+Del: {error}");
             }
             return Ok(());
         }
@@ -531,18 +564,149 @@ fn has_ui_access() -> io::Result<bool> {
     Ok(enabled != 0)
 }
 
-fn send_sas() -> io::Result<()> {
-    // Windows enforces its configured software SAS policy.
+/// プロセスが LocalSystem で動いているか。
+pub(crate) fn is_local_system() -> io::Result<bool> {
+    let mut token = HANDLE::default();
+    let mut buffer = [0_u64; 16];
+    let mut length = 0;
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).map_err(io::Error::other)?;
+        let status = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buffer.as_mut_ptr().cast()),
+            size_of_val(&buffer) as u32,
+            &mut length,
+        );
+        let _ = CloseHandle(token);
+        status.map_err(io::Error::other)?;
+        let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+        Ok(IsWellKnownSid(user.User.Sid, WinLocalSystemSid).as_bool())
+    }
+}
+
+fn secure_attention(route: SasRoute) -> io::Result<()> {
+    match route {
+        SasRoute::Service => crate::service::request_sas()
+            .unwrap_or_else(|| Err(io::Error::other("the service link is unavailable"))),
+        SasRoute::System => send_sas(false),
+        SasRoute::UiAccess => send_sas(true),
+        SasRoute::TaskManager => open_task_manager(),
+        SasRoute::Unavailable => Err(io::Error::other(
+            "SAS is disabled; register the service with --allow-sas",
+        )),
+    }
+}
+
+/// UltraVNC が利用者として動くときの代わりの処理 (`WinExec("taskmgr.exe")`)。
+/// 自動昇格に対応するため `ShellExecuteW` で開く。
+fn open_task_manager() -> io::Result<()> {
+    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("taskmgr.exe"),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize <= 32 {
+        return Err(io::Error::other(format!(
+            "could not open Task Manager ({})",
+            result.0 as isize
+        )));
+    }
+    Ok(())
+}
+
+const SAS_POLICY_KEY: windows::core::PCWSTR =
+    w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System");
+const SAS_POLICY_VALUE: windows::core::PCWSTR = w!("SoftwareSASGeneration");
+/// `SoftwareSASGeneration` のうち、サービスからの SAS を許すビット。
+const SAS_POLICY_SERVICES: u32 = 1;
+
+fn software_sas_policy() -> Option<u32> {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+    let mut value = 0_u32;
+    let mut size = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            SAS_POLICY_KEY,
+            SAS_POLICY_VALUE,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&mut size),
+        )
+    };
+    status.is_ok().then_some(value)
+}
+
+/// Windows のポリシーがサービスからの SAS を許しているか。
+pub fn software_sas_allows_services() -> bool {
+    software_sas_policy().is_some_and(|value| value & SAS_POLICY_SERVICES != 0)
+}
+
+/// `SoftwareSASGeneration` にサービスのビットを加える。UltraVNC の
+/// `vncCad::Enable_softwareCAD` と同じ設定で、`--allow-sas` 付きの登録時だけ管理者権限で呼ぶ。
+pub fn allow_software_sas_for_services() -> io::Result<()> {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, REG_DWORD, RegSetKeyValueW};
+    let current = software_sas_policy().unwrap_or(0);
+    if current & SAS_POLICY_SERVICES != 0 {
+        return Ok(());
+    }
+    let value = current | SAS_POLICY_SERVICES;
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_LOCAL_MACHINE,
+            SAS_POLICY_KEY,
+            SAS_POLICY_VALUE,
+            REG_DWORD.0,
+            Some((&raw const value).cast()),
+            size_of::<u32>() as u32,
+        )
+    }
+    .ok()
+    .map_err(io::Error::other)
+}
+
+/// サービス (セッション 0 の LocalSystem) から SAS を送る。
+pub fn send_sas_as_service() -> io::Result<()> {
+    send_sas(false)
+}
+
+/// `SendSAS` を呼ぶ。`as_user` はサービスなら `false`、UIAccess のアプリなら `true`。
+/// Windows のソフトウェア SAS ポリシー (`SoftwareSASGeneration`) が許すときだけ効く。
+pub(crate) fn send_sas(as_user: bool) -> io::Result<()> {
     unsafe {
         let module = LoadLibraryExW(w!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
             .map_err(io::Error::other)?;
         let address = GetProcAddress(module, s!("SendSAS"));
         if let Some(address) = address {
             let signal: unsafe extern "system" fn(BOOL) = std::mem::transmute(address);
-            signal(BOOL(1));
+            signal(BOOL::from(as_user));
         }
         let _ = FreeLibrary(module);
         address.ok_or_else(|| io::Error::other("Windows SendSAS is unavailable"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SasRoute, choose_sas_route};
+
+    #[test]
+    fn sas_route_follows_ultravnc() {
+        assert_eq!(choose_sas_route(true, true, false, false), SasRoute::Service);
+        assert_eq!(choose_sas_route(true, true, true, false), SasRoute::Service);
+        assert_eq!(choose_sas_route(true, false, true, false), SasRoute::System);
+        assert_eq!(choose_sas_route(true, false, false, true), SasRoute::UiAccess);
+        assert_eq!(choose_sas_route(true, false, false, false), SasRoute::TaskManager);
+        assert_eq!(choose_sas_route(false, true, false, true), SasRoute::TaskManager);
+        assert_eq!(choose_sas_route(false, false, true, false), SasRoute::Unavailable);
+    }
 }

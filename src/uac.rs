@@ -98,6 +98,10 @@ pub fn run_console(arguments: Vec<String>) -> io::Result<()> {
         return Err(io::Error::other("invalid server arguments"));
     }
 
+    if arguments.iter().any(|arg| arg == "--allow-sas") {
+        crate::platform::windows::allow_software_sas_for_services()?;
+    }
+
     // 前回の残りを片付け、管理者だけが書き込める場所へ実行ファイルを置く。
     remove_service()?;
     let directory = install_dir();
