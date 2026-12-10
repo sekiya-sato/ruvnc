@@ -1,7 +1,10 @@
 #[cfg(windows)]
 mod media;
+mod metadata;
 #[cfg(windows)]
 mod windows;
+
+use metadata::Metadata;
 #[cfg(windows)]
 pub use media::{MediaControls, run_user_worker as run_media_worker};
 
@@ -50,25 +53,72 @@ impl Drop for Stop {
     }
 }
 
+/// Frame tags of `ruvnc-audio/3`; older protocols send audio packets only.
+const AUDIO_FRAME: u8 = 0;
+const METADATA_FRAME: u8 = 1;
+
 async fn send_packet(
     stream: &mut (impl AsyncWriteExt + Unpin),
     packet: &Packet,
     state: Option<[u8; 2]>,
+    tagged: bool,
 ) -> io::Result<()> {
-    let mut header = [0u8; 14];
-    header[..2].copy_from_slice(&(packet.bytes.len() as u16).to_be_bytes());
-    header[2..6].copy_from_slice(&packet.seq.to_be_bytes());
-    header[6..].copy_from_slice(&packet.capture_us.to_be_bytes());
-    if let Some(state) = state {
-        let mut extended = [0; 16];
-        extended[..2].copy_from_slice(&state);
-        extended[2..].copy_from_slice(&header);
-        stream.write_all(&extended).await?;
-    } else {
-        stream.write_all(&header).await?;
+    let mut prefix = Vec::with_capacity(17);
+    if tagged {
+        prefix.push(AUDIO_FRAME);
     }
+    if let Some(state) = state {
+        prefix.extend_from_slice(&state);
+    }
+    prefix.extend_from_slice(&(packet.bytes.len() as u16).to_be_bytes());
+    prefix.extend_from_slice(&packet.seq.to_be_bytes());
+    prefix.extend_from_slice(&packet.capture_us.to_be_bytes());
+    stream.write_all(&prefix).await?;
     stream.write_all(&packet.bytes).await?;
     stream.flush().await
+}
+
+async fn send_metadata(
+    stream: &mut (impl AsyncWriteExt + Unpin),
+    metadata: &Metadata,
+) -> io::Result<()> {
+    stream.write_u8(METADATA_FRAME).await?;
+    stream.write_all(&metadata.encode()).await?;
+    stream.flush().await
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+enum Frame {
+    Audio(Packet, [u8; 2]),
+    Metadata(Metadata),
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+async fn receive_frame(
+    stream: &mut (impl AsyncReadExt + Unpin),
+    controls: bool,
+    tagged: bool,
+) -> io::Result<Frame> {
+    if tagged {
+        match stream.read_u8().await? {
+            AUDIO_FRAME => (),
+            METADATA_FRAME => {
+                let mut prefix = [0; 4];
+                stream.read_exact(&mut prefix).await?;
+                let mut body = vec![0; Metadata::body_len(prefix)?];
+                stream.read_exact(&mut body).await?;
+                return Metadata::decode(&body).map(Frame::Metadata);
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid audio frame",
+                ));
+            }
+        }
+    }
+    let (packet, state) = receive_packet(stream, controls).await?;
+    Ok(Frame::Audio(packet, state))
 }
 
 async fn receive_packet(
@@ -104,6 +154,7 @@ pub(crate) async fn transmit(
     stream: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin),
     mut closed: watch::Receiver<bool>,
     controls: bool,
+    metadata: bool,
     controls_as_user: bool,
 ) -> io::Result<()> {
     let stop = Stop(Arc::new(AtomicBool::new(false)));
@@ -147,10 +198,15 @@ pub(crate) async fn transmit(
         .flatten();
     #[cfg(not(windows))]
     let _ = (controls, controls_as_user);
+    #[cfg(windows)]
+    let mut track = media
+        .as_ref()
+        .filter(|_| metadata)
+        .map(|(_, _, track)| track.clone());
     let (mut reader, mut writer) = tokio::io::split(stream);
     let commands = async {
         #[cfg(windows)]
-        if let Some((commands, _)) = &media {
+        if let Some((commands, _, _)) = &media {
             loop {
                 let byte = reader.read_u8().await?;
                 if let Some(command) = media::Command::from_wire(byte) {
@@ -164,14 +220,22 @@ pub(crate) async fn transmit(
     let packets = async {
         while let Some(packet) = receiver.recv().await {
             #[cfg(windows)]
+            if let Some(track) = &mut track
+                && track.has_changed().unwrap_or(false)
+            {
+                let current = track.borrow_and_update().clone();
+                tokio::time::timeout(TIMEOUT, send_metadata(&mut writer, &current)).await??;
+            }
+            #[cfg(windows)]
             let state = controls.then(|| {
                 media
                     .as_ref()
-                    .map_or(media::CLOSED, |(_, state)| *state.borrow())
+                    .map_or(media::CLOSED, |(_, state, _)| *state.borrow())
             });
             #[cfg(not(windows))]
             let state = None;
-            tokio::time::timeout(TIMEOUT, send_packet(&mut writer, &packet, state)).await??;
+            tokio::time::timeout(TIMEOUT, send_packet(&mut writer, &packet, state, metadata))
+                .await??;
         }
         Ok(())
     };
@@ -242,7 +306,7 @@ async fn receive(
     controls: bool,
     #[cfg(windows)] media_state: &watch::Sender<Option<media::RemoteSession>>,
 ) -> io::Result<()> {
-    let (mut stream, controls) = peer.connect(cfg!(windows) && controls).await?;
+    let (mut stream, controls, tagged) = peer.connect(cfg!(windows) && controls).await?;
     tokio::time::timeout(TIMEOUT, async {
         stream.write_all(&peer.ticket).await?;
         stream.flush().await?;
@@ -294,16 +358,30 @@ async fn receive(
         let mut expected = None::<u32>;
         let mut losses = Losses::default();
         let mut last_state = media::CLOSED;
+        let mut track = Arc::new(Metadata::default());
         loop {
-            let (next, state) = tokio::select! {
+            let frame = tokio::select! {
                 result = &mut send_controls, if controls => return result,
                 result = &mut finished => return result.map_err(io::Error::other)?,
-                packet = tokio::time::timeout(TIMEOUT, receive_packet(&mut reader, controls)) => packet??,
+                frame = tokio::time::timeout(TIMEOUT, receive_frame(&mut reader, controls, tagged)) => frame??,
+            };
+            let (next, state) = match frame {
+                Frame::Audio(packet, state) => (packet, state),
+                Frame::Metadata(metadata) => {
+                    track = Arc::new(metadata);
+                    media_state.send_replace(Some(media::RemoteSession {
+                        state: last_state,
+                        commands: commands.clone(),
+                        track: track.clone(),
+                    }));
+                    continue;
+                }
             };
             if state != last_state {
                 media_state.send_replace(Some(media::RemoteSession {
                     state,
                     commands: commands.clone(),
+                    track: track.clone(),
                 }));
                 last_state = state;
             }
@@ -325,7 +403,7 @@ async fn receive(
     }
     #[cfg(not(windows))]
     {
-        let _ = controls;
+        let _ = (controls, tagged);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "WASAPI requires Windows",
@@ -484,7 +562,7 @@ mod tests {
         };
         let legacy = [0, 2, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 9, 0xa1, 0xb2];
         for state in [None, Some([3, 0b11010])] {
-            send_packet(&mut writer, &packet, state).await?;
+            send_packet(&mut writer, &packet, state, false).await?;
             if let Some(expected) = state {
                 let mut prefix = [0; 2];
                 reader.read_exact(&mut prefix).await?;
@@ -493,13 +571,46 @@ mod tests {
             let mut bytes = [0; 16];
             reader.read_exact(&mut bytes).await?;
             assert_eq!(bytes, legacy);
-            send_packet(&mut writer, &packet, state).await?;
+            send_packet(&mut writer, &packet, state, false).await?;
             let (received, received_state) = receive_packet(&mut reader, state.is_some()).await?;
             assert_eq!(received_state, state.unwrap_or_default());
             assert_eq!(received.seq, packet.seq);
             assert_eq!(received.capture_us, packet.capture_us);
             assert_eq!(received.bytes, packet.bytes);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tagged_frames_carry_track_information_between_packets() -> io::Result<()> {
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        let packet = Packet {
+            seq: 7,
+            capture_us: 9,
+            bytes: vec![0xa1, 0xb2],
+        };
+        let track = Metadata::new("曲名", "歌手", vec![1, 2, 3]);
+        let sender = async {
+            send_packet(&mut writer, &packet, Some([3, 1]), true).await?;
+            send_metadata(&mut writer, &track).await?;
+            send_packet(&mut writer, &packet, Some([4, 2]), true).await?;
+            writer.write_u8(9).await
+        };
+        let receiver = async {
+            let mut frames = Vec::new();
+            for _ in 0..3 {
+                frames.push(receive_frame(&mut reader, true, true).await?);
+            }
+            let invalid = receive_frame(&mut reader, true, true).await;
+            Ok::<_, io::Error>((frames, invalid))
+        };
+        let (sent, received) = tokio::join!(sender, receiver);
+        sent?;
+        let (frames, invalid) = received?;
+        assert!(matches!(&frames[0], Frame::Audio(p, [3, 1]) if p.bytes == packet.bytes));
+        assert!(matches!(&frames[1], Frame::Metadata(m) if *m == track));
+        assert!(matches!(&frames[2], Frame::Audio(p, [4, 2]) if p.seq == 7));
+        assert_eq!(invalid.err().map(|e| e.kind()), Some(io::ErrorKind::InvalidData));
         Ok(())
     }
 

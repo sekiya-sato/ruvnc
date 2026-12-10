@@ -29,6 +29,8 @@ const RFB_V2_ALPN: &[u8] = b"ruvnc-rfb/2";
 pub(crate) const FILE_ALPN: &[u8] = b"ruvnc-file/1";
 const AUDIO_ALPN: &[u8] = b"ruvnc-audio/1";
 const AUDIO_CONTROL_ALPN: &[u8] = b"ruvnc-audio/2";
+/// `ruvnc-audio/2` with each frame tagged, so track information can travel between packets.
+const AUDIO_METADATA_ALPN: &[u8] = b"ruvnc-audio/3";
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(6);
 const EMPTY_TICKET: [u8; 32] = [0; 32];
 /// Buffer for the screen direction of the TLS tunnel (server to viewer). tokio's default
@@ -229,18 +231,20 @@ impl AudioPeer {
     pub(crate) async fn connect(
         &self,
         controls: bool,
-    ) -> io::Result<(TlsStream<tokio::net::TcpStream>, bool)> {
+    ) -> io::Result<(TlsStream<tokio::net::TcpStream>, bool, bool)> {
         let endpoint = &self.endpoint;
         let mut config = endpoint.config.clone();
         if controls {
-            Arc::make_mut(&mut config)
-                .alpn_protocols
-                .insert(0, AUDIO_CONTROL_ALPN.to_vec());
+            Arc::make_mut(&mut config).alpn_protocols.splice(
+                0..0,
+                [AUDIO_METADATA_ALPN.to_vec(), AUDIO_CONTROL_ALPN.to_vec()],
+            );
         }
         let stream = connect_tls(&endpoint.host, endpoint.port, config).await?;
         match stream.get_ref().1.alpn_protocol() {
-            Some(AUDIO_CONTROL_ALPN) if controls => Ok((stream, true)),
-            Some(AUDIO_ALPN) => Ok((stream, false)),
+            Some(AUDIO_METADATA_ALPN) if controls => Ok((stream, true, true)),
+            Some(AUDIO_CONTROL_ALPN) if controls => Ok((stream, true, false)),
+            Some(AUDIO_ALPN) => Ok((stream, false, false)),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unexpected audio protocol",

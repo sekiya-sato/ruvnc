@@ -75,7 +75,10 @@ pub fn serve(
     main_config.alpn_protocols = vec![RFB_V2_ALPN.to_vec(), RFB_ALPN.to_vec()];
     let mut audio_protocols = vec![AUDIO_ALPN.to_vec()];
     if cfg!(windows) && options.audio_controls {
-        audio_protocols.insert(0, AUDIO_CONTROL_ALPN.to_vec());
+        audio_protocols.splice(
+            0..0,
+            [AUDIO_METADATA_ALPN.to_vec(), AUDIO_CONTROL_ALPN.to_vec()],
+        );
     }
     if options.file_transfer {
         main_config.alpn_protocols.push(FILE_ALPN.to_vec());
@@ -162,7 +165,7 @@ where
         *channel = match alpn {
             Some(RFB_ALPN | RFB_V2_ALPN) => "screen",
             Some(FILE_ALPN) => "file transfer",
-            Some(AUDIO_ALPN | AUDIO_CONTROL_ALPN) => "audio",
+            Some(AUDIO_ALPN | AUDIO_CONTROL_ALPN | AUDIO_METADATA_ALPN) => "audio",
             Some(UPDATE_ALPN) => "update",
             _ => "TLS",
         };
@@ -200,8 +203,10 @@ where
                     outcome = self.serve_files(&mut tls) => outcome,
                 }
             }
-            Some(AUDIO_ALPN | AUDIO_CONTROL_ALPN) if self.audio => {
-                let controls = tls.get_ref().1.alpn_protocol() == Some(AUDIO_CONTROL_ALPN);
+            Some(AUDIO_ALPN | AUDIO_CONTROL_ALPN | AUDIO_METADATA_ALPN) if self.audio => {
+                let protocol = tls.get_ref().1.alpn_protocol();
+                let metadata = protocol == Some(AUDIO_METADATA_ALPN);
+                let controls = metadata || protocol == Some(AUDIO_CONTROL_ALPN);
                 let ticket = read_ticket(&mut tls).await?;
                 let active = self.authorized(&cert, &ticket, |a| &a.audio_ticket);
                 if let Some(active) = active
@@ -212,6 +217,7 @@ where
                         &mut tls,
                         active.close.subscribe(),
                         controls,
+                        metadata,
                         self.audio_controls_as_user,
                     )
                     .await;

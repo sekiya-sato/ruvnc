@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::metadata::{MAX_THUMBNAIL, Metadata};
 use tokio::sync::{mpsc, watch};
 use windows::{
     Foundation::TypedEventHandler,
@@ -20,6 +21,10 @@ use windows::{
         MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
         SystemMediaTransportControlsButton as Button,
         SystemMediaTransportControlsButtonPressedEventArgs,
+    },
+    Storage::Streams::{
+        DataReader, DataWriter, IRandomAccessStreamReference, InMemoryRandomAccessStream,
+        RandomAccessStreamReference,
     },
     Win32::{
         Foundation::HWND,
@@ -66,25 +71,65 @@ impl Command {
     }
 }
 
+/// What the media session loop reports: playback state, or new track information.
+enum Update {
+    State(State),
+    Track(Arc<Metadata>),
+}
+
+struct Publisher {
+    state: watch::Sender<State>,
+    track: watch::Sender<Arc<Metadata>>,
+}
+
+impl Publisher {
+    fn apply(&self, update: Update) {
+        match update {
+            Update::State(state) => {
+                self.state.send_replace(state);
+            }
+            Update::Track(track) => {
+                self.track.send_replace(track);
+            }
+        }
+    }
+
+    fn clear(&self) {
+        self.state.send_replace(CLOSED);
+        self.track.send_if_modified(|track| {
+            let changed = **track != Metadata::default();
+            if changed {
+                *track = Arc::default();
+            }
+            changed
+        });
+    }
+}
+
 /// Polls the current Windows media session and applies remote commands.
 ///
 /// The session manager is per user: a SYSTEM worker (`--uac`, the service default) sees no
 /// sessions, so `as_user` delegates the polling to `ruvnc media-worker` running as the
 /// signed-in user. Audio capture stays in this process either way.
-pub(super) fn server(
-    stop: Arc<AtomicBool>,
-    as_user: bool,
-) -> io::Result<(SyncSender<Command>, watch::Receiver<State>)> {
+pub(super) type Server = (
+    SyncSender<Command>,
+    watch::Receiver<State>,
+    watch::Receiver<Arc<Metadata>>,
+);
+
+pub(super) fn server(stop: Arc<AtomicBool>, as_user: bool) -> io::Result<Server> {
     let (commands, pending) = sync_channel::<Command>(8);
     let (state, published) = watch::channel(CLOSED);
+    let (track, tracks) = watch::channel(Arc::default());
+    let publisher = Publisher { state, track };
     std::thread::Builder::new()
         .name("ruvnc-media-control".into())
         .spawn(move || {
             let result = if as_user {
-                relay(&stop, &pending, &state)
+                relay(&stop, &pending, &publisher)
             } else {
-                control(&stop, &pending, |current| {
-                    state.send_replace(current);
+                control(&stop, &pending, |update| {
+                    publisher.apply(update);
                     Ok(())
                 })
             };
@@ -92,7 +137,48 @@ pub(super) fn server(
                 crate::log_error!("Remote media controls: {error}");
             }
         })?;
-    Ok((commands, published))
+    Ok((commands, published, tracks))
+}
+
+/// Track information is read less often than the playback state: asking the player for it
+/// is slower, and a track rarely changes.
+const TRACK_PERIOD: Duration = Duration::from_secs(1);
+/// Players often set the cover art after the title, so it is read again for a while.
+const TRACK_SETTLE: Duration = Duration::from_secs(5);
+
+/// Follows the current track and returns its information when it changes.
+#[derive(Default)]
+struct TrackWatch {
+    key: Option<(String, String)>,
+    changed: Option<Instant>,
+    sent: Option<Metadata>,
+}
+
+impl TrackWatch {
+    fn poll(&mut self, manager: &SessionManager, now: Instant) -> Option<Metadata> {
+        let (title, artist, thumbnail) =
+            media_properties(manager).unwrap_or_else(|_| (String::new(), String::new(), None));
+        let key = (title, artist);
+        if self.key.as_ref() != Some(&key) {
+            self.key = Some(key.clone());
+            self.changed = Some(now);
+        }
+        let settling = self
+            .changed
+            .is_some_and(|changed| now.duration_since(changed) < TRACK_SETTLE);
+        if !settling && self.sent.is_some() {
+            return None;
+        }
+        let cover = thumbnail
+            .and_then(|reference| read_thumbnail(&reference).ok())
+            .unwrap_or_default();
+        let track = Metadata::new(&key.0, &key.1, cover);
+        if self.sent.as_ref() == Some(&track) {
+            return None;
+        }
+        self.sent = Some(track.clone());
+        Some(track)
+    }
 }
 
 /// Runs the media session loop until the command sender is dropped or `publish` fails.
@@ -100,12 +186,14 @@ pub(super) fn server(
 fn control(
     stop: &AtomicBool,
     pending: &Receiver<Command>,
-    mut publish: impl FnMut(State) -> io::Result<()>,
+    mut publish: impl FnMut(Update) -> io::Result<()>,
 ) -> io::Result<()> {
     let _com = super::windows::Com::start()?;
     let manager = SessionManager::RequestAsync()?.join()?;
     let period = Duration::from_millis(250);
     let mut next_poll = Instant::now();
+    let mut next_track = Instant::now();
+    let mut tracks = TrackWatch::default();
     let mut current = CLOSED;
     let mut last = None;
     loop {
@@ -113,12 +201,19 @@ fn control(
         if now >= next_poll {
             current = playback_state(&manager).unwrap_or(CLOSED);
             if last != Some(current) {
-                publish(current)?;
+                publish(Update::State(current))?;
                 last = Some(current);
             }
             next_poll = now + period;
         }
-        match pending.recv_timeout(next_poll.saturating_duration_since(Instant::now())) {
+        if now >= next_track {
+            if let Some(track) = tracks.poll(&manager, now) {
+                publish(Update::Track(Arc::new(track)))?;
+            }
+            next_track = Instant::now() + TRACK_PERIOD;
+        }
+        let wake = next_poll.min(next_track);
+        match pending.recv_timeout(wake.saturating_duration_since(Instant::now())) {
             Ok(command) if !stop.load(Ordering::Acquire) && command.enabled(current) => {
                 if let Err(error) = apply(&manager, command) {
                     crate::log_error!("Remote media command: {error}");
@@ -137,18 +232,14 @@ const WORKER_POLL: Duration = Duration::from_millis(250);
 
 /// SYSTEM side of the media worker: (re)starts it while the audio channel is open.
 /// Without a signed-in user (logon screen) the state stays closed and audio is unaffected.
-fn relay(
-    stop: &AtomicBool,
-    pending: &Receiver<Command>,
-    state: &watch::Sender<State>,
-) -> io::Result<()> {
+fn relay(stop: &AtomicBool, pending: &Receiver<Command>, publisher: &Publisher) -> io::Result<()> {
     let mut reported = false;
     loop {
         match start_worker() {
             Ok((process, socket)) => {
                 reported = false;
-                let outcome = forward(stop, pending, state, &socket);
-                state.send_replace(CLOSED);
+                let outcome = forward(stop, pending, publisher, &socket);
+                publisher.clear();
                 drop(process);
                 match outcome {
                     Ok(true) => return Ok(()),
@@ -225,13 +316,13 @@ fn authenticate(mut socket: TcpStream, secret: &[u8; 32]) -> Option<TcpStream> {
 fn forward(
     stop: &AtomicBool,
     pending: &Receiver<Command>,
-    state: &watch::Sender<State>,
+    publisher: &Publisher,
     socket: &TcpStream,
 ) -> io::Result<bool> {
     let done = AtomicBool::new(false);
     let reader = socket.try_clone()?;
     std::thread::scope(|scope| {
-        let states = scope.spawn(|| read_states(reader, &done, state));
+        let states = scope.spawn(|| read_updates(reader, &done, publisher));
         let outcome = loop {
             if states.is_finished() {
                 break Ok(false);
@@ -259,18 +350,60 @@ fn forward(
     })
 }
 
-/// Reads 2-byte state frames; the short read timeout lets `done` end the loop.
-fn read_states(
-    mut reader: impl Read,
-    done: &AtomicBool,
-    state: &watch::Sender<State>,
-) -> io::Result<()> {
-    let mut frame = [0u8; 2];
-    let mut filled = 0;
+/// Worker messages: a tag, then 2 state bytes or a track information frame.
+const STATE_MESSAGE: u8 = 0;
+const TRACK_MESSAGE: u8 = 1;
+
+fn encode_update(update: &Update) -> Vec<u8> {
+    match update {
+        Update::State(state) => vec![STATE_MESSAGE, state[0], state[1]],
+        Update::Track(track) => {
+            let mut message = vec![TRACK_MESSAGE];
+            message.extend_from_slice(&track.encode());
+            message
+        }
+    }
+}
+
+/// Takes one whole message from the front of `buffer`, if it has arrived.
+fn take_update(buffer: &mut Vec<u8>) -> io::Result<Option<Update>> {
+    let invalid = || io::Error::other("invalid media worker message");
+    let Some(&tag) = buffer.first() else {
+        return Ok(None);
+    };
+    match tag {
+        STATE_MESSAGE => {
+            if buffer.len() < 3 {
+                return Ok(None);
+            }
+            let state = valid_state([buffer[1], buffer[2]]).ok_or_else(invalid)?;
+            buffer.drain(..3);
+            Ok(Some(Update::State(state)))
+        }
+        TRACK_MESSAGE => {
+            if buffer.len() < 5 {
+                return Ok(None);
+            }
+            let len = Metadata::body_len(buffer[1..5].try_into().unwrap())?;
+            if buffer.len() < 5 + len {
+                return Ok(None);
+            }
+            let track = Metadata::decode(&buffer[5..5 + len])?;
+            buffer.drain(..5 + len);
+            Ok(Some(Update::Track(Arc::new(track))))
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// Reads worker messages; the short read timeout lets `done` end the loop.
+fn read_updates(mut reader: impl Read, done: &AtomicBool, publisher: &Publisher) -> io::Result<()> {
+    let mut buffer = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
     while !done.load(Ordering::Acquire) {
-        match reader.read(&mut frame[filled..]) {
+        match reader.read(&mut chunk) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(read) => filled += read,
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
             Err(error)
                 if matches!(
                     error.kind(),
@@ -281,11 +414,8 @@ fn read_states(
             }
             Err(error) => return Err(error),
         }
-        if filled == frame.len() {
-            filled = 0;
-            let received =
-                valid_state(frame).ok_or_else(|| io::Error::other("invalid media worker state"))?;
-            state.send_replace(received);
+        while let Some(update) = take_update(&mut buffer)? {
+            publisher.apply(update);
         }
     }
     Ok(())
@@ -326,8 +456,8 @@ pub fn run_user_worker(port: u16, secret: &str) -> io::Result<()> {
             }
         }
     });
-    control(&AtomicBool::new(false), &pending, |state| {
-        socket.write_all(&state)
+    control(&AtomicBool::new(false), &pending, |update| {
+        socket.write_all(&encode_update(&update))
     })
 }
 
@@ -354,6 +484,46 @@ fn playback_state(manager: &SessionManager) -> windows::core::Result<State> {
     Ok([status, enabled])
 }
 
+fn media_properties(
+    manager: &SessionManager,
+) -> windows::core::Result<(String, String, Option<IRandomAccessStreamReference>)> {
+    let properties = manager
+        .GetCurrentSession()?
+        .TryGetMediaPropertiesAsync()?
+        .join()?;
+    Ok((
+        properties.Title()?.to_string_lossy(),
+        properties.Artist()?.to_string_lossy(),
+        properties.Thumbnail().ok(),
+    ))
+}
+
+/// Reads the cover art as the player provides it (usually JPEG or PNG). Images above the
+/// size limit are skipped.
+fn read_thumbnail(reference: &IRandomAccessStreamReference) -> windows::core::Result<Vec<u8>> {
+    let stream = reference.OpenReadAsync()?.join()?;
+    let size = stream.Size()?;
+    if size == 0 || size > MAX_THUMBNAIL as u64 {
+        return Ok(Vec::new());
+    }
+    let reader = DataReader::CreateDataReader(&stream)?;
+    let loaded = reader.LoadAsync(size as u32)?.join()? as usize;
+    let mut bytes = vec![0; loaded];
+    reader.ReadBytes(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// A stream reference for the viewer's media overlay.
+fn cover_art(bytes: &[u8]) -> windows::core::Result<RandomAccessStreamReference> {
+    let stream = InMemoryRandomAccessStream::new()?;
+    let writer = DataWriter::CreateDataWriter(&stream)?;
+    writer.WriteBytes(bytes)?;
+    writer.StoreAsync()?.join()?;
+    writer.DetachStream()?;
+    stream.Seek(0)?;
+    RandomAccessStreamReference::CreateFromStream(&stream)
+}
+
 fn apply(manager: &SessionManager, command: Command) -> windows::core::Result<()> {
     let session = manager.GetCurrentSession()?;
     match command {
@@ -371,6 +541,7 @@ fn apply(manager: &SessionManager, command: Command) -> windows::core::Result<()
 pub(super) struct RemoteSession {
     pub(super) state: State,
     pub(super) commands: mpsc::Sender<Command>,
+    pub(super) track: Arc<Metadata>,
 }
 
 pub struct MediaControls {
@@ -378,6 +549,9 @@ pub struct MediaControls {
     remote: watch::Receiver<Option<RemoteSession>>,
     token: i64,
     status: State,
+    /// The track information on display, and the empty value used while none is known.
+    shown: Arc<Metadata>,
+    none: Arc<Metadata>,
     _apartment: Apartment,
 }
 
@@ -431,21 +605,57 @@ impl MediaControls {
             Ok(())
         });
         let token = controls.ButtonPressed(&handler)?;
+        let none = Arc::new(Metadata::default());
         Ok(Self {
             controls,
             remote,
             token,
             status: CLOSED,
+            shown: none.clone(),
+            none,
             _apartment: apartment,
         })
     }
 
+    /// Shows the server's track on the overlay, or "ruVNC" when it reports none.
+    fn show(&self, track: &Metadata) -> windows::core::Result<()> {
+        let display = self.controls.DisplayUpdater()?;
+        display.SetType(MediaPlaybackType::Music)?;
+        let music = display.MusicProperties()?;
+        let title = if track.title.is_empty() {
+            "ruVNC"
+        } else {
+            &track.title
+        };
+        music.SetTitle(&HSTRING::from(title))?;
+        music.SetArtist(&HSTRING::from(track.artist.as_str()))?;
+        let cover = if track.thumbnail.is_empty() {
+            None
+        } else {
+            cover_art(&track.thumbnail)
+                .inspect_err(|error| crate::log_error!("Remote media cover art: {error}"))
+                .ok()
+        };
+        display.SetThumbnail(cover.as_ref())?;
+        display.Update()
+    }
+
     pub fn update(&mut self) -> windows::core::Result<()> {
-        let state = self
+        let (state, track) = self
             .remote
             .borrow()
             .as_ref()
-            .map_or(CLOSED, |session| session.state);
+            .map_or((CLOSED, self.none.clone()), |session| {
+                (session.state, session.track.clone())
+            });
+        if !Arc::ptr_eq(&track, &self.shown) {
+            if *track != *self.shown
+                && let Err(error) = self.show(&track)
+            {
+                crate::log_error!("Remote media information: {error}");
+            }
+            self.shown = track;
+        }
         if state == self.status {
             return Ok(());
         }
@@ -511,21 +721,59 @@ mod tests {
         assert!(authenticate(server, &[3u8; 32]).is_some());
     }
 
+    fn publisher() -> (
+        Publisher,
+        watch::Receiver<State>,
+        watch::Receiver<Arc<Metadata>>,
+    ) {
+        let (state, states) = watch::channel(CLOSED);
+        let (track, tracks) = watch::channel(Arc::default());
+        (Publisher { state, track }, states, tracks)
+    }
+
+    #[test]
+    fn worker_messages_wait_until_complete() {
+        let track = Metadata::new("曲名", "歌手", vec![9; 3]);
+        let mut stream = encode_update(&Update::State([PLAYING, 0b11]));
+        stream.extend(encode_update(&Update::Track(Arc::new(track.clone()))));
+        let mut buffer = Vec::new();
+        let mut updates = Vec::new();
+        for byte in stream {
+            buffer.push(byte);
+            while let Some(update) = take_update(&mut buffer).unwrap() {
+                updates.push(update);
+            }
+        }
+        assert!(buffer.is_empty());
+        assert!(matches!(updates[0], Update::State([PLAYING, 0b11])));
+        assert!(matches!(&updates[1], Update::Track(t) if **t == track));
+        assert!(take_update(&mut vec![STATE_MESSAGE, PAUSED + 1, 0]).is_err());
+        assert!(take_update(&mut vec![7]).is_err());
+    }
+
     #[test]
     fn relay_forwards_commands_and_split_states() {
         let (server, mut worker) = pair();
         let (commands, pending) = sync_channel(8);
-        let (state, mut published) = watch::channel(CLOSED);
+        let (publisher, mut published, mut tracks) = publisher();
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            let relay = scope.spawn(move || forward(&stop, &pending, &state, &server));
+            let relay = scope.spawn(move || forward(&stop, &pending, &publisher, &server));
             // A frame split across writes must still arrive whole.
-            worker.write_all(&[PLAYING]).unwrap();
+            worker.write_all(&[STATE_MESSAGE, PLAYING]).unwrap();
             std::thread::sleep(Duration::from_millis(50));
             worker.write_all(&[0b10]).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             while *published.borrow_and_update() != [PLAYING, 0b10] {
                 assert!(Instant::now() < deadline, "state was not relayed");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let track = Metadata::new("t", "a", Vec::new());
+            worker
+                .write_all(&encode_update(&Update::Track(Arc::new(track.clone()))))
+                .unwrap();
+            while **tracks.borrow_and_update() != track {
+                assert!(Instant::now() < deadline, "track was not relayed");
                 std::thread::sleep(Duration::from_millis(10));
             }
             commands.send(Command::Pause).unwrap();
@@ -542,14 +790,14 @@ mod tests {
     fn relay_ends_when_worker_exits_or_misbehaves() {
         let (server, worker) = pair();
         let (_commands, pending) = sync_channel(8);
-        let (state, _published) = watch::channel(CLOSED);
+        let (publisher, _published, _tracks) = publisher();
         let stop = AtomicBool::new(false);
         drop(worker);
-        assert!(!forward(&stop, &pending, &state, &server).unwrap());
+        assert!(!forward(&stop, &pending, &publisher, &server).unwrap());
 
         let (server, mut worker) = pair();
-        worker.write_all(&[0xff, 0]).unwrap();
-        assert!(forward(&stop, &pending, &state, &server).is_err());
+        worker.write_all(&[STATE_MESSAGE, 0xff, 0]).unwrap();
+        assert!(forward(&stop, &pending, &publisher, &server).is_err());
     }
 
     #[test]
@@ -557,11 +805,11 @@ mod tests {
         let (server, mut worker) = pair();
         worker.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
         let (commands, pending) = sync_channel(8);
-        let (state, _published) = watch::channel(CLOSED);
+        let (publisher, _published, _tracks) = publisher();
         let stop = AtomicBool::new(true);
         commands.send(Command::Play).unwrap();
         drop(commands);
-        assert!(forward(&stop, &pending, &state, &server).unwrap());
+        assert!(forward(&stop, &pending, &publisher, &server).unwrap());
         let mut byte = [0u8];
         assert!(worker.read_exact(&mut byte).is_err());
     }
