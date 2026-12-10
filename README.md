@@ -29,3 +29,8 @@ Windows では同じ `ruvnc.exe` を `server` と `client` の引数で切り替
 ## ライセンス
 
 Copyright © 2026 Sekiya Sato. All rights reserved. [LICENSE](LICENSE)
+
+法令または GitHub の利用規約により認められる範囲を除き、
+ruVNC の利用、複製、改変、再配布には、著作権者の事前の書面による許諾が必要です。
+
+第三者のコードやライブラリには、それぞれのライセンスが適用されます。
