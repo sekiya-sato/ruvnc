@@ -75,18 +75,16 @@ crates/rfb-core/           OS・ネットワーク・時刻に依存しない RF
   src/pixel.rs             ピクセル形式
   src/codec/               Tight、ZRLE、Raw (エンコーダーは feature "encode")
   src/auth.rs              DES による VNC 認証
-  src/message.rs           メッセージの組み立てと解析 (Web クライアント実装時に追加)
-  src/framer.rs            矩形がそろったかの判定 (Web クライアント実装時に追加)
+  src/session.rs           ブロッキングしないクライアントの状態機械と、矩形がそろったかの判定
 src/                       既存の exe。rfb-core を使う
   web.rs                   HTTP 静的配信、WebSocket (RFC 6455)、RFB への橋渡し
   server/mod.rs            --web-port / --web-root の解釈と待ち受けの起動
-web/                       crate ruvnc-web (cdylib、wasm-bindgen)
-  src/lib.rs               JS に公開する API
-  src/session.rs           状態遷移 Version → Auth → Init → Normal
-  src/keysym.rs            キーと文字から keysym への変換
-  www/                     index.html、app.js、worker.js、style.css、
+web/                       crate ruvnc-web (cdylib)
+  src/lib.rs               JS に公開する C の関数 (wasm-bindgen は使わない)
+  www/                     index.html、app.js (画面・タッチ・キー入力と keysym 変換)、
+                           worker.js (WebSocket・WASM・描画)、style.css、
                            manifest.webmanifest、sw.js、icons/
-scripts/build-web.ps1      wasm-bindgen で web/dist を作る
+scripts/build-web.ps1      WASM をビルドして web/dist を作る
 ```
 
 - WebSocket は自前で実装する。開始時の応答に使う SHA-1 は ring の `SHA1_FOR_LEGACY_USE_ONLY` を使い、依存を増やさない。

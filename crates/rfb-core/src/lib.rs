@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod codec;
 pub mod pixel;
+pub mod session;
 
 pub use auth::Password;
 pub use pixel::PixelFormat;

@@ -1,0 +1,317 @@
+//! ruVNC Web クライアントの WebAssembly 部分。WebSocket と描画は JavaScript (worker.js) が受け持ち、
+//! ここでは RFB の状態機械 (`ruvnc_rfb_core::session`) を動かす。
+//!
+//! JavaScript との受け渡しは C の関数呼び出しで行う。バイト列は `inbox` に書いてから長さを渡し、
+//! 結果は `*_ptr` と `*_len` で WebAssembly のメモリーから読む。メモリーは呼び出しのたびに
+//! 移動しうるため、JavaScript は読むたびにビューを作り直す。
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+
+use ruvnc_rfb_core::session::{ClientSession, Event, SessionOptions};
+use ruvnc_rfb_core::{Password, Rect};
+
+#[derive(Default)]
+struct State {
+    session: Option<ClientSession>,
+    /// JavaScript から渡すバイト列 (受信データ、パスワード、文字列)。
+    inbox: Vec<u8>,
+    /// サーバーへ送るバイト列。
+    output: Vec<u8>,
+    events: VecDeque<Event>,
+    /// 最後のイベントやエラーの文字列 (UTF-8)。
+    text: Vec<u8>,
+    /// 描き変わった範囲の RGBA。
+    region: Vec<u8>,
+    region_rect: Option<Rect>,
+}
+
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State::default());
+}
+
+fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
+    STATE.with(|state| f(&mut state.borrow_mut()))
+}
+
+impl State {
+    /// セッションの出力とイベントを集める。
+    fn collect(&mut self) {
+        if let Some(session) = &mut self.session {
+            self.output.extend(session.take_output());
+            self.events.extend(session.take_events());
+        }
+    }
+
+    fn fail(&mut self, error: impl std::fmt::Display) -> i32 {
+        self.text = error.to_string().into_bytes();
+        -1
+    }
+}
+
+/// `inbox` を `len` バイトにして、その先頭を返す。JavaScript はここへ書き込む。
+#[unsafe(no_mangle)]
+pub extern "C" fn inbox(len: usize) -> *mut u8 {
+    with(|state| {
+        state.inbox.clear();
+        state.inbox.resize(len, 0);
+        state.inbox.as_mut_ptr()
+    })
+}
+
+/// 接続を始める。パスワードは `inbox` の先頭 `password_len` バイト、`quality` は 0～9 (負なら可逆)。
+#[unsafe(no_mangle)]
+pub extern "C" fn open(password_len: usize, quality: i32) -> i32 {
+    with(|state| {
+        let password = match Password::new(&state.inbox[..password_len.min(state.inbox.len())]) {
+            Ok(password) => password,
+            Err(error) => return state.fail(error),
+        };
+        state.inbox.fill(0);
+        let quality = u8::try_from(quality).ok();
+        match ClientSession::new(password, SessionOptions { quality }) {
+            Ok(session) => {
+                *state = State {
+                    session: Some(session),
+                    ..State::default()
+                };
+                0
+            }
+            Err(error) => state.fail(error),
+        }
+    })
+}
+
+/// `inbox` の先頭 `len` バイトをサーバーから届いたデータとして処理する。失敗したら -1。
+#[unsafe(no_mangle)]
+pub extern "C" fn receive(len: usize) -> i32 {
+    with(|state| {
+        let Some(session) = &mut state.session else {
+            return state.fail("not connected");
+        };
+        let result = session.receive(&state.inbox[..len.min(state.inbox.len())]);
+        state.collect();
+        match result {
+            Ok(()) => 0,
+            Err(error) => state.fail(error),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn close() {
+    with(|state| *state = State::default());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn output_ptr() -> *const u8 {
+    with(|state| state.output.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn output_len() -> usize {
+    with(|state| state.output.len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn output_clear() {
+    with(|state| state.output.clear());
+}
+
+/// 次のイベント。0 なし、1 接続完了、2 大きさの変更、3 画面更新、4 カーソル、5 ベル、
+/// 6 サーバーのクリップボード。1 と 6 の文字列は `text_ptr` で読む。
+#[unsafe(no_mangle)]
+pub extern "C" fn next_event() -> i32 {
+    with(|state| match state.events.pop_front() {
+        None => 0,
+        Some(Event::Connected { name, .. }) => {
+            state.text = name.into_bytes();
+            1
+        }
+        Some(Event::Resized { .. }) => 2,
+        Some(Event::Frame) => 3,
+        Some(Event::Cursor) => 4,
+        Some(Event::Bell) => 5,
+        Some(Event::ServerText(text)) => {
+            state.text = text.into_bytes();
+            6
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn text_ptr() -> *const u8 {
+    with(|state| state.text.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn text_len() -> usize {
+    with(|state| state.text.len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn width() -> u32 {
+    with(|state| state.session.as_ref().map_or(0, |s| u32::from(s.width())))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn height() -> u32 {
+    with(|state| state.session.as_ref().map_or(0, |s| u32::from(s.height())))
+}
+
+/// 前回から描き変わった範囲を RGBA にする。範囲がなければ 0、あれば 1。
+#[unsafe(no_mangle)]
+pub extern "C" fn take_region() -> i32 {
+    with(|state| {
+        let State {
+            session,
+            region,
+            region_rect,
+            ..
+        } = state;
+        let Some(session) = session else {
+            return 0;
+        };
+        let Some(rect) = session.take_dirty() else {
+            return 0;
+        };
+        let stride = usize::from(session.width());
+        region.clear();
+        region.reserve(rect.area() * 4);
+        for row in rect.rows(stride, session.pixels()) {
+            for &pixel in row {
+                let [_, r, g, b] = pixel.to_be_bytes();
+                region.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        *region_rect = Some(rect);
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn region_ptr() -> *const u8 {
+    with(|state| state.region.as_ptr())
+}
+
+/// `take_region` の範囲。0 x、1 y、2 幅、3 高さ。
+#[unsafe(no_mangle)]
+pub extern "C" fn region(index: u32) -> u32 {
+    with(|state| {
+        state.region_rect.map_or(0, |rect| {
+            u32::from([rect.x, rect.y, rect.width, rect.height][index as usize % 4])
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cursor_ptr() -> *const u8 {
+    with(|state| {
+        state
+            .session
+            .as_ref()
+            .map_or(std::ptr::null(), |s| s.cursor().rgba.as_ptr())
+    })
+}
+
+/// カーソルの形。0 幅、1 高さ、2 ホットスポットの x、3 y。
+#[unsafe(no_mangle)]
+pub extern "C" fn cursor(index: u32) -> u32 {
+    with(|state| {
+        state.session.as_ref().map_or(0, |s| {
+            let c = s.cursor();
+            u32::from([c.width, c.height, c.hot_x, c.hot_y][index as usize % 4])
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pointer(x: u32, y: u32, buttons: u32) {
+    with(|state| {
+        if let Some(session) = &mut state.session {
+            let clamp = |value: u32| value.min(u32::from(u16::MAX)) as u16;
+            session.pointer(clamp(x), clamp(y), buttons as u8);
+        }
+        state.collect();
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn key(keysym: u32, down: i32) {
+    with(|state| {
+        if let Some(session) = &mut state.session {
+            session.key(keysym, down != 0);
+        }
+        state.collect();
+    });
+}
+
+/// `inbox` の先頭 `len` バイト (UTF-8) をクリップボードとして送る。
+#[unsafe(no_mangle)]
+pub extern "C" fn cut_text(len: usize) {
+    with(|state| {
+        let text = String::from_utf8_lossy(&state.inbox[..len.min(state.inbox.len())]).into_owned();
+        if let Some(session) = &mut state.session {
+            session.cut_text(&text);
+        }
+        state.collect();
+    });
+}
+
+/// JPEG の画質を変える。負なら可逆圧縮だけ。
+#[unsafe(no_mangle)]
+pub extern "C" fn set_quality(quality: i32) -> i32 {
+    with(|state| {
+        let result = match &mut state.session {
+            Some(session) => session.set_quality(u8::try_from(quality).ok()),
+            None => Ok(()),
+        };
+        state.collect();
+        match result {
+            Ok(()) => 0,
+            Err(error) => state.fail(error),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn request_full_update() {
+    with(|state| {
+        if let Some(session) = &mut state.session {
+            session.request_full_update();
+        }
+        state.collect();
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(bytes: &[u8]) {
+        let ptr = inbox(bytes.len());
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+    }
+
+    fn take_output() -> Vec<u8> {
+        let bytes = unsafe { std::slice::from_raw_parts(output_ptr(), output_len()) }.to_vec();
+        output_clear();
+        bytes
+    }
+
+    #[test]
+    fn exports_drive_the_handshake() {
+        write(b"testvnc");
+        assert_eq!(open(7, 6), 0);
+        write(b"RFB 003.008\n");
+        assert_eq!(receive(12), 0);
+        assert_eq!(take_output(), b"RFB 003.008\n");
+        write(&[1, 1]);
+        assert_eq!(receive(2), -1);
+        let message = unsafe { std::slice::from_raw_parts(text_ptr(), text_len()) };
+        assert_eq!(message, b"server does not offer VNC Authentication");
+        close();
+        write(b"");
+        assert_eq!(open(0, -1), -1);
+    }
+}

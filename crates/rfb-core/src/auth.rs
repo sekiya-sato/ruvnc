@@ -37,7 +37,8 @@ impl Password {
             .collect()
     }
 
-    fn response(&self, challenge: [u8; 16]) -> [u8; 16] {
+    /// VNC 認証の応答。サーバーの 16 バイトの challenge を DES で暗号化する。
+    pub fn response(&self, challenge: [u8; 16]) -> [u8; 16] {
         // RFB uses DES on each half of the challenge with a bit-reversed key.
         let cipher = Des::new(&self.0.into());
         let mut response = challenge;

@@ -1,0 +1,192 @@
+// WebSocket、WebAssembly (RFB の状態機械) と OffscreenCanvas を受け持つ Worker。
+// メインスレッドとは postMessage でやり取りする。
+'use strict';
+
+let wasm = null;
+let socket = null;
+let canvas = null;
+let context = null;
+let closed = false;
+let drawPending = false;
+const decoder = new TextDecoder();
+const encoder = new TextEncoder();
+
+async function load() {
+  if (wasm) return;
+  const response = fetch('ruvnc_web.wasm', { cache: 'no-cache' });
+  const { instance } = await WebAssembly.instantiateStreaming(response, {});
+  wasm = instance.exports;
+}
+
+function view(pointer, length) {
+  return new Uint8Array(wasm.memory.buffer, pointer, length);
+}
+
+function write(bytes) {
+  const pointer = wasm.inbox(bytes.length);
+  view(pointer, bytes.length).set(bytes);
+}
+
+function text() {
+  return decoder.decode(view(wasm.text_ptr(), wasm.text_len()).slice());
+}
+
+function flush() {
+  const length = wasm.output_len();
+  if (length && socket && socket.readyState === WebSocket.OPEN) {
+    socket.send(view(wasm.output_ptr(), length).slice());
+  }
+  wasm.output_clear();
+}
+
+const MESSAGES = [
+  [/authentication failed/i, 'パスワードが違います'],
+  [/too many/i, '接続数が上限に達しています'],
+];
+
+function finish(reason) {
+  if (closed) return;
+  for (const [pattern, text] of MESSAGES) {
+    if (pattern.test(reason)) reason = `${text} (${reason})`;
+  }
+  closed = true;
+  if (socket) {
+    socket.onclose = null;
+    socket.close();
+  }
+  socket = null;
+  if (wasm) wasm.close();
+  postMessage({ type: 'closed', reason });
+}
+
+function resize() {
+  canvas.width = wasm.width();
+  canvas.height = wasm.height();
+  context.fillStyle = '#000';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+}
+
+function draw() {
+  drawPending = false;
+  if (!wasm || closed || !wasm.take_region()) return;
+  const [x, y, w, h] = [0, 1, 2, 3].map((index) => wasm.region(index));
+  if (!w || !h) return;
+  const pixels = new Uint8ClampedArray(wasm.memory.buffer, wasm.region_ptr(), w * h * 4);
+  context.putImageData(new ImageData(pixels, w, h), x, y);
+}
+
+function scheduleDraw() {
+  if (drawPending) return;
+  drawPending = true;
+  requestAnimationFrame(draw);
+}
+
+function events() {
+  for (;;) {
+    const kind = wasm.next_event();
+    if (kind === 0) break;
+    switch (kind) {
+      case 1: // Connected
+        resize();
+        postMessage({ type: 'connected', width: wasm.width(), height: wasm.height(), name: text() });
+        break;
+      case 2: // Resized
+        resize();
+        postMessage({ type: 'resized', width: wasm.width(), height: wasm.height() });
+        break;
+      case 3: // Frame
+        scheduleDraw();
+        break;
+      case 4: { // Cursor
+        const [width, height, hotX, hotY] = [0, 1, 2, 3].map((index) => wasm.cursor(index));
+        const rgba = width && height ? view(wasm.cursor_ptr(), width * height * 4).slice() : new Uint8Array(0);
+        postMessage({ type: 'cursor', width, height, hotX, hotY, rgba }, [rgba.buffer]);
+        break;
+      }
+      case 5:
+        postMessage({ type: 'bell' });
+        break;
+      case 6:
+        postMessage({ type: 'clipboard', text: text() });
+        break;
+    }
+  }
+}
+
+function pump() {
+  events();
+  scheduleDraw();
+  flush();
+}
+
+async function open(message) {
+  closed = false;
+  canvas = message.canvas;
+  context = canvas.getContext('2d', { alpha: false });
+  try {
+    await load();
+  } catch (error) {
+    finish(`WebAssembly を読み込めません: ${error}`);
+    return;
+  }
+  const password = encoder.encode(message.password);
+  write(password);
+  if (wasm.open(password.length, message.quality) < 0) {
+    finish(text());
+    return;
+  }
+  postMessage({ type: 'status', text: '接続しています…' });
+  socket = new WebSocket(message.url);
+  socket.binaryType = 'arraybuffer';
+  socket.onmessage = (event) => {
+    if (closed) return;
+    const bytes = new Uint8Array(event.data);
+    write(bytes);
+    const result = wasm.receive(bytes.length);
+    const error = result < 0 ? text() : null;
+    pump();
+    if (error) finish(error);
+  };
+  socket.onclose = (event) => {
+    finish(event.code === 1000 || event.code === 1005 ? '接続が閉じられました' : `接続が切れました (${event.code})`);
+  };
+  socket.onerror = () => {
+    finish('サーバーに接続できません。SSH のトンネルを確認してください。');
+  };
+}
+
+onmessage = (event) => {
+  const message = event.data;
+  if (message.type === 'open') {
+    open(message);
+    return;
+  }
+  if (!wasm || closed) return;
+  switch (message.type) {
+    case 'pointer':
+      wasm.pointer(message.x, message.y, message.buttons);
+      break;
+    case 'key':
+      wasm.key(message.keysym, message.down ? 1 : 0);
+      break;
+    case 'keys':
+      for (const [keysym, down] of message.keys) wasm.key(keysym, down ? 1 : 0);
+      break;
+    case 'quality':
+      wasm.set_quality(message.quality);
+      break;
+    case 'refresh':
+      wasm.request_full_update();
+      break;
+    case 'clipboard': {
+      const bytes = encoder.encode(message.text);
+      write(bytes);
+      wasm.cut_text(bytes.length);
+      break;
+    }
+    case 'close':
+      finish('切断しました');
+      return;
+  }
+  flush();
+};

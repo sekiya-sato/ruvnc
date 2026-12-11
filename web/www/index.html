@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#1b1f24">
+<title>ruVNC</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<main id="connect">
+  <form id="form" autocomplete="on">
+    <h1><img src="icons/icon-192.png" alt="">ruVNC</h1>
+    <p class="target">接続先 <span id="target"></span></p>
+    <input type="text" name="username" autocomplete="username" id="username" hidden>
+    <label>VNC パスワード
+      <input type="password" id="password" autocomplete="current-password" maxlength="8" required>
+    </label>
+    <label>画質
+      <select id="quality">
+        <option value="-1">可逆 (JPEG を使わない)</option>
+        <option value="9">9 (高画質)</option>
+        <option value="8">8</option>
+        <option value="6">6</option>
+        <option value="4">4</option>
+        <option value="2">2</option>
+        <option value="0">0 (低画質)</option>
+      </select>
+    </label>
+    <label>操作
+      <select id="mode">
+        <option value="touch">タッチ (触れた位置をクリック)</option>
+        <option value="trackpad">トラックパッド (指でカーソルを動かす)</option>
+      </select>
+    </label>
+    <button type="submit" id="go">接続</button>
+    <p id="status" role="status"></p>
+  </form>
+</main>
+<section id="viewer" hidden>
+  <div id="stage">
+    <canvas id="screen"></canvas>
+    <canvas id="cursor" width="1" height="1"></canvas>
+  </div>
+  <textarea id="keys" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="キーボード入力"></textarea>
+  <nav id="bar">
+    <button data-action="keyboard" title="キーボード">⌨</button>
+    <button data-mod="ctrl">Ctrl</button>
+    <button data-mod="alt">Alt</button>
+    <button data-mod="shift">Shift</button>
+    <button data-key="win">Win</button>
+    <button data-key="esc">Esc</button>
+    <button data-key="tab">Tab</button>
+    <button data-key="left">←</button>
+    <button data-key="up">↑</button>
+    <button data-key="down">↓</button>
+    <button data-key="right">→</button>
+    <button data-key="del">Del</button>
+    <button data-action="cad" title="Ctrl+Alt+Del">C-A-Del</button>
+    <button data-action="mode" id="modeButton">タッチ</button>
+    <button data-action="fit" title="画面全体を表示">全体</button>
+    <button data-action="disconnect">切断</button>
+  </nav>
+  <p id="toast" hidden></p>
+</section>
+</body>
+</html>

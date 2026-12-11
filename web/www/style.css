@@ -1,0 +1,107 @@
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  height: 100%;
+  background: #1b1f24;
+  color: #e8eaed;
+  font-family: system-ui, sans-serif;
+  overscroll-behavior: none;
+}
+[hidden] { display: none !important; }
+
+#connect {
+  min-height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+#form {
+  width: min(360px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+h1 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 8px;
+  font-size: 1.6rem;
+}
+h1 img { width: 40px; height: 40px; }
+.target { margin: 0; color: #9aa0a6; }
+label { display: flex; flex-direction: column; gap: 6px; font-size: 0.95rem; }
+input, select, button {
+  font: inherit;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #3c4043;
+  background: #26292e;
+  color: inherit;
+}
+button { cursor: pointer; }
+#go { background: #1a73e8; border-color: #1a73e8; color: #fff; font-weight: 600; }
+#go:disabled { opacity: 0.6; }
+#status { min-height: 1.4em; margin: 0; color: #f28b82; white-space: pre-wrap; }
+#status.info { color: #9aa0a6; }
+
+#viewer {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: #000;
+}
+#stage {
+  position: relative;
+  flex: 1;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+#screen, #cursor {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  image-rendering: auto;
+}
+#cursor { pointer-events: none; }
+#keys {
+  position: absolute;
+  left: -1000px;
+  top: 0;
+  width: 10px;
+  height: 10px;
+  opacity: 0;
+}
+#bar {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  padding-bottom: max(4px, env(safe-area-inset-bottom));
+  overflow-x: auto;
+  background: #1b1f24;
+  scrollbar-width: none;
+}
+#bar button {
+  flex: none;
+  min-width: 44px;
+  padding: 8px 10px;
+  font-size: 0.9rem;
+}
+#bar button.on { background: #1a73e8; border-color: #1a73e8; }
+#toast {
+  position: absolute;
+  left: 50%;
+  top: 12px;
+  transform: translateX(-50%);
+  margin: 0;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: rgba(32, 33, 36, 0.92);
+  max-width: 90%;
+  pointer-events: none;
+}

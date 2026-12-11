@@ -1,0 +1,12 @@
+[package]
+name = "ruvnc-web"
+version = "0.8.6"
+edition = "2024"
+publish = false
+description = "ruVNC web client (WebAssembly) for browsers such as Chrome on Android"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ruvnc-rfb-core = { path = "../crates/rfb-core" }

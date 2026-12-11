@@ -4,7 +4,7 @@ version = "0.8.6"
 edition = "2024"
 
 [workspace]
-members = [".", "crates/rfb-core"]
+members = [".", "crates/rfb-core", "web"]
 
 [dependencies]
 ruvnc-rfb-core = { path = "crates/rfb-core", features = ["server"] }

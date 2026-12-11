@@ -1,0 +1,720 @@
+//! ブロッキングしない RFB クライアントの状態機械。受け取ったバイトを `receive` に渡し、
+//! 送るバイトを `take_output` で取り出す。WebSocket の上で動く Web クライアントが使う。
+//!
+//! 受信は 2 段で処理する。矩形 1 つ分のバイトがそろったかをヘッダーだけで判定し (zlib の状態は
+//! 巻き戻せないため)、そろった矩形だけを `Decoder` に渡す。
+
+use std::io;
+
+use crate::codec::{
+    COPY_RECT, CURSOR, DESKTOP_SIZE, Decoder, EXTENDED_DESKTOP_SIZE, LAST_RECT, RAW, TIGHT, ZRLE,
+};
+use crate::{MAX_RECTANGLES, MAX_TEXT, Password, PixelFormat, Rect, framebuffer_area, invalid};
+
+/// 1 辺の上限。これより大きいカーソルは不正として扱う。
+pub const MAX_CURSOR_SIDE: u16 = 256;
+/// サーバーのクリップボード文字列の上限。
+const MAX_CUT_TEXT: usize = 16 * 1024 * 1024;
+/// Tight の圧縮レベル 1 (低遅延)。
+const COMPRESS_LEVEL_1: i32 = -255;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SessionOptions {
+    /// JPEG の画質 0～9。`None` は可逆圧縮だけ。
+    pub quality: Option<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Event {
+    /// 認証と初期化が終わった。
+    Connected {
+        width: u16,
+        height: u16,
+        name: String,
+    },
+    /// 画面の大きさが変わった。画面全体を描き直す。
+    Resized {
+        width: u16,
+        height: u16,
+    },
+    /// 画面更新を 1 回分受け取った。
+    Frame,
+    /// カーソルの形が変わった (`cursor` で取り出す)。
+    Cursor,
+    Bell,
+    /// サーバーのクリップボード (Latin-1 の文字列)。
+    ServerText(String),
+}
+
+/// RGBA のカーソル画像。大きさ 0 は非表示。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CursorImage {
+    pub width: u16,
+    pub height: u16,
+    pub hot_x: u16,
+    pub hot_y: u16,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum State {
+    Version,
+    SecurityTypes,
+    SecurityType33,
+    Challenge,
+    SecurityResult,
+    ServerInit,
+    Normal,
+    /// 画面更新の途中。残りの矩形数 (`None` は LastRect まで)。
+    Update(Option<u16>),
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Version {
+    V33,
+    V37,
+    V38,
+}
+
+pub struct ClientSession {
+    state: State,
+    version: Version,
+    password: Password,
+    options: SessionOptions,
+    input: Vec<u8>,
+    start: usize,
+    output: Vec<u8>,
+    events: Vec<Event>,
+    decoder: Decoder,
+    width: u16,
+    height: u16,
+    pixels: Vec<u32>,
+    dirty: Option<Rect>,
+    cursor: CursorImage,
+}
+
+impl ClientSession {
+    pub fn new(password: Password, options: SessionOptions) -> io::Result<Self> {
+        if options.quality.is_some_and(|quality| quality > 9) {
+            return Err(invalid("JPEG quality must be between 0 and 9"));
+        }
+        Ok(Self {
+            state: State::Version,
+            version: Version::V38,
+            password,
+            options,
+            input: Vec::new(),
+            start: 0,
+            output: Vec::new(),
+            events: Vec::new(),
+            decoder: Decoder::default(),
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+            dirty: None,
+            cursor: CursorImage::default(),
+        })
+    }
+
+    /// サーバーから届いたバイトを処理する。エラーの後は接続を閉じる。
+    pub fn receive(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.state == State::Failed {
+            return Err(invalid("RFB session already failed"));
+        }
+        self.input.extend_from_slice(bytes);
+        let result = loop {
+            match self.step() {
+                Ok(true) => (),
+                Ok(false) => break Ok(()),
+                Err(error) => break Err(error),
+            }
+        };
+        if result.is_err() {
+            self.state = State::Failed;
+        }
+        // 処理済みのバイトを捨てる。大きな更新の途中では捨てずに続きを待つ。
+        if self.start > 0 && (self.start == self.input.len() || self.start >= 64 * 1024) {
+            self.input.drain(..self.start);
+            self.start = 0;
+        }
+        result
+    }
+
+    /// サーバーへ送るバイトを取り出す。
+    pub fn take_output(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.output)
+    }
+
+    pub fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// 前回から描き変わった範囲。
+    pub fn take_dirty(&mut self) -> Option<Rect> {
+        self.dirty.take()
+    }
+
+    pub fn connected(&self) -> bool {
+        matches!(self.state, State::Normal | State::Update(_))
+    }
+
+    pub fn width(&self) -> u16 {
+        self.width
+    }
+
+    pub fn height(&self) -> u16 {
+        self.height
+    }
+
+    /// 画面の画素 (0x00RRGGBB、行の幅は `width`)。
+    pub fn pixels(&self) -> &[u32] {
+        &self.pixels
+    }
+
+    pub fn cursor(&self) -> &CursorImage {
+        &self.cursor
+    }
+
+    pub fn pointer(&mut self, x: u16, y: u16, buttons: u8) {
+        if !self.connected() {
+            return;
+        }
+        let (x, y) = (
+            x.min(self.width.saturating_sub(1)),
+            y.min(self.height.saturating_sub(1)),
+        );
+        let [xh, xl] = x.to_be_bytes();
+        let [yh, yl] = y.to_be_bytes();
+        self.output.extend_from_slice(&[5, buttons, xh, xl, yh, yl]);
+    }
+
+    pub fn key(&mut self, keysym: u32, down: bool) {
+        if !self.connected() {
+            return;
+        }
+        self.output.extend_from_slice(&[4, u8::from(down), 0, 0]);
+        self.output.extend_from_slice(&keysym.to_be_bytes());
+    }
+
+    /// クリップボードの文字列を送る。Latin-1 で表せない文字は送らない。
+    pub fn cut_text(&mut self, text: &str) {
+        if !self.connected() {
+            return;
+        }
+        let bytes: Vec<u8> = text
+            .chars()
+            .filter_map(|c| u8::try_from(u32::from(c)).ok())
+            .collect();
+        self.output.extend_from_slice(&[6, 0, 0, 0]);
+        self.output
+            .extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        self.output.extend_from_slice(&bytes);
+    }
+
+    /// JPEG の画質を変え、画面全体を送り直してもらう。
+    pub fn set_quality(&mut self, quality: Option<u8>) -> io::Result<()> {
+        if quality.is_some_and(|quality| quality > 9) {
+            return Err(invalid("JPEG quality must be between 0 and 9"));
+        }
+        self.options.quality = quality;
+        if self.connected() {
+            self.send_encodings();
+            self.request(false);
+        }
+        Ok(())
+    }
+
+    /// 画面全体を送り直してもらう。
+    pub fn request_full_update(&mut self) {
+        if self.connected() {
+            self.request(false);
+        }
+    }
+
+    fn available(&self) -> &[u8] {
+        &self.input[self.start..]
+    }
+
+    /// `count` バイトがそろっていれば返す (消費はしない)。
+    fn peek(&self, count: usize) -> Option<&[u8]> {
+        self.available().get(..count)
+    }
+
+    fn consume(&mut self, count: usize) {
+        self.start += count;
+    }
+
+    /// 処理を 1 段進める。続きのバイトが必要なら `false`。
+    fn step(&mut self) -> io::Result<bool> {
+        match self.state {
+            State::Version => {
+                let Some(banner) = self.peek(12) else {
+                    return Ok(false);
+                };
+                let version = match banner {
+                    b"RFB 003.003\n" => Version::V33,
+                    b"RFB 003.007\n" => Version::V37,
+                    // UltraVNC などは 3.8 より新しい版を名乗ることがある。3.8 で応じる。
+                    _ if banner.starts_with(b"RFB 003.") => Version::V38,
+                    _ => return Err(invalid("unsupported RFB version")),
+                };
+                self.consume(12);
+                self.version = version;
+                self.output.extend_from_slice(match version {
+                    Version::V33 => b"RFB 003.003\n",
+                    Version::V37 => b"RFB 003.007\n",
+                    Version::V38 => b"RFB 003.008\n",
+                });
+                self.state = if version == Version::V33 {
+                    State::SecurityType33
+                } else {
+                    State::SecurityTypes
+                };
+            }
+            State::SecurityType33 => {
+                let Some(bytes) = self.peek(4) else {
+                    return Ok(false);
+                };
+                match u32::from_be_bytes(bytes.try_into().unwrap()) {
+                    0 => return self.reason(4).map(|_| false),
+                    2 => {
+                        self.consume(4);
+                        self.state = State::Challenge;
+                    }
+                    _ => return Err(invalid("server does not offer VNC Authentication")),
+                }
+            }
+            State::SecurityTypes => {
+                let Some(&[count]) = self.peek(1) else {
+                    return Ok(false);
+                };
+                if count == 0 {
+                    return self.reason(1).map(|_| false);
+                }
+                let Some(types) = self.peek(1 + usize::from(count)) else {
+                    return Ok(false);
+                };
+                if !types[1..].contains(&2) {
+                    return Err(invalid("server does not offer VNC Authentication"));
+                }
+                self.consume(1 + usize::from(count));
+                self.output.push(2);
+                self.state = State::Challenge;
+            }
+            State::Challenge => {
+                let Some(challenge) = self.peek(16) else {
+                    return Ok(false);
+                };
+                let response = self.password.response(challenge.try_into().unwrap());
+                self.consume(16);
+                self.output.extend_from_slice(&response);
+                self.state = State::SecurityResult;
+            }
+            State::SecurityResult => {
+                let Some(bytes) = self.peek(4) else {
+                    return Ok(false);
+                };
+                if bytes != [0; 4] {
+                    if self.version == Version::V38 {
+                        let reason = self.text(4)?;
+                        let Some(reason) = reason else {
+                            return Ok(false);
+                        };
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "VNC authentication failed",
+                    ));
+                }
+                self.consume(4);
+                self.output.push(1); // ClientInit: 共有する。
+                self.state = State::ServerInit;
+            }
+            State::ServerInit => {
+                let Some(head) = self.peek(24) else {
+                    return Ok(false);
+                };
+                let width = u16::from_be_bytes([head[0], head[1]]);
+                let height = u16::from_be_bytes([head[2], head[3]]);
+                let Some(name) = self.text(20)? else {
+                    return Ok(false);
+                };
+                let area = framebuffer_area(width, height)?;
+                let length = 24
+                    + self.available()[20..24]
+                        .iter()
+                        .fold(0_usize, |value, &byte| value << 8 | usize::from(byte));
+                self.consume(length);
+                (self.width, self.height) = (width, height);
+                self.pixels = vec![0; area];
+                let mut format = vec![0, 0, 0, 0];
+                format.extend_from_slice(&PixelFormat::RGB.encode());
+                self.output.extend_from_slice(&format);
+                self.send_encodings();
+                self.request(false);
+                self.events.push(Event::Connected {
+                    width,
+                    height,
+                    name,
+                });
+                self.state = State::Normal;
+            }
+            State::Normal => {
+                let Some(&[kind]) = self.peek(1) else {
+                    return Ok(false);
+                };
+                match kind {
+                    0 => {
+                        let Some(head) = self.peek(4) else {
+                            return Ok(false);
+                        };
+                        let count = u16::from_be_bytes([head[2], head[3]]);
+                        if count > MAX_RECTANGLES && count != u16::MAX {
+                            return Err(invalid("too many framebuffer rectangles"));
+                        }
+                        self.consume(4);
+                        // 次の差分要求を先に送り、この更新を描く間にサーバーが次の画面を用意できるようにする。
+                        self.request(true);
+                        self.state = State::Update((count != u16::MAX).then_some(count));
+                    }
+                    2 => {
+                        self.consume(1);
+                        self.events.push(Event::Bell);
+                    }
+                    3 => {
+                        let Some(head) = self.peek(8) else {
+                            return Ok(false);
+                        };
+                        let length = u32::from_be_bytes(head[4..8].try_into().unwrap()) as usize;
+                        if length > MAX_CUT_TEXT {
+                            return Err(invalid("server clipboard text is too large"));
+                        }
+                        let Some(bytes) = self.peek(8 + length) else {
+                            return Ok(false);
+                        };
+                        let text = bytes[8..].iter().map(|&byte| char::from(byte)).collect();
+                        self.consume(8 + length);
+                        self.events.push(Event::ServerText(text));
+                    }
+                    kind => return Err(invalid(format!("unsupported RFB server message: {kind}"))),
+                }
+            }
+            State::Update(Some(0)) => self.finish_update(),
+            State::Update(remaining) => {
+                let Some(head) = self.peek(12) else {
+                    return Ok(false);
+                };
+                let rect = Rect::decode(head[..8].try_into().unwrap());
+                let encoding = i32::from_be_bytes(head[8..12].try_into().unwrap());
+                let Some(length) = rect_length(encoding, rect, &self.available()[12..])? else {
+                    return Ok(false);
+                };
+                if self.available().len() < 12 + length {
+                    return Ok(false);
+                }
+                let start = self.start + 12;
+                let payload = self.input[start..start + length].to_vec();
+                self.consume(12 + length);
+                if encoding == LAST_RECT {
+                    self.finish_update();
+                    return Ok(true);
+                }
+                self.rectangle(encoding, rect, &payload)?;
+                self.state = State::Update(remaining.map(|count| count - 1));
+            }
+            State::Failed => return Err(invalid("RFB session already failed")),
+        }
+        Ok(true)
+    }
+
+    fn finish_update(&mut self) {
+        self.events.push(Event::Frame);
+        self.state = State::Normal;
+    }
+
+    fn rectangle(&mut self, encoding: i32, rect: Rect, mut payload: &[u8]) -> io::Result<()> {
+        match encoding {
+            CURSOR => {
+                self.cursor = cursor_image(rect, payload)?;
+                self.events.push(Event::Cursor);
+            }
+            DESKTOP_SIZE | EXTENDED_DESKTOP_SIZE => {
+                // 拡張版で x と y がともに 0 でない場合は、サーバーが大きさの変更を断った通知。
+                if encoding == EXTENDED_DESKTOP_SIZE && rect.x != 0 && rect.y != 0 {
+                    return Ok(());
+                }
+                let area = framebuffer_area(rect.width, rect.height)?;
+                (self.width, self.height) = (rect.width, rect.height);
+                self.pixels.clear();
+                self.pixels.resize(area, 0);
+                self.dirty = None;
+                self.events.push(Event::Resized {
+                    width: rect.width,
+                    height: rect.height,
+                });
+                self.request(false);
+            }
+            _ => {
+                if !rect.fits(self.width, self.height) {
+                    return Err(invalid("framebuffer rectangle outside desktop"));
+                }
+                self.decoder.rectangle(
+                    &mut payload,
+                    encoding,
+                    rect,
+                    usize::from(self.width),
+                    usize::from(self.height),
+                    &mut self.pixels,
+                )?;
+                if !payload.is_empty() {
+                    return Err(invalid("extra bytes after framebuffer rectangle"));
+                }
+                self.dirty = Some(self.dirty.map_or(rect, |dirty| dirty.union(rect)));
+            }
+        }
+        Ok(())
+    }
+
+    /// `offset` に長さ付きの文字列があれば返す (消費はしない)。
+    fn text(&self, offset: usize) -> io::Result<Option<String>> {
+        let Some(head) = self.peek(offset + 4) else {
+            return Ok(None);
+        };
+        let length = u32::from_be_bytes(head[offset..].try_into().unwrap()) as usize;
+        if length > MAX_TEXT {
+            return Err(invalid("RFB text exceeds 64 KiB"));
+        }
+        Ok(self
+            .peek(offset + 4 + length)
+            .map(|bytes| String::from_utf8_lossy(&bytes[offset + 4..]).into_owned()))
+    }
+
+    /// 接続を断られた理由を読んでエラーにする。
+    fn reason(&self, offset: usize) -> io::Result<()> {
+        match self.text(offset)? {
+            Some(reason) => Err(invalid(reason)),
+            None => Ok(()),
+        }
+    }
+
+    fn send_encodings(&mut self) {
+        let quality = self.options.quality.map(|quality| -32 + i32::from(quality));
+        let formats = [
+            TIGHT,
+            ZRLE,
+            RAW,
+            COPY_RECT,
+            CURSOR,
+            DESKTOP_SIZE,
+            LAST_RECT,
+            COMPRESS_LEVEL_1,
+        ];
+        let count = (formats.len() + usize::from(quality.is_some())) as u16;
+        self.output.extend_from_slice(&[2, 0]);
+        self.output.extend_from_slice(&count.to_be_bytes());
+        for id in formats.into_iter().chain(quality) {
+            self.output.extend_from_slice(&id.to_be_bytes());
+        }
+    }
+
+    fn request(&mut self, incremental: bool) {
+        let [wh, wl] = self.width.to_be_bytes();
+        let [hh, hl] = self.height.to_be_bytes();
+        self.output
+            .extend_from_slice(&[3, u8::from(incremental), 0, 0, 0, 0, wh, wl, hh, hl]);
+    }
+}
+
+/// 矩形 1 つ分 (ヘッダーの後ろ) のバイト数。判定に足りなければ `None`。
+pub fn rect_length(encoding: i32, rect: Rect, data: &[u8]) -> io::Result<Option<usize>> {
+    let (width, height) = (usize::from(rect.width), usize::from(rect.height));
+    let mask = width.div_ceil(8) * height;
+    Ok(match encoding {
+        RAW => Some(rect.area() * 4),
+        COPY_RECT => Some(4),
+        ZRLE => data
+            .get(..4)
+            .map(|bytes| 4 + u32::from_be_bytes(bytes.try_into().unwrap()) as usize),
+        TIGHT => tight_length(rect, data)?,
+        CURSOR if width == 0 && height == 0 => Some(0),
+        CURSOR => Some(rect.area() * 4 + mask),
+        DESKTOP_SIZE | LAST_RECT => Some(0),
+        EXTENDED_DESKTOP_SIZE => data.first().map(|&screens| 4 + usize::from(screens) * 16),
+        _ => {
+            return Err(invalid(format!(
+                "unsupported RFB rectangle encoding {encoding}"
+            )));
+        }
+    })
+}
+
+fn tight_length(rect: Rect, data: &[u8]) -> io::Result<Option<usize>> {
+    let Some(&control) = data.first() else {
+        return Ok(None);
+    };
+    let mode = control >> 4;
+    let mut position = 1;
+    match mode {
+        8 => return Ok(Some(1 + 3)),
+        9 => return Ok(compact_length(&data[1..]).map(|(length, size)| 1 + size + length)),
+        0..=7 => (),
+        _ => return Err(invalid("unsupported Tight subencoding")),
+    }
+    let filter = if mode & 4 != 0 {
+        let Some(&filter) = data.get(position) else {
+            return Ok(None);
+        };
+        position += 1;
+        filter
+    } else {
+        0
+    };
+    let expected = match filter {
+        0 | 2 => rect.area() * 3,
+        1 => {
+            let Some(&count) = data.get(position) else {
+                return Ok(None);
+            };
+            let colors = usize::from(count) + 1;
+            position += 1 + colors * 3;
+            if colors == 2 {
+                usize::from(rect.width).div_ceil(8) * usize::from(rect.height)
+            } else {
+                rect.area()
+            }
+        }
+        _ => return Err(invalid("unknown Tight filter")),
+    };
+    if expected < 12 {
+        return Ok(Some(position + expected));
+    }
+    Ok(data
+        .get(position..)
+        .and_then(compact_length)
+        .map(|(length, size)| position + size + length))
+}
+
+/// Tight の可変長の長さ。値と、長さ自体のバイト数。
+fn compact_length(data: &[u8]) -> Option<(usize, usize)> {
+    let mut length = 0;
+    for (index, &byte) in data.iter().take(3).enumerate() {
+        let bits = if index == 2 { byte } else { byte & 127 };
+        length |= usize::from(bits) << (7 * index);
+        if index == 2 || byte & 128 == 0 {
+            return Some((length, index + 1));
+        }
+    }
+    None
+}
+
+fn cursor_image(rect: Rect, data: &[u8]) -> io::Result<CursorImage> {
+    if rect.width == 0 && rect.height == 0 {
+        return Ok(CursorImage::default());
+    }
+    if rect.width > MAX_CURSOR_SIDE
+        || rect.height > MAX_CURSOR_SIDE
+        || rect.x >= rect.width
+        || rect.y >= rect.height
+    {
+        return Err(invalid("invalid Cursor size or hot spot"));
+    }
+    let (width, area) = (usize::from(rect.width), rect.area());
+    let (colors, mask) = data.split_at(area * 4);
+    let stride = width.div_ceil(8);
+    let mut rgba = Vec::with_capacity(area * 4);
+    for (index, pixel) in colors.as_chunks::<4>().0.iter().enumerate() {
+        let (x, y) = (index % width, index / width);
+        let visible = mask[y * stride + x / 8] & (128 >> (x % 8)) != 0;
+        // 画素形式は RGB (リトルエンディアンの 0x00RRGGBB)。
+        rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], if visible { 255 } else { 0 }]);
+    }
+    Ok(CursorImage {
+        width: rect.width,
+        height: rect.height,
+        hot_x: rect.x,
+        hot_y: rect.y,
+        rgba,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(width: u16, height: u16) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn compact_length_reads_one_to_three_bytes() {
+        assert_eq!(compact_length(&[5]), Some((5, 1)));
+        assert_eq!(
+            compact_length(&[0x90, 0x01]),
+            Some((0x90 & 127 | 1 << 7, 2))
+        );
+        assert_eq!(compact_length(&[0xff, 0xff, 0xff]), Some((0x3f_ffff, 3)));
+        assert_eq!(compact_length(&[0x80]), None);
+    }
+
+    #[test]
+    fn tight_length_needs_only_headers() {
+        // Fill.
+        assert_eq!(tight_length(rect(8, 8), &[0x80]).unwrap(), Some(4));
+        // JPEG with a 2-byte length.
+        assert_eq!(
+            tight_length(rect(8, 8), &[0x90, 0x81, 0x01]).unwrap(),
+            Some(1 + 2 + 129)
+        );
+        // Two-color palette, 8x1 => 1 byte of bitmap, sent uncompressed.
+        let palette = [0x40, 1, 1, 0, 0, 0, 255, 255, 255];
+        assert_eq!(tight_length(rect(8, 1), &palette).unwrap(), Some(9 + 1));
+        assert_eq!(tight_length(rect(8, 1), &palette[..2]).unwrap(), None);
+        // Plain RGB, 4x4 => 48 bytes, compressed to 7.
+        assert_eq!(tight_length(rect(4, 4), &[0x00, 7]).unwrap(), Some(2 + 7));
+        assert!(tight_length(rect(4, 4), &[0xa0]).is_err());
+    }
+
+    #[test]
+    fn cursor_mask_becomes_alpha() {
+        let cursor = Rect {
+            x: 1,
+            y: 0,
+            width: 2,
+            height: 1,
+        };
+        let data = [0, 0, 255, 0, 255, 0, 0, 0, 0b1000_0000];
+        let image = cursor_image(cursor, &data).unwrap();
+        assert_eq!(image.rgba, [255, 0, 0, 255, 0, 0, 255, 0]);
+        assert_eq!((image.hot_x, image.hot_y), (1, 0));
+    }
+
+    #[test]
+    fn handshake_waits_for_complete_messages() {
+        let mut session = ClientSession::new(
+            Password::new(b"testvnc").unwrap(),
+            SessionOptions::default(),
+        )
+        .unwrap();
+        session.receive(b"RFB 003.0").unwrap();
+        assert!(session.take_output().is_empty());
+        session.receive(b"08\n").unwrap();
+        assert_eq!(session.take_output(), b"RFB 003.008\n");
+        session.receive(&[2, 1]).unwrap();
+        assert!(session.take_output().is_empty());
+        session.receive(&[2]).unwrap();
+        assert_eq!(session.take_output(), [2]);
+        session.receive(&[0; 16]).unwrap();
+        assert_eq!(session.take_output().len(), 16);
+        session.receive(&[0, 0, 0, 1, 0, 0, 0, 3, b'b']).unwrap();
+        let error = session.receive(b"ad").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "bad");
+    }
+}

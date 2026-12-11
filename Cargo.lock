@@ -663,6 +663,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruvnc-web"
+version = "0.8.6"
+dependencies = [
+ "ruvnc-rfb-core",
+]
+
+[[package]]
 name = "scoped-tls"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

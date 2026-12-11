@@ -1098,3 +1098,165 @@ fn bench_screen_encodings() {
         }
     }
 }
+
+/// Web クライアントの状態機械に、細かく区切ったバイト列を渡して `frames` 回分の更新を受け取る。
+fn drive_web_session(
+    mut stream: TcpStream,
+    quality: Option<u8>,
+    frames: usize,
+) -> ruvnc_rfb_core::session::ClientSession {
+    use ruvnc_rfb_core::session::{ClientSession, Event, SessionOptions};
+    let mut session = ClientSession::new(
+        Password::new(b"testvnc").unwrap(),
+        SessionOptions { quality },
+    )
+    .unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let sizes = [1, 3, 7, 64, 4096, 65536];
+    let mut buffer = vec![0; 65536];
+    let (mut reads, mut seen) = (0, 0);
+    loop {
+        let output = session.take_output();
+        if !output.is_empty() {
+            stream.write_all(&output).unwrap();
+        }
+        seen += session
+            .take_events()
+            .iter()
+            .filter(|event| **event == Event::Frame)
+            .count();
+        if seen >= frames {
+            return session;
+        }
+        let read = stream
+            .read(&mut buffer[..sizes[reads % sizes.len()]])
+            .unwrap();
+        assert!(read > 0, "server closed the connection");
+        reads += 1;
+        session.receive(&buffer[..read]).unwrap();
+    }
+}
+
+fn serve_quietly(server: TcpStream, desktop: Box<dyn Desktop + Send>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        // The viewer is dropped mid-update; a reset is the expected end.
+        let _ = serve(
+            server,
+            &Password::new(b"testvnc").unwrap(),
+            || Ok(desktop),
+            || {},
+        );
+    })
+}
+
+#[test]
+fn web_session_decodes_lossless_updates_from_fragmented_reads() {
+    struct Animation {
+        pixels: Vec<u32>,
+        step: u32,
+    }
+    fn frame(step: u32, i: usize) -> u32 {
+        let (x, y) = ((i % 300) as u32, (i / 300) as u32);
+        if y < 100 {
+            // Many colors: zlib with full color or gradient.
+            ((x * 3 + step) & 255) << 16 | ((y * 5) & 255) << 8 | ((x ^ y ^ step) & 255)
+        } else {
+            // Few colors: palette and fill.
+            [0x00ff_ffff, 0x0000_00ff, 0x0012_3456][((x / 20 + step) % 3) as usize]
+        }
+    }
+    impl Desktop for Animation {
+        fn size(&self) -> (u16, u16) {
+            (300, 200)
+        }
+        fn name(&self) -> &str {
+            "web session test"
+        }
+        fn pixels(&self) -> &[u32] {
+            &self.pixels
+        }
+        fn refresh(&mut self) -> io::Result<bool> {
+            self.step += 1;
+            for (i, pixel) in self.pixels.iter_mut().enumerate() {
+                *pixel = frame(self.step, i);
+            }
+            Ok(true)
+        }
+    }
+    let (server, client) = local_pair();
+    let worker = serve_quietly(
+        server,
+        Box::new(Animation {
+            pixels: vec![0; 300 * 200],
+            step: 0,
+        }),
+    );
+    let session = drive_web_session(client, None, 3);
+    assert_eq!((session.width(), session.height()), (300, 200));
+    let pixels = session.pixels();
+    assert!(
+        (1..=20).any(|step| pixels.iter().enumerate().all(|(i, &p)| p == frame(step, i))),
+        "decoded pixels match no animation step"
+    );
+    drop(session);
+    worker.join().unwrap();
+}
+
+#[test]
+fn web_session_matches_native_client_with_jpeg() {
+    struct Photo(Vec<u32>);
+    impl Desktop for Photo {
+        fn size(&self) -> (u16, u16) {
+            (256, 160)
+        }
+        fn name(&self) -> &str {
+            "photo"
+        }
+        fn pixels(&self) -> &[u32] {
+            &self.0
+        }
+        fn refresh(&mut self) -> io::Result<bool> {
+            Ok(false)
+        }
+    }
+    let photo = || {
+        Box::new(Photo(
+            (0..256 * 160_u32)
+                .map(|i| {
+                    let (x, y) = (i % 256, i / 256);
+                    let noise = (x * 7919 + y * 104_729) % 37;
+                    ((x + noise) & 255) << 16 | ((y + noise) & 255) << 8 | (((x + y) / 2) & 255)
+                })
+                .collect(),
+        ))
+    };
+    let (server, client) = local_pair();
+    let worker = serve_quietly(server, photo());
+    let mut native = Client::with_options(
+        client,
+        &Password::new(b"testvnc").unwrap(),
+        ClientOptions {
+            encoding: Encoding::Tight,
+            quality: Some(6),
+            adaptive_quality: false,
+            ..ClientOptions::default()
+        },
+    )
+    .unwrap();
+    let expected = native.update(false).unwrap().to_vec();
+    assert!(native.encoding_counts()[3] > 0, "Tight was not used");
+    drop(native);
+    worker.join().unwrap();
+
+    let (server, client) = local_pair();
+    let worker = serve_quietly(server, photo());
+    let session = drive_web_session(client, Some(6), 1);
+    assert!(
+        session.pixels() == expected.as_slice(),
+        "web session differs"
+    );
+    drop(session);
+    worker.join().unwrap();
+}

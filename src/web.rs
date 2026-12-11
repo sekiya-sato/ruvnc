@@ -261,7 +261,9 @@ fn websocket(
         accept_key(key)
     );
     (&stream).write_all(response.as_bytes())?;
+    // 複製したソケットの設定は共有されないことがあるため、読み取り側にも設定する。
     stream.set_read_timeout(None)?;
+    reader.get_ref().set_read_timeout(None)?;
     stream.set_write_timeout(Some(HEAD_TIMEOUT))?;
     crate::log_info!("{who}: screen connected (RFB over WebSocket)");
 
