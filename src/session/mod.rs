@@ -173,7 +173,7 @@ pub(crate) fn runtime() -> io::Result<tokio::runtime::Runtime> {
 
 // Keep the existing blocking RFB codec isolated from TLS. Only the exact TCP endpoint
 // we created can become the local side of the tunnel; nothing is bound outside loopback.
-fn local_pair() -> io::Result<(TcpStream, TcpStream)> {
+pub(crate) fn local_pair() -> io::Result<(TcpStream, TcpStream)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let endpoint = TcpStream::connect(listener.local_addr()?)?;
     let expected = endpoint.local_addr()?;

@@ -78,7 +78,8 @@ crates/rfb-core/           OS・ネットワーク・時刻に依存しない RF
   src/message.rs           メッセージの組み立てと解析 (Web クライアント実装時に追加)
   src/framer.rs            矩形がそろったかの判定 (Web クライアント実装時に追加)
 src/                       既存の exe。rfb-core を使う
-  server/web.rs            HTTP 静的配信、WebSocket (RFC 6455)、RFB への橋渡し
+  web.rs                   HTTP 静的配信、WebSocket (RFC 6455)、RFB への橋渡し
+  server/mod.rs            --web-port / --web-root の解釈と待ち受けの起動
 web/                       crate ruvnc-web (cdylib、wasm-bindgen)
   src/lib.rs               JS に公開する API
   src/session.rs           状態遷移 Version → Auth → Init → Normal
@@ -90,7 +91,7 @@ scripts/build-web.ps1      wasm-bindgen で web/dist を作る
 
 - WebSocket は自前で実装する。開始時の応答に使う SHA-1 は ring の `SHA1_FOR_LEGACY_USE_ONLY` を使い、依存を増やさない。
 - 静的ファイルは exe に埋め込まず、設定したフォルダーから配信する。既定は exe と同じ場所の `web/` とし、exe のビルドが WASM のビルドに依存しないようにする。
-- サーバー設定には `web_port` (省略時は無効) と `web_root` を追加する。実装時に README の手順と JSON 例にも反映する。
+- サーバー設定には `web_port` (省略時は無効) と `web_root` を追加する。web リスナーは `listen` の値によらず 127.0.0.1 だけで待ち受け、TLS の有無にかかわらず互換モードの RFB を橋渡しする。
 
 ## 6. 実装手順
 

@@ -39,3 +39,4 @@ pub mod transfer;
 #[cfg(windows)]
 pub mod uac;
 pub mod update;
+pub mod web;

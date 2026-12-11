@@ -12,6 +12,7 @@ const USAGE: &str = "ruvnc server [--listen IP] [--port PORT] [--display NUMBER]
 --gpu-kbps N: enable experimental GPU H.264 video with the specified target bitrate (kbit/s)
 --uac: run from an administrator console so the viewer can answer UAC prompts (--service uses this by default, like UltraVNC; --no-uac runs the worker as the signed-in user)
 TLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--enable-audio [--audio-port PORT]] [--update-key FILE] [--enable-file-transfer]
+Web client: --web-port PORT [--web-root DIR] (listens on 127.0.0.1 only, for an SSH tunnel)
 Shares the Windows primary display via DXGI. Defaults: 127.0.0.1:5900.";
 
 /// `ruvnc server` の設定。`ruvnc.json` の値をコマンドライン引数で上書きしたもの。
@@ -31,6 +32,9 @@ struct ServerArgs {
     file_transfer: bool,
     update_key: Option<PathBuf>,
     gpu_kbps: Option<u32>,
+    /// Web クライアント用の待ち受けポート (127.0.0.1 固定)。
+    web_port: Option<u16>,
+    web_root: Option<PathBuf>,
     /// SYSTEM 権限の補助プロセス (UAC の画面も扱う) で動かす。
     uac: bool,
     /// 内部用: LocalSystem の補助プロセスが入力デスクトップに追従する。
@@ -62,6 +66,8 @@ impl ServerArgs {
             file_transfer: config.enable_file_transfer,
             update_key: config.update_key,
             gpu_kbps: config.gpu_kbps,
+            web_port: config.web_port,
+            web_root: config.web_root,
             uac: false,
             secure_desktop: false,
             service: false,
@@ -94,6 +100,9 @@ impl ServerArgs {
                 "--audio-port" => this.audio_port = Some(value("audio port")?.parse()?),
                 "--update-key" => this.update_key = Some(value("update public key")?.into()),
                 "--gpu-kbps" => this.gpu_kbps = Some(value("GPU video bitrate")?.parse()?),
+                "--web-port" => this.web_port = Some(value("web port")?.parse()?),
+                "--web-root" => this.web_root = Some(value("web folder")?.into()),
+                "--no-web" => this.web_port = None,
                 "--test-pattern" => this.test_pattern = true,
                 "--no-test-pattern" => this.test_pattern = false,
                 "--service" => this.service = true,
@@ -117,6 +126,16 @@ impl ServerArgs {
         // 待機中のサーバーへ接続できなくなる。--no-uac で従来どおり利用者の権限にできる。
         this.uac = uac.unwrap_or(this.service && !this.test_pattern);
         Ok(Some(this))
+    }
+
+    /// PWA のフォルダー。省略時は EXE と同じ場所の `web`。
+    fn web_root(&self) -> PathBuf {
+        self.web_root.clone().unwrap_or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("web")))
+                .unwrap_or_else(|| PathBuf::from("web"))
+        })
     }
 
     fn validate(&self) -> Result<(), &'static str> {
@@ -144,6 +163,15 @@ impl ServerArgs {
         }
         if self.allow_sas && (self.test_pattern || self.view_only) {
             return Err("--allow-sas requires an interactive desktop session");
+        }
+        if self.web_port == Some(0)
+            || (self.web_port.is_some()
+                && [Some(self.port), self.audio_port].contains(&self.web_port))
+        {
+            return Err("--web-port must be nonzero and differ from the screen and audio ports");
+        }
+        if self.web_root.is_some() && self.web_port.is_none() {
+            return Err("--web-root requires --web-port");
         }
         if self.audio_port == Some(0) || (self.audio_port.is_some() && !self.audio) {
             return Err("--audio-port requires --enable-audio and a nonzero port");
@@ -223,6 +251,13 @@ impl ServerArgs {
         if let Some(rate) = self.gpu_kbps {
             options.extend(["--gpu-kbps".into(), rate.to_string()]);
         }
+        if let Some(port) = self.web_port {
+            options.extend(["--web-port".into(), port.to_string()]);
+        }
+        // 省略時はワーカーが自分の EXE の隣の web を使う。指定時はフォルダーを配置しないため絶対パスで渡す。
+        if let (Some(_), Some(root)) = (self.web_port, &self.web_root) {
+            options.extend(["--web-root".into(), path_text(&std::path::absolute(root)?)?]);
+        }
         for (flag, path) in [
             ("--tls-ca", self.tls.ca.as_deref()),
             ("--tls-cert", self.tls.cert.as_deref()),
@@ -270,6 +305,7 @@ pub fn run(args: impl Iterator<Item = String>, config: crate::config::ServerConf
         }
     };
     let vnc_password = ruvnc::rfb::Password::new(password.as_bytes())?;
+    let web_password = ruvnc::rfb::Password::new(password.as_bytes())?;
     if args.service || args.uac {
         let options = args.worker_arguments(password)?;
         if args.service {
@@ -293,13 +329,16 @@ pub fn run(args: impl Iterator<Item = String>, config: crate::config::ServerConf
         gpu_kbps,
         ..
     } = args;
-    let desktop = ruvnc::rfb::SharedDesktop::new(move || {
+    let desktop = Arc::new(ruvnc::rfb::SharedDesktop::new(move || {
         if test_pattern {
             Ok(ruvnc::rfb::test_desktop())
         } else {
             open_desktop(view_only, allow_sas, display, secure_desktop, gpu_kbps)
         }
-    });
+    }));
+    if let Some(port) = args.web_port {
+        serve_web(port, args.web_root(), desktop.clone(), web_password)?;
+    }
     if args.tls.configured() {
         let policy = args
             .update_key
@@ -330,7 +369,7 @@ pub fn run(args: impl Iterator<Item = String>, config: crate::config::ServerConf
 /// 互換モード: TLS なしの RFB を待ち受け、接続ごとにスレッドを起こす。
 fn serve_plain<F>(
     args: &ServerArgs,
-    desktop: ruvnc::rfb::SharedDesktop<F>,
+    desktop: Arc<ruvnc::rfb::SharedDesktop<F>>,
     password: ruvnc::rfb::Password,
 ) -> AppResult
 where
@@ -347,7 +386,6 @@ where
         },
         listener.local_addr()?
     );
-    let desktop = Arc::new(desktop);
     let password = Arc::new(password);
     let slots = Arc::new(tokio::sync::Semaphore::new(ruvnc::rfb::MAX_CONNECTIONS));
     for connection in listener.incoming() {
@@ -382,6 +420,62 @@ where
             })?;
     }
     Ok(())
+}
+
+/// Web クライアント用: 127.0.0.1 で PWA の配信と RFB over WebSocket を待ち受けるスレッドを起こす。
+fn serve_web<F>(
+    port: u16,
+    root: PathBuf,
+    desktop: Arc<ruvnc::rfb::SharedDesktop<F>>,
+    password: ruvnc::rfb::Password,
+) -> io::Result<()>
+where
+    F: Fn() -> io::Result<Box<dyn ruvnc::rfb::Desktop + Send>> + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    ruvnc::log_info!(
+        "Web client listening on http://{} (files from {})",
+        listener.local_addr()?,
+        root.display()
+    );
+    if !root.join("index.html").is_file() {
+        ruvnc::log_error!("web: {} has no index.html", root.display());
+    }
+    let slots = Arc::new(tokio::sync::Semaphore::new(ruvnc::rfb::MAX_CONNECTIONS));
+    let handler: Arc<ruvnc::web::RfbHandler> = Arc::new(move |stream, who: String| {
+        let Ok(_slot) = slots.clone().try_acquire_owned() else {
+            ruvnc::log_error!("{who}: rejected (too many connections)");
+            return;
+        };
+        let started = std::time::Instant::now();
+        let mut first = true;
+        let result = ruvnc::rfb::serve(
+            stream,
+            &password,
+            || desktop.connect(),
+            || {
+                if first {
+                    ruvnc::log_info!("{who}: sent first framebuffer");
+                    first = false;
+                }
+            },
+        );
+        ruvnc::log::closed(&who, "screen", started, &result);
+    });
+    std::thread::Builder::new()
+        .name("ruvnc-web-listen".into())
+        .spawn(move || {
+            if let Err(error) = ruvnc::web::serve(listener, Some(root), handler) {
+                ruvnc::log_error!("web: listener stopped: {error}");
+            }
+        })?;
+    Ok(())
+}
+
+fn path_text(path: &std::path::Path) -> io::Result<String> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| io::Error::other("path is not Unicode"))
 }
 
 fn open_desktop(
@@ -466,5 +560,23 @@ mod tests {
                 .is_err()
         );
         assert!(parse(&["--test-pattern"]).validate().is_ok());
+    }
+
+    #[test]
+    fn web_port_is_validated_and_forwarded() {
+        assert!(parse(&["--web-port", "0"]).validate().is_err());
+        assert!(parse(&["--web-port", "5900"]).validate().is_err());
+        assert!(parse(&["--web-root", "web"]).validate().is_err());
+        let mut args = parse(&["--web-port", "5800", "--web-root", "pwa"]);
+        assert!(args.validate().is_ok());
+        let worker = args.worker_arguments("test".into()).unwrap();
+        let at = worker.iter().position(|arg| arg == "--web-port").unwrap();
+        assert_eq!(worker[at + 1], "5800");
+        let at = worker.iter().position(|arg| arg == "--web-root").unwrap();
+        assert!(std::path::Path::new(&worker[at + 1]).is_absolute());
+        let worker = parse(&["--web-port", "5800"])
+            .worker_arguments("test".into())
+            .unwrap();
+        assert!(!worker.iter().any(|arg| arg == "--web-root"));
     }
 }

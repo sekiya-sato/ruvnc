@@ -121,6 +121,10 @@ pub struct ServerConfig {
     pub update_key: Option<PathBuf>,
     /// 省略時は `--service` で登録するときだけ有効 (UltraVNC と同じく SYSTEM でワーカーを動かす)。
     pub uac: Option<bool>,
+    /// Web クライアント (PWA) 用の待ち受けポート。127.0.0.1 だけで待ち受ける。省略時は無効。
+    pub web_port: Option<u16>,
+    /// PWA のファイルを置いたフォルダー。省略時は EXE と同じ場所の `web`。
+    pub web_root: Option<PathBuf>,
     #[serde(flatten)]
     pub(crate) unknown: Unknown,
 }
