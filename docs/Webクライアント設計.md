@@ -37,7 +37,7 @@ ConnectBot のポート転送で 5800 → 127.0.0.1:5800 を設定する
 
 既存の `src/rfb/client.rs` は `TcpStream`、ブロッキングの `Read`、`std::time::Instant` と `thread::sleep` に依存する。`wasm32-unknown-unknown` ではこれらが使えないため、そのままは載らない。一方、コーデック (Tight、ZRLE、Raw)、ピクセル形式、DES による VNC 認証は純 Rust で、flate2 (zlib-rs)、jpeg-decoder、des はどれも WASM でビルドできる。
 
-そこで、OS、ネットワーク、時刻に依存しない部分を `crates/rfb-core` に切り出し、exe と Web クライアントの両方から使う。サーバー用のエンコーダーは feature `encode` で分け、Web クライアントのビルドには含めない。
+そこで、OS、ネットワーク、時刻に依存しない部分を `crates/rfb-core` に切り出し、exe と Web クライアントの両方から使う。サーバー用のエンコーダーは feature `server` で分け、Web クライアントのビルドには含めない。
 
 ## 4. Web クライアントの構成
 
@@ -60,7 +60,16 @@ zlib の状態は巻き戻せないため、途中まで読んで足りなけれ
 - タッチは次のように割り当てる。タップは左クリック、長押しは右クリック、2 本指のドラッグはホイール、ピンチは手元での拡大とする。トラックパッド風の操作モードも用意する。
 - キー入力は隠した input 要素で `beforeinput` と `compositionend` を拾う。日本語 IME で確定した文字は Unicode keysym (`0x0100_0000 | コードポイント`) で送る。サーバーはこの形式にすでに対応している。
 - Ctrl、Alt、Win、Esc、Tab、F キー、Ctrl+Alt+Del はツールバーに置く。
-- クリップボードはボタン操作で `navigator.clipboard` を呼ぶ。ブラウザの制約上、ユーザーの操作が必要である。
+- クリップボードは拡張クリップボード (UTF-8) でやり取りし、相手が対応していなければ Latin-1 の従来形式で送る。プロトコルの処理は exe と同じ `rfb-core::clipboard` を使う。手元への書き込みはページにフォーカスがあれば自動で行い、できなければメニューのボタンで行う。手元からの送信は、ブラウザの制約上ボタン操作で `navigator.clipboard.readText` を呼ぶ。
+
+### 画質と適応制御
+
+exe のクライアントと同じ回線の推定 (`rfb-core::pace`) を使う。WASM では時刻を取れないため、Worker が `performance.now()` を受信のたびに渡す。更新の先頭と同じかたまりで届いたバイトは届くまでの時間が分からないので、推定には使わない。回線に収まる間隔まで次の差分要求を送らずに待ち、送ってよい時刻は Worker のタイマーで `tick` を呼んで知らせる。
+
+### 複数ディスプレイと仮想デスクトップ
+
+- 仮想デスクトップは exe と同じ疑似エンコーディングで一覧を受け取り、Ctrl+Win+←/→ を送って切り替える。
+- 複数ディスプレイは、サーバーが `--display` で表示するディスプレイを決め、クライアントから切り替えるプロトコルを持たない。Web クライアントでも対象外とする。
 
 ### 接続設定
 
@@ -73,8 +82,11 @@ Cargo.toml                 [workspace] members = [".", "crates/rfb-core", "web"]
 crates/rfb-core/           OS・ネットワーク・時刻に依存しない RFB の中核
   src/lib.rs               Rect、読み取り補助、上限値
   src/pixel.rs             ピクセル形式
-  src/codec/               Tight、ZRLE、Raw (エンコーダーは feature "encode")
+  src/codec/               Tight、ZRLE、Raw (エンコーダーは feature "server")
   src/auth.rs              DES による VNC 認証
+  src/clipboard.rs         拡張クリップボード (UTF-8) と従来形式
+  src/desktops.rs          仮想デスクトップの一覧
+  src/pace.rs              回線の推定、更新の間隔、画質の自動調整 (時刻は呼び出し側が渡す)
   src/session.rs           ブロッキングしないクライアントの状態機械と、矩形がそろったかの判定
 src/                       既存の exe。rfb-core を使う
   web.rs                   HTTP 静的配信、WebSocket (RFC 6455)、RFB への橋渡し
@@ -96,7 +108,7 @@ scripts/build-web.ps1      WASM をビルドして web/dist を作る
 1. `crates/rfb-core` を切り出す。動作は変えず、`cargo test --locked` と `cargo clippy --locked --all-targets` が通ること、rfb-core が `wasm32-unknown-unknown` でビルドできることを確認する。
 2. サーバーに web リスナー (WebSocket と静的配信) を追加する。開始時のやり取りと WebSocket の枠の処理を単体テストで確認する。
 3. WASM クライアントの最小版を作る。対象は接続と VNC 認証、Tight / ZRLE / Raw / CopyRect / Cursor / DesktopSize、タッチ入力とキー入力、PWA としてのインストールとする。
-4. クリップボード、画質と適応制御、複数ディスプレイと仮想デスクトップの切り替えを追加する。
+4. クリップボード、画質と適応制御、仮想デスクトップの切り替えを追加する。複数ディスプレイの切り替えはサーバー側にプロトコルがないため対象外とした。
 5. 後続検討: 音声 (WS の別経路と WebCodecs の Opus、AudioWorklet)、H.264 (WebCodecs の VideoDecoder)、ファイル転送。
 
 ## 7. 懸念点

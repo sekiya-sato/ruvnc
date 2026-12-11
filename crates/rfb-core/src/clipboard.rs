@@ -9,11 +9,11 @@ use std::sync::Arc;
 
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 
-use super::{read_array, read_u32};
+use crate::{read_array, read_u32};
 
-pub(super) const EXTENDED_CLIPBOARD: i32 = 0xC0A1_E5CE_u32 as i32;
-pub(super) const SERVER_CUT_TEXT: u8 = 3;
-pub(super) const CLIENT_CUT_TEXT: u8 = 6;
+pub const EXTENDED_CLIPBOARD: i32 = 0xC0A1_E5CE_u32 as i32;
+pub const SERVER_CUT_TEXT: u8 = 3;
+pub const CLIENT_CUT_TEXT: u8 = 6;
 
 /// 送受信するテキストの上限 (UTF-8 のバイト数)。
 pub const MAX_CLIPBOARD: usize = 1 << 20;
@@ -50,7 +50,7 @@ pub struct ClipboardAccess {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum CutText {
+pub enum CutText {
     Caps {
         flags: u32,
         text_limit: u32,
@@ -66,7 +66,7 @@ pub(super) enum CutText {
 }
 
 /// メッセージ種別の 1 バイトを読んだ後の cut text を読む。
-pub(super) fn read(stream: &mut impl Read) -> io::Result<CutText> {
+pub fn read(stream: &mut impl Read) -> io::Result<CutText> {
     read_array::<3>(stream)?;
     let length = read_u32(stream)?;
     if (length as i32) >= 0 {
@@ -187,7 +187,7 @@ fn extended(kind: u8, flags: u32, data: &[u8]) -> Vec<u8> {
     message
 }
 
-pub(super) fn caps(kind: u8) -> Vec<u8> {
+pub fn caps(kind: u8) -> Vec<u8> {
     extended(kind, OUR_CAPS, &(MAX_CLIPBOARD as u32).to_be_bytes())
 }
 
@@ -234,7 +234,7 @@ fn legacy(kind: u8, text: &str) -> Option<Vec<u8>> {
 
 /// 受信したメッセージへの対応。
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Response {
+pub struct Response {
     /// ローカルのクリップボードに設定するテキスト。
     pub set: Option<String>,
     /// 相手へ返すメッセージ。
@@ -243,7 +243,7 @@ pub(super) struct Response {
 
 /// 相手のクリップボード機能。
 #[derive(Debug)]
-pub(super) struct Peer {
+pub struct Peer {
     /// 自分が送るメッセージの種別 (ServerCutText または ClientCutText)。
     kind: u8,
     pub extended: bool,

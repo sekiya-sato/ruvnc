@@ -29,6 +29,8 @@ const cursor = { x: 0, y: 0, hotX: 0, hotY: 0, width: 0, height: 0 };
 let worker = null;
 let mode = localStorage.getItem('mode') || 'touch';
 let buttons = 0;
+let remoteText = null;
+let desktopList = { names: [], current: -1 };
 const sticky = { ctrl: false, alt: false, shift: false };
 const pressedKeys = new Map();
 
@@ -424,7 +426,11 @@ function connect(event) {
   const password = $('password').value;
   if (!password) return;
   const quality = Number($('quality').value);
+  const adaptive = $('adaptive').checked;
   localStorage.setItem('quality', String(quality));
+  localStorage.setItem('adaptive', adaptive ? '1' : '0');
+  $('menuQuality').value = String(quality);
+  $('menuAdaptive').checked = adaptive;
   setMode($('mode').value);
   status('接続しています…', true);
   $('go').disabled = true;
@@ -440,7 +446,7 @@ function connect(event) {
   worker.onmessage = onWorkerMessage;
   worker.onerror = (error) => closed(`Worker のエラー: ${error.message}`);
   worker.postMessage(
-    { type: 'open', url: `${protocol}//${location.host}/ws`, password, quality, canvas: offscreen },
+    { type: 'open', url: `${protocol}//${location.host}/ws`, password, quality, adaptive, canvas: offscreen },
     [offscreen],
   );
 }
@@ -449,6 +455,10 @@ function closed(reason) {
   if (worker) worker.terminate();
   worker = null;
   document.title = 'ruVNC';
+  $('menu').hidden = true;
+  remoteText = null;
+  $('copyButton').disabled = true;
+  setDesktops({ names: [], current: -1 });
   releaseKeys();
   buttons = 0;
   showViewer(false);
@@ -476,7 +486,16 @@ function onWorkerMessage(event) {
       setCursor(message);
       break;
     case 'clipboard':
-      if (navigator.clipboard && document.hasFocus()) navigator.clipboard.writeText(message.text).catch(() => {});
+      receivedText(message.text);
+      break;
+    case 'clipboardSent':
+      toast(message.ok ? '相手のクリップボードに送りました' : '送れませんでした (大きすぎるか、相手が受け付けていません)');
+      break;
+    case 'desktops':
+      setDesktops(message);
+      break;
+    case 'stats':
+      showStats(message);
       break;
     case 'closed':
       closed(message.reason);
@@ -513,6 +532,89 @@ function setCursor({ width, height, hotX, hotY, rgba }) {
   placeCursor();
 }
 
+/// 相手のクリップボードが変わった。手元へコピーできればする。できなければメニューから行う。
+function receivedText(text) {
+  remoteText = text;
+  $('copyButton').disabled = false;
+  if (!navigator.clipboard || !document.hasFocus()) {
+    toast('相手のクリップボードを受け取りました (≡ の「相手 → 手元」でコピー)');
+    return;
+  }
+  navigator.clipboard.writeText(text)
+    .then(() => toast('相手のクリップボードをコピーしました'))
+    .catch(() => toast('相手のクリップボードを受け取りました (≡ の「相手 → 手元」でコピー)'));
+}
+
+async function pasteToRemote() {
+  if (!navigator.clipboard || !navigator.clipboard.readText) {
+    toast('このブラウザではクリップボードを読めません');
+    return;
+  }
+  try {
+    const text = await navigator.clipboard.readText();
+    if (!text) {
+      toast('手元のクリップボードにテキストがありません');
+      return;
+    }
+    send({ type: 'clipboard', text });
+  } catch {
+    toast('クリップボードの読み取りが許可されていません');
+  }
+}
+
+async function copyFromRemote() {
+  if (remoteText === null) return;
+  try {
+    await navigator.clipboard.writeText(remoteText);
+    toast('手元のクリップボードにコピーしました');
+  } catch {
+    toast('クリップボードへの書き込みが許可されていません');
+  }
+}
+
+function setDesktops({ names, current }) {
+  desktopList = { names, current };
+  const box = $('desktops');
+  box.replaceChildren(...names.map((name, index) => {
+    const button = document.createElement('button');
+    button.textContent = name || `デスクトップ ${index + 1}`;
+    button.dataset.desktop = String(index);
+    button.classList.toggle('on', index === current);
+    return button;
+  }));
+  // 切り替えには表示中のデスクトップが分かっている必要がある。
+  $('desktopSection').hidden = names.length < 2 || current < 0;
+}
+
+function showStats({ kbps, rate, quality }) {
+  const parts = [];
+  parts.push(kbps >= 0 ? `回線 約 ${kbps >= 1000 ? `${(kbps / 1000).toFixed(1)} Mbit/s` : `${Math.round(kbps)} kbit/s`}` : '回線 測定中');
+  parts.push(rate >= 0 ? `更新 ${rate.toFixed(1)} 回/秒に間引き` : '更新 間引きなし');
+  parts.push(quality >= 0 ? `JPEG 画質 ${quality}` : '可逆');
+  $('stats').textContent = parts.join(' / ');
+}
+
+function changeQuality() {
+  const quality = Number($('menuQuality').value);
+  const adaptive = $('menuAdaptive').checked;
+  send({ type: 'quality', quality, adaptive });
+}
+
+function onMenu(event) {
+  const button = event.target.closest('button');
+  if (!button) return;
+  if (button.dataset.desktop !== undefined) {
+    send({ type: 'desktop', index: Number(button.dataset.desktop) });
+    $('menu').hidden = true;
+  } else if (button.dataset.action === 'paste') {
+    pasteToRemote();
+  } else if (button.dataset.action === 'copy') {
+    copyFromRemote();
+  } else if (button.dataset.action === 'menu') {
+    $('menu').hidden = true;
+  }
+}
+
 function setMode(value) {
   mode = value === 'trackpad' ? 'trackpad' : 'touch';
   localStorage.setItem('mode', mode);
@@ -529,6 +631,8 @@ function onBar(event) {
     setSticky(mod, !sticky[mod]);
   } else if (key) {
     withModifiers([BUTTON_KEYS[key]]);
+  } else if (action === 'menu') {
+    $('menu').hidden = !$('menu').hidden;
   } else if (action === 'keyboard') {
     const keys = $('keys');
     if (document.activeElement === keys) keys.blur();
@@ -549,6 +653,10 @@ function onBar(event) {
 function init() {
   $('target').textContent = location.host;
   $('quality').value = localStorage.getItem('quality') ?? '6';
+  $('adaptive').checked = localStorage.getItem('adaptive') !== '0';
+  $('menu').addEventListener('click', onMenu);
+  $('menuQuality').addEventListener('change', changeQuality);
+  $('menuAdaptive').addEventListener('change', changeQuality);
   setMode(mode);
   $('form').addEventListener('submit', connect);
   const stage = $('stage');

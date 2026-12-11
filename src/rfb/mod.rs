@@ -1,6 +1,4 @@
 mod client;
-mod clipboard;
-mod desktops;
 mod server;
 mod shared;
 pub use shared::{MAX_CONNECTIONS, SharedDesktop};
@@ -8,14 +6,14 @@ pub use shared::{MAX_CONNECTIONS, SharedDesktop};
 pub use client::{
     Client, ClientOptions, ClipboardLink, CursorShape, Encoding, MAX_CURSOR_SIDE, Traffic,
 };
-pub use clipboard::{ClipboardAccess, LocalClipboard, MAX_CLIPBOARD};
-pub use desktops::{MAX_DESKTOPS, VirtualDesktops};
+pub use ruvnc_rfb_core::clipboard::{ClipboardAccess, LocalClipboard, MAX_CLIPBOARD};
+pub use ruvnc_rfb_core::desktops::{MAX_DESKTOPS, VirtualDesktops};
 pub use ruvnc_rfb_core::Password;
 pub(crate) use server::serve_initialized;
 pub use server::{Damage, Desktop, MoveRect, serve, serve_test_screen, test_desktop};
 
 use ruvnc_rfb_core::{
-    MAX_RECTANGLES, PixelFormat, Version, auth, codec, invalid, read_array, read_text, read_u32,
+    MAX_RECTANGLES, clipboard, desktops, PixelFormat, Version, auth, codec, invalid, read_array, read_text, read_u32,
 };
 pub use ruvnc_rfb_core::{Rect, framebuffer_area};
 use std::io::{self, Write};

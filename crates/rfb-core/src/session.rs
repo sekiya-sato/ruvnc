@@ -5,23 +5,46 @@
 //! 巻き戻せないため)、そろった矩形だけを `Decoder` に渡す。
 
 use std::io;
+use std::time::Duration;
 
+use crate::clipboard::{self, CLIENT_CUT_TEXT, EXTENDED_CLIPBOARD, Peer};
 use crate::codec::{
     COPY_RECT, CURSOR, DESKTOP_SIZE, Decoder, EXTENDED_DESKTOP_SIZE, LAST_RECT, RAW, TIGHT, ZRLE,
 };
+use crate::desktops::{self, VIRTUAL_DESKTOPS, VirtualDesktops};
+use crate::pace::{FramePacer, LinkSpeed, QUALITY_HOLD, quality_for};
 use crate::{MAX_RECTANGLES, MAX_TEXT, Password, PixelFormat, Rect, framebuffer_area, invalid};
 
 /// 1 辺の上限。これより大きいカーソルは不正として扱う。
 pub const MAX_CURSOR_SIDE: u16 = 256;
-/// サーバーのクリップボード文字列の上限。
+/// サーバーのクリップボードのメッセージの上限 (これを超えると切断する)。上限内でも
+/// `clipboard::MAX_CLIPBOARD` を超えるテキストは読み捨てる。
 const MAX_CUT_TEXT: usize = 16 * 1024 * 1024;
+const CONTROL: u32 = 0xffe3;
+const SUPER: u32 = 0xffeb;
+const LEFT: u32 = 0xff51;
+const RIGHT: u32 = 0xff53;
 /// Tight の圧縮レベル 1 (低遅延)。
 const COMPRESS_LEVEL_1: i32 = -255;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct SessionOptions {
-    /// JPEG の画質 0～9。`None` は可逆圧縮だけ。
+    /// JPEG の画質 0～9。`None` は可逆圧縮だけ。自動調整では上限になる。
     pub quality: Option<u8>,
+    /// 回線の推定に合わせて JPEG の画質を下げる。
+    pub adaptive_quality: bool,
+    /// 自動調整で下げる下限。
+    pub min_quality: u8,
+}
+
+impl Default for SessionOptions {
+    fn default() -> Self {
+        Self {
+            quality: None,
+            adaptive_quality: false,
+            min_quality: 1,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -42,8 +65,12 @@ pub enum Event {
     /// カーソルの形が変わった (`cursor` で取り出す)。
     Cursor,
     Bell,
-    /// サーバーのクリップボード (Latin-1 の文字列)。
+    /// サーバーのクリップボード。改行は CRLF。
     ServerText(String),
+    /// 仮想デスクトップの一覧か、表示中のデスクトップが変わった (`desktops` で取り出す)。
+    Desktops,
+    /// 自動調整で JPEG の画質が変わった。
+    Quality(u8),
 }
 
 /// RGBA のカーソル画像。大きさ 0 は非表示。
@@ -92,6 +119,30 @@ pub struct ClientSession {
     pixels: Vec<u32>,
     dirty: Option<Rect>,
     cursor: CursorImage,
+    clipboard: Peer,
+    /// 手元から送ったテキスト。サーバーの要求に応えるために残す。
+    local_text: Option<String>,
+    desktops: Option<VirtualDesktops>,
+    /// 呼び出し側が渡した現在の時刻。
+    now: Duration,
+    link: LinkSpeed,
+    pacer: FramePacer,
+    /// 自動調整で使っている画質 (`options.quality` は上限)。
+    quality: Option<u8>,
+    quality_changed: Option<Duration>,
+    /// 受信中の更新の開始時刻と、そこまでのバイト数。
+    update_started: Duration,
+    update_bytes: u64,
+    /// これまでに受け取ったバイト数と、処理したバイト数。
+    received: u64,
+    consumed: u64,
+    /// 更新の先頭を含むかたまりの終わり。回線の推定は、ここより後に届いたバイトで行う。
+    measure_from: u64,
+    requested_at: Option<Duration>,
+    /// 回線に合わせた間隔で、次の差分要求を送ってよい時刻。
+    not_before: Option<Duration>,
+    /// 間隔を空けるために送らずにいる差分要求がある。
+    request_pending: bool,
 }
 
 impl ClientSession {
@@ -114,7 +165,45 @@ impl ClientSession {
             pixels: Vec::new(),
             dirty: None,
             cursor: CursorImage::default(),
+            clipboard: Peer::new(CLIENT_CUT_TEXT),
+            local_text: None,
+            desktops: None,
+            now: Duration::ZERO,
+            link: LinkSpeed::default(),
+            pacer: FramePacer::default(),
+            quality: options.quality,
+            quality_changed: None,
+            update_started: Duration::ZERO,
+            update_bytes: 0,
+            received: 0,
+            consumed: 0,
+            measure_from: 0,
+            requested_at: None,
+            not_before: None,
+            request_pending: false,
         })
+    }
+
+    /// `receive` と同じ。`now` は任意の起点からの時刻で、回線の推定と更新の間隔に使う。
+    pub fn receive_at(&mut self, bytes: &[u8], now: Duration) -> io::Result<()> {
+        self.now = self.now.max(now);
+        self.receive(bytes)
+    }
+
+    /// 間隔を空けていた差分要求を、送ってよい時刻なら送る。まだなら待つ時間を返す。
+    pub fn tick(&mut self, now: Duration) -> Option<Duration> {
+        self.now = self.now.max(now);
+        if !self.request_pending || !self.connected() {
+            return None;
+        }
+        match self.not_before {
+            Some(at) if at > self.now => Some(at - self.now),
+            _ => {
+                self.request_pending = false;
+                self.request(true);
+                None
+            }
+        }
     }
 
     /// サーバーから届いたバイトを処理する。エラーの後は接続を閉じる。
@@ -123,6 +212,7 @@ impl ClientSession {
             return Err(invalid("RFB session already failed"));
         }
         self.input.extend_from_slice(bytes);
+        self.received += bytes.len() as u64;
         let result = loop {
             match self.step() {
                 Ok(true) => (),
@@ -153,6 +243,11 @@ impl ClientSession {
     /// 前回から描き変わった範囲。
     pub fn take_dirty(&mut self) -> Option<Rect> {
         self.dirty.take()
+    }
+
+    /// 画面更新を受信している途中か。
+    pub fn receiving(&self) -> bool {
+        matches!(self.state, State::Update(_))
     }
 
     pub fn connected(&self) -> bool {
@@ -197,27 +292,73 @@ impl ClientSession {
         self.output.extend_from_slice(&keysym.to_be_bytes());
     }
 
-    /// クリップボードの文字列を送る。Latin-1 で表せない文字は送らない。
-    pub fn cut_text(&mut self, text: &str) {
+    /// 手元のクリップボードのテキストを送る。サーバーが拡張クリップボードに対応していれば UTF-8、
+    /// していなければ Latin-1 (表せない文字は ?) で送る。送れなければ `false`。
+    pub fn cut_text(&mut self, text: &str) -> bool {
+        self.local_text = Some(text.to_owned());
         if !self.connected() {
-            return;
+            return false;
         }
-        let bytes: Vec<u8> = text
-            .chars()
-            .filter_map(|c| u8::try_from(u32::from(c)).ok())
-            .collect();
-        self.output.extend_from_slice(&[6, 0, 0, 0]);
-        self.output
-            .extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-        self.output.extend_from_slice(&bytes);
+        match self.clipboard.announce(text) {
+            Some(message) => {
+                self.output.extend_from_slice(&message);
+                true
+            }
+            None => false,
+        }
     }
 
-    /// JPEG の画質を変え、画面全体を送り直してもらう。
-    pub fn set_quality(&mut self, quality: Option<u8>) -> io::Result<()> {
+    /// サーバーの仮想デスクトップの一覧。サーバーが送ってこなければ `None`。
+    pub fn desktops(&self) -> Option<&VirtualDesktops> {
+        self.desktops.as_ref()
+    }
+
+    /// 仮想デスクトップを切り替える。サーバーの Windows に Ctrl+Win+←/→ を必要な回数だけ送る。
+    pub fn switch_desktop(&mut self, index: usize) -> bool {
+        let Some(from) = self.desktops.as_ref().and_then(|list| list.current) else {
+            return false;
+        };
+        if !self.connected() || index == from {
+            return false;
+        }
+        let arrow = if index > from { RIGHT } else { LEFT };
+        self.key(CONTROL, true);
+        self.key(SUPER, true);
+        for _ in 0..index.abs_diff(from) {
+            self.key(arrow, true);
+            self.key(arrow, false);
+        }
+        self.key(SUPER, false);
+        self.key(CONTROL, false);
+        true
+    }
+
+    /// 回線の推定 (kbit/s)。大きな更新を受け取るまでは `None`。
+    pub fn link_kbps(&self) -> Option<f64> {
+        self.link.kbps
+    }
+
+    /// 回線に合わせて間引いている更新の頻度 (回/s)。間引いていなければ `None`。
+    pub fn paced_rate(&self) -> Option<f64> {
+        self.pacer
+            .interval()
+            .map(|interval| 1.0 / interval.as_secs_f64())
+    }
+
+    /// いま要求している JPEG の画質 (`None` は可逆)。
+    pub fn quality(&self) -> Option<u8> {
+        self.quality
+    }
+
+    /// JPEG の画質 (自動調整では上限) を変え、画面全体を送り直してもらう。
+    pub fn set_quality(&mut self, quality: Option<u8>, adaptive: bool) -> io::Result<()> {
         if quality.is_some_and(|quality| quality > 9) {
             return Err(invalid("JPEG quality must be between 0 and 9"));
         }
         self.options.quality = quality;
+        self.options.adaptive_quality = adaptive;
+        self.quality = quality;
+        self.quality_changed = None;
         if self.connected() {
             self.send_encodings();
             self.request(false);
@@ -243,6 +384,7 @@ impl ClientSession {
 
     fn consume(&mut self, count: usize) {
         self.start += count;
+        self.consumed += count as u64;
     }
 
     /// 処理を 1 段進める。続きのバイトが必要なら `false`。
@@ -375,28 +517,55 @@ impl ClientSession {
                             return Err(invalid("too many framebuffer rectangles"));
                         }
                         self.consume(4);
+                        self.update_started = self.now;
+                        self.update_bytes = 4;
+                        self.measure_from = self.received;
                         // 次の差分要求を先に送り、この更新を描く間にサーバーが次の画面を用意できるようにする。
-                        self.request(true);
+                        // 回線が細いときは、回線に収まる間隔まで待つ。
+                        if self.not_before.is_none_or(|at| at <= self.now) {
+                            self.request(true);
+                        } else {
+                            self.request_pending = true;
+                        }
                         self.state = State::Update((count != u16::MAX).then_some(count));
                     }
                     2 => {
                         self.consume(1);
                         self.events.push(Event::Bell);
                     }
-                    3 => {
+                    clipboard::SERVER_CUT_TEXT => {
                         let Some(head) = self.peek(8) else {
                             return Ok(false);
                         };
-                        let length = u32::from_be_bytes(head[4..8].try_into().unwrap()) as usize;
+                        // 負の長さは拡張クリップボードのメッセージ。
+                        let length = i32::from_be_bytes(head[4..8].try_into().unwrap())
+                            .unsigned_abs() as usize;
                         if length > MAX_CUT_TEXT {
                             return Err(invalid("server clipboard text is too large"));
                         }
                         let Some(bytes) = self.peek(8 + length) else {
                             return Ok(false);
                         };
-                        let text = bytes[8..].iter().map(|&byte| char::from(byte)).collect();
+                        let message = clipboard::read(&mut &bytes[1..])?;
                         self.consume(8 + length);
-                        self.events.push(Event::ServerText(text));
+                        let response =
+                            self.clipboard
+                                .receive(message, self.local_text.as_deref(), true);
+                        if let Some(reply) = response.reply {
+                            self.output.extend_from_slice(&reply);
+                        }
+                        if let Some(text) = response.set {
+                            self.events.push(Event::ServerText(text));
+                        }
+                    }
+                    desktops::MESSAGE => {
+                        let Some(length) = desktops_length(self.available()) else {
+                            return Ok(false);
+                        };
+                        let list = VirtualDesktops::read(&mut &self.available()[1..length])?;
+                        self.consume(length);
+                        self.desktops = Some(list);
+                        self.events.push(Event::Desktops);
                     }
                     kind => return Err(invalid(format!("unsupported RFB server message: {kind}"))),
                 }
@@ -417,6 +586,7 @@ impl ClientSession {
                 let start = self.start + 12;
                 let payload = self.input[start..start + length].to_vec();
                 self.consume(12 + length);
+                self.update_bytes += 12 + length as u64;
                 if encoding == LAST_RECT {
                     self.finish_update();
                     return Ok(true);
@@ -432,6 +602,43 @@ impl ClientSession {
     fn finish_update(&mut self) {
         self.events.push(Event::Frame);
         self.state = State::Normal;
+        self.pace();
+    }
+
+    /// 受け取った更新から回線を推定し、次の要求の時刻と JPEG の画質を決める。
+    fn pace(&mut self) {
+        // 先頭と同じかたまりで届いたバイトは、届くまでの時間が分からないので推定に使わない。
+        let waited = self.now.saturating_sub(self.update_started);
+        self.link
+            .record(self.consumed.saturating_sub(self.measure_from), waited);
+        let interval = self
+            .pacer
+            .record(self.update_bytes, self.link.kbps, self.now);
+        // 要求は前回の要求から一定の間隔で送る。更新ごとの大きさに引きずられず、なめらかに見える。
+        self.not_before = interval.zip(self.requested_at).map(|(gap, at)| at + gap);
+        let (Some(kbps), true) = (self.link.kbps, self.options.adaptive_quality) else {
+            return;
+        };
+        let (Some(configured), Some(current)) = (self.options.quality, self.quality) else {
+            return;
+        };
+        let wanted = quality_for(kbps, configured, self.options.min_quality);
+        if wanted == current
+            || self.link.samples < 3
+            || self
+                .quality_changed
+                .is_some_and(|at| self.now.saturating_sub(at) < QUALITY_HOLD)
+        {
+            return;
+        }
+        self.quality = Some(wanted);
+        self.quality_changed = Some(self.now);
+        self.send_encodings();
+        self.events.push(Event::Quality(wanted));
+        if wanted > current {
+            // 低い画質で送られた部分は、変わるまでぼやけたままになるため送り直してもらう。
+            self.request(false);
+        }
     }
 
     fn rectangle(&mut self, encoding: i32, rect: Rect, mut payload: &[u8]) -> io::Result<()> {
@@ -500,7 +707,7 @@ impl ClientSession {
     }
 
     fn send_encodings(&mut self) {
-        let quality = self.options.quality.map(|quality| -32 + i32::from(quality));
+        let quality = self.quality.map(|quality| -32 + i32::from(quality));
         let formats = [
             TIGHT,
             ZRLE,
@@ -509,6 +716,8 @@ impl ClientSession {
             CURSOR,
             DESKTOP_SIZE,
             LAST_RECT,
+            EXTENDED_CLIPBOARD,
+            VIRTUAL_DESKTOPS,
             COMPRESS_LEVEL_1,
         ];
         let count = (formats.len() + usize::from(quality.is_some())) as u16;
@@ -524,6 +733,9 @@ impl ClientSession {
         let [hh, hl] = self.height.to_be_bytes();
         self.output
             .extend_from_slice(&[3, u8::from(incremental), 0, 0, 0, 0, wh, wl, hh, hl]);
+        if incremental {
+            self.requested_at = Some(self.now);
+        }
     }
 }
 
@@ -594,6 +806,19 @@ fn tight_length(rect: Rect, data: &[u8]) -> io::Result<Option<usize>> {
         .get(position..)
         .and_then(compact_length)
         .map(|(length, size)| position + size + length))
+}
+
+/// 仮想デスクトップの一覧のメッセージ全体の長さ。足りなければ `None`。
+fn desktops_length(data: &[u8]) -> Option<usize> {
+    let count = usize::from(u16::from_be_bytes(data.get(4..6)?.try_into().unwrap()));
+    let mut position = 6;
+    for _ in 0..count.min(desktops::MAX_DESKTOPS + 1) {
+        let length = usize::from(u16::from_be_bytes(
+            data.get(position..position + 2)?.try_into().unwrap(),
+        ));
+        position += 2 + length;
+    }
+    (data.len() >= position).then_some(position)
 }
 
 /// Tight の可変長の長さ。値と、長さ自体のバイト数。

@@ -8,6 +8,8 @@ let canvas = null;
 let context = null;
 let closed = false;
 let drawPending = false;
+let tickTimer = 0;
+let statsTimer = 0;
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
@@ -55,6 +57,8 @@ function finish(reason) {
     socket.close();
   }
   socket = null;
+  clearTimeout(tickTimer);
+  clearInterval(statsTimer);
   if (wasm) wasm.close();
   postMessage({ type: 'closed', reason });
 }
@@ -107,15 +111,35 @@ function events() {
         postMessage({ type: 'bell' });
         break;
       case 6:
-        postMessage({ type: 'clipboard', text: text() });
+        postMessage({ type: 'clipboard', text: text().replace(/\r\n/g, '\n') });
+        break;
+      case 7: {
+        const names = text();
+        postMessage({ type: 'desktops', names: names ? names.split('\n') : [], current: wasm.desktop_current() });
+        break;
+      }
+      case 8:
+        stats();
         break;
     }
   }
 }
 
+function stats() {
+  postMessage({ type: 'stats', kbps: wasm.link_kbps(), rate: wasm.paced_rate(), quality: wasm.quality() });
+}
+
+// 回線が細いときは、次の更新の要求を回線に収まる時刻まで待たせる。その時刻に送る。
+function scheduleTick() {
+  clearTimeout(tickTimer);
+  const wait = wasm.tick(performance.now());
+  if (wait >= 0) tickTimer = setTimeout(() => { if (!closed) pump(); }, Math.ceil(wait));
+}
+
 function pump() {
   events();
   scheduleDraw();
+  scheduleTick();
   flush();
 }
 
@@ -131,7 +155,7 @@ async function open(message) {
   }
   const password = encoder.encode(message.password);
   write(password);
-  if (wasm.open(password.length, message.quality) < 0) {
+  if (wasm.open(password.length, message.quality, message.adaptive ? 1 : 0) < 0) {
     finish(text());
     return;
   }
@@ -142,11 +166,12 @@ async function open(message) {
     if (closed) return;
     const bytes = new Uint8Array(event.data);
     write(bytes);
-    const result = wasm.receive(bytes.length);
+    const result = wasm.receive(bytes.length, performance.now());
     const error = result < 0 ? text() : null;
     pump();
     if (error) finish(error);
   };
+  statsTimer = setInterval(() => { if (!closed) stats(); }, 2000);
   socket.onclose = (event) => {
     finish(event.code === 1000 || event.code === 1005 ? '接続が閉じられました' : `接続が切れました (${event.code})`);
   };
@@ -173,7 +198,11 @@ onmessage = (event) => {
       for (const [keysym, down] of message.keys) wasm.key(keysym, down ? 1 : 0);
       break;
     case 'quality':
-      wasm.set_quality(message.quality);
+      wasm.set_quality(message.quality, message.adaptive ? 1 : 0);
+      stats();
+      break;
+    case 'desktop':
+      wasm.switch_desktop(message.index);
       break;
     case 'refresh':
       wasm.request_full_update();
@@ -181,7 +210,7 @@ onmessage = (event) => {
     case 'clipboard': {
       const bytes = encoder.encode(message.text);
       write(bytes);
-      wasm.cut_text(bytes.length);
+      postMessage({ type: 'clipboardSent', ok: wasm.cut_text(bytes.length) === 1 });
       break;
     }
     case 'close':

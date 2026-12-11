@@ -30,6 +30,7 @@
         <option value="0">0 (低画質)</option>
       </select>
     </label>
+    <label class="check"><input type="checkbox" id="adaptive" checked> 回線に合わせて画質を下げる</label>
     <label>操作
       <select id="mode">
         <option value="touch">タッチ (触れた位置をクリック)</option>
@@ -46,7 +47,38 @@
     <canvas id="cursor" width="1" height="1"></canvas>
   </div>
   <textarea id="keys" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="キーボード入力"></textarea>
+  <div id="menu" hidden>
+    <section>
+      <h2>クリップボード</h2>
+      <div class="row">
+        <button data-action="paste">手元 → 相手</button>
+        <button data-action="copy" id="copyButton" disabled>相手 → 手元</button>
+      </div>
+    </section>
+    <section id="desktopSection" hidden>
+      <h2>仮想デスクトップ</h2>
+      <div class="row" id="desktops"></div>
+    </section>
+    <section>
+      <h2>画質</h2>
+      <div class="row">
+        <select id="menuQuality">
+          <option value="-1">可逆</option>
+          <option value="9">9</option>
+          <option value="8">8</option>
+          <option value="6">6</option>
+          <option value="4">4</option>
+          <option value="2">2</option>
+          <option value="0">0</option>
+        </select>
+        <label class="check"><input type="checkbox" id="menuAdaptive"> 回線に合わせる</label>
+      </div>
+      <p id="stats">回線を測っています…</p>
+    </section>
+    <button data-action="menu">閉じる</button>
+  </div>
   <nav id="bar">
+    <button data-action="menu" title="メニュー">≡</button>
     <button data-action="keyboard" title="キーボード">⌨</button>
     <button data-mod="ctrl">Ctrl</button>
     <button data-mod="alt">Alt</button>

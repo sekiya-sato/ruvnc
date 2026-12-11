@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use ruvnc_rfb_core::session::{ClientSession, Event, SessionOptions};
 use ruvnc_rfb_core::{Password, Rect};
@@ -59,9 +60,14 @@ pub extern "C" fn inbox(len: usize) -> *mut u8 {
     })
 }
 
+fn millis(now: f64) -> Duration {
+    Duration::from_secs_f64(now.max(0.0) / 1000.0)
+}
+
 /// 接続を始める。パスワードは `inbox` の先頭 `password_len` バイト、`quality` は 0～9 (負なら可逆)。
+/// `adaptive` が 0 でなければ、回線に合わせて `quality` を上限に画質を下げる。
 #[unsafe(no_mangle)]
-pub extern "C" fn open(password_len: usize, quality: i32) -> i32 {
+pub extern "C" fn open(password_len: usize, quality: i32, adaptive: i32) -> i32 {
     with(|state| {
         let password = match Password::new(&state.inbox[..password_len.min(state.inbox.len())]) {
             Ok(password) => password,
@@ -69,7 +75,12 @@ pub extern "C" fn open(password_len: usize, quality: i32) -> i32 {
         };
         state.inbox.fill(0);
         let quality = u8::try_from(quality).ok();
-        match ClientSession::new(password, SessionOptions { quality }) {
+        let options = SessionOptions {
+            quality,
+            adaptive_quality: adaptive != 0 && quality.is_some(),
+            ..SessionOptions::default()
+        };
+        match ClientSession::new(password, options) {
             Ok(session) => {
                 *state = State {
                     session: Some(session),
@@ -83,18 +94,29 @@ pub extern "C" fn open(password_len: usize, quality: i32) -> i32 {
 }
 
 /// `inbox` の先頭 `len` バイトをサーバーから届いたデータとして処理する。失敗したら -1。
+/// `now` は `performance.now()` (ミリ秒) で、回線の推定に使う。
 #[unsafe(no_mangle)]
-pub extern "C" fn receive(len: usize) -> i32 {
+pub extern "C" fn receive(len: usize, now: f64) -> i32 {
     with(|state| {
         let Some(session) = &mut state.session else {
             return state.fail("not connected");
         };
-        let result = session.receive(&state.inbox[..len.min(state.inbox.len())]);
+        let result = session.receive_at(&state.inbox[..len.min(state.inbox.len())], millis(now));
         state.collect();
         match result {
             Ok(()) => 0,
             Err(error) => state.fail(error),
         }
+    })
+}
+
+/// 間隔を空けていた更新の要求を、送ってよい時刻なら送る。まだなら待つミリ秒、なければ -1。
+#[unsafe(no_mangle)]
+pub extern "C" fn tick(now: f64) -> f64 {
+    with(|state| {
+        let wait = state.session.as_mut().and_then(|s| s.tick(millis(now)));
+        state.collect();
+        wait.map_or(-1.0, |wait| wait.as_secs_f64() * 1000.0)
     })
 }
 
@@ -119,7 +141,8 @@ pub extern "C" fn output_clear() {
 }
 
 /// 次のイベント。0 なし、1 接続完了、2 大きさの変更、3 画面更新、4 カーソル、5 ベル、
-/// 6 サーバーのクリップボード。1 と 6 の文字列は `text_ptr` で読む。
+/// 6 サーバーのクリップボード、7 仮想デスクトップの一覧 (名前を改行でつないだもの)、
+/// 8 画質の自動調整。1、6、7 の文字列は `text_ptr` で読む。
 #[unsafe(no_mangle)]
 pub extern "C" fn next_event() -> i32 {
     with(|state| match state.events.pop_front() {
@@ -136,6 +159,17 @@ pub extern "C" fn next_event() -> i32 {
             state.text = text.into_bytes();
             6
         }
+        Some(Event::Desktops) => {
+            let names = state
+                .session
+                .as_ref()
+                .and_then(|s| s.desktops())
+                .map(|list| list.names.join("\n"))
+                .unwrap_or_default();
+            state.text = names.into_bytes();
+            7
+        }
+        Some(Event::Quality(_)) => 8,
     })
 }
 
@@ -246,24 +280,89 @@ pub extern "C" fn key(keysym: u32, down: i32) {
     });
 }
 
-/// `inbox` の先頭 `len` バイト (UTF-8) をクリップボードとして送る。
+/// `inbox` の先頭 `len` バイト (UTF-8) をクリップボードとして送る。送れなければ 0。
 #[unsafe(no_mangle)]
-pub extern "C" fn cut_text(len: usize) {
+pub extern "C" fn cut_text(len: usize) -> i32 {
     with(|state| {
         let text = String::from_utf8_lossy(&state.inbox[..len.min(state.inbox.len())]).into_owned();
-        if let Some(session) = &mut state.session {
-            session.cut_text(&text);
-        }
+        let sent = state
+            .session
+            .as_mut()
+            .is_some_and(|session| session.cut_text(&text));
         state.collect();
-    });
+        i32::from(sent)
+    })
 }
 
-/// JPEG の画質を変える。負なら可逆圧縮だけ。
+/// 表示中の仮想デスクトップの番号。分からなければ -1。
 #[unsafe(no_mangle)]
-pub extern "C" fn set_quality(quality: i32) -> i32 {
+pub extern "C" fn desktop_current() -> i32 {
     with(|state| {
+        state
+            .session
+            .as_ref()
+            .and_then(|s| s.desktops())
+            .and_then(|list| list.current)
+            .map_or(-1, |index| index as i32)
+    })
+}
+
+/// 仮想デスクトップを切り替える。切り替えのキーを送ったら 1。
+#[unsafe(no_mangle)]
+pub extern "C" fn switch_desktop(index: u32) -> i32 {
+    with(|state| {
+        let sent = state
+            .session
+            .as_mut()
+            .is_some_and(|s| s.switch_desktop(index as usize));
+        state.collect();
+        i32::from(sent)
+    })
+}
+
+/// 回線の推定 (kbit/s)。まだなければ -1。
+#[unsafe(no_mangle)]
+pub extern "C" fn link_kbps() -> f64 {
+    with(|state| {
+        state
+            .session
+            .as_ref()
+            .and_then(|s| s.link_kbps())
+            .unwrap_or(-1.0)
+    })
+}
+
+/// 間引いている更新の頻度 (回/s)。間引いていなければ -1。
+#[unsafe(no_mangle)]
+pub extern "C" fn paced_rate() -> f64 {
+    with(|state| {
+        state
+            .session
+            .as_ref()
+            .and_then(|s| s.paced_rate())
+            .unwrap_or(-1.0)
+    })
+}
+
+/// いま要求している JPEG の画質。可逆なら -1。
+#[unsafe(no_mangle)]
+pub extern "C" fn quality() -> i32 {
+    with(|state| {
+        state
+            .session
+            .as_ref()
+            .and_then(|s| s.quality())
+            .map_or(-1, i32::from)
+    })
+}
+
+/// JPEG の画質 (自動調整では上限) を変える。負なら可逆圧縮だけ。
+#[unsafe(no_mangle)]
+pub extern "C" fn set_quality(quality: i32, adaptive: i32) -> i32 {
+    with(|state| {
+        let quality = u8::try_from(quality).ok();
         let result = match &mut state.session {
-            Some(session) => session.set_quality(u8::try_from(quality).ok()),
+            Some(session) => session.set_quality(quality, adaptive != 0 && quality.is_some()),
             None => Ok(()),
         };
         state.collect();
@@ -302,16 +401,16 @@ mod tests {
     #[test]
     fn exports_drive_the_handshake() {
         write(b"testvnc");
-        assert_eq!(open(7, 6), 0);
+        assert_eq!(open(7, 6, 1), 0);
         write(b"RFB 003.008\n");
-        assert_eq!(receive(12), 0);
+        assert_eq!(receive(12, 0.0), 0);
         assert_eq!(take_output(), b"RFB 003.008\n");
         write(&[1, 1]);
-        assert_eq!(receive(2), -1);
+        assert_eq!(receive(2, 1.0), -1);
         let message = unsafe { std::slice::from_raw_parts(text_ptr(), text_len()) };
         assert_eq!(message, b"server does not offer VNC Authentication");
         close();
         write(b"");
-        assert_eq!(open(0, -1), -1);
+        assert_eq!(open(0, -1, 0), -1);
     }
 }

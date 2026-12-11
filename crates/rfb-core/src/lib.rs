@@ -1,7 +1,10 @@
 //! OS・ネットワーク・時刻に依存しない RFB の中核。exe と Web クライアントで共有する。
 
 pub mod auth;
+pub mod clipboard;
 pub mod codec;
+pub mod desktops;
+pub mod pace;
 pub mod pixel;
 pub mod session;
 

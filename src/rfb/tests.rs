@@ -1108,7 +1108,10 @@ fn drive_web_session(
     use ruvnc_rfb_core::session::{ClientSession, Event, SessionOptions};
     let mut session = ClientSession::new(
         Password::new(b"testvnc").unwrap(),
-        SessionOptions { quality },
+        SessionOptions {
+            quality,
+            ..SessionOptions::default()
+        },
     )
     .unwrap();
     stream
@@ -1257,6 +1260,219 @@ fn web_session_matches_native_client_with_jpeg() {
         session.pixels() == expected.as_slice(),
         "web session differs"
     );
+    drop(session);
+    worker.join().unwrap();
+}
+
+/// Web クライアントの状態機械とサーバーの間でバイトを運び、`done` が真になるイベントまで待つ。
+fn pump_web_session(
+    stream: &mut TcpStream,
+    session: &mut ruvnc_rfb_core::session::ClientSession,
+    mut done: impl FnMut(&ruvnc_rfb_core::session::Event) -> bool,
+) {
+    let mut buffer = vec![0; 65536];
+    loop {
+        let output = session.take_output();
+        if !output.is_empty() {
+            stream.write_all(&output).unwrap();
+        }
+        if session.take_events().iter().any(&mut done) {
+            return;
+        }
+        let read = stream.read(&mut buffer).unwrap();
+        assert!(read > 0, "server closed the connection");
+        session.receive(&buffer[..read]).unwrap();
+    }
+}
+
+#[test]
+fn web_session_shares_clipboard_and_switches_virtual_desktops() {
+    use ruvnc_rfb_core::session::{ClientSession, Event, SessionOptions};
+    struct WebScreen(ClipboardAccess, VirtualDesktops);
+    impl Desktop for WebScreen {
+        fn size(&self) -> (u16, u16) {
+            (1, 1)
+        }
+        fn name(&self) -> &str {
+            "web clipboard test"
+        }
+        fn pixels(&self) -> &[u32] {
+            &[0]
+        }
+        fn refresh(&mut self) -> io::Result<bool> {
+            Ok(false)
+        }
+        fn clipboard(&self) -> Option<ClipboardAccess> {
+            Some(self.0.clone())
+        }
+        fn virtual_desktops(&mut self) -> Option<VirtualDesktops> {
+            Some(self.1.clone())
+        }
+    }
+    let (server, mut stream) = local_pair();
+    let (clipboard, set) = FakeClipboard::new();
+    let access = ClipboardAccess {
+        local: clipboard.clone(),
+        writable: true,
+    };
+    let list = VirtualDesktops {
+        names: vec!["デスクトップ 1".into(), "作業".into(), "予備".into()],
+        current: Some(2),
+    };
+    let served = list.clone();
+    let worker = serve_quietly(server, Box::new(WebScreen(access, served)));
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut session = ClientSession::new(
+        Password::new(b"testvnc").unwrap(),
+        SessionOptions::default(),
+    )
+    .unwrap();
+    let (mut framed, mut listed) = (false, false);
+    pump_web_session(&mut stream, &mut session, |event| {
+        framed |= *event == Event::Frame;
+        listed |= *event == Event::Desktops;
+        framed && listed
+    });
+    assert_eq!(session.desktops(), Some(&list));
+
+    // ブラウザ → サーバー。日本語は拡張クリップボードの UTF-8 で届き、改行は CRLF になる。
+    assert!(session.cut_text("ブラウザの日本語\n2 行目"));
+    stream.write_all(&session.take_output()).unwrap();
+    let (_, text) = set.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(text, "ブラウザの日本語\r\n2 行目");
+
+    // サーバー → ブラウザ。
+    clipboard.copy("サーバーの日本語 🍣");
+    let mut received = None;
+    pump_web_session(&mut stream, &mut session, |event| match event {
+        Event::ServerText(text) => {
+            received = Some(text.clone());
+            true
+        }
+        _ => false,
+    });
+    assert_eq!(received.as_deref(), Some("サーバーの日本語 🍣"));
+
+    // デスクトップ 3 から 1 へは Ctrl+Win+← を 2 回。
+    assert!(session.switch_desktop(0));
+    let keys: Vec<(u32, bool)> = session
+        .take_output()
+        .chunks(8)
+        .map(|key| {
+            assert_eq!(key[0], 4);
+            (
+                u32::from_be_bytes(key[4..8].try_into().unwrap()),
+                key[1] != 0,
+            )
+        })
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            (0xffe3, true),
+            (0xffeb, true),
+            (0xff51, true),
+            (0xff51, false),
+            (0xff51, true),
+            (0xff51, false),
+            (0xffeb, false),
+            (0xffe3, false),
+        ]
+    );
+    assert!(!session.switch_desktop(2), "already on desktop 3");
+    drop(stream);
+    drop(session);
+    worker.join().unwrap();
+}
+
+#[test]
+fn web_session_paces_and_lowers_quality_on_a_slow_link() {
+    use ruvnc_rfb_core::session::{ClientSession, Event, SessionOptions};
+    struct Noise {
+        pixels: Vec<u32>,
+        step: u32,
+    }
+    impl Desktop for Noise {
+        fn size(&self) -> (u16, u16) {
+            (320, 240)
+        }
+        fn name(&self) -> &str {
+            "slow link"
+        }
+        fn pixels(&self) -> &[u32] {
+            &self.pixels
+        }
+        fn refresh(&mut self) -> io::Result<bool> {
+            self.step += 1;
+            for (i, pixel) in self.pixels.iter_mut().enumerate() {
+                let value = (i as u32).wrapping_mul(2_654_435_761) ^ self.step.wrapping_mul(40_503);
+                *pixel = value >> 8;
+            }
+            Ok(true)
+        }
+    }
+    let (server, mut stream) = local_pair();
+    let worker = serve_quietly(
+        server,
+        Box::new(Noise {
+            pixels: vec![0; 320 * 240],
+            step: 0,
+        }),
+    );
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut session = ClientSession::new(
+        Password::new(b"testvnc").unwrap(),
+        SessionOptions {
+            quality: Some(6),
+            adaptive_quality: true,
+            min_quality: 1,
+        },
+    )
+    .unwrap();
+    // 2 Mbit/s の回線をまねる。サーバーは要求を受けてから送り始め、データは回線が空いた順に届く。
+    let mut now = Duration::ZERO;
+    let mut link_free = Duration::ZERO;
+    let mut buffer = vec![0; 16 * 1024];
+    let mut lowered = None;
+    let mut waited = Duration::ZERO;
+    for _ in 0..2000 {
+        // 要求を待たせている間、サーバーは送るものがない。受信中でなければ時計を進める。
+        if let Some(wait) = session.tick(now)
+            && !session.receiving()
+        {
+            waited += wait;
+            now += wait;
+            session.tick(now);
+        }
+        let output = session.take_output();
+        if !output.is_empty() {
+            link_free = link_free.max(now);
+            stream.write_all(&output).unwrap();
+        }
+        for event in session.take_events() {
+            if let Event::Quality(quality) = event {
+                lowered = Some(quality);
+            }
+        }
+        if lowered.is_some() {
+            break;
+        }
+        let read = stream.read(&mut buffer).unwrap();
+        link_free += Duration::from_secs_f64(read as f64 * 8.0 / 2_000_000.0);
+        now = now.max(link_free);
+        session.receive_at(&buffer[..read], now).unwrap();
+    }
+    assert_eq!(lowered, Some(1), "JPEG quality follows the 2 Mbit/s link");
+    assert_eq!(session.quality(), Some(1));
+    let kbps = session.link_kbps().unwrap();
+    assert!((1500.0..2500.0).contains(&kbps), "{kbps}");
+    assert!(session.paced_rate().is_some(), "updates are paced");
+    assert!(waited > Duration::ZERO, "requests waited for the link");
+    drop(stream);
     drop(session);
     worker.join().unwrap();
 }

@@ -7,12 +7,12 @@
 
 use std::io::{self, Read, Write};
 
-use super::{invalid, read_array};
+use crate::{invalid, read_array};
 
 /// Pseudo-encoding a viewer sends to receive the list ("rVD").
-pub(super) const VIRTUAL_DESKTOPS: i32 = 0xC072_5644_u32 as i32;
+pub const VIRTUAL_DESKTOPS: i32 = 0xC072_5644_u32 as i32;
 /// Server message type of the list. Only sent to viewers that asked for it.
-pub(super) const MESSAGE: u8 = 0xC1;
+pub const MESSAGE: u8 = 0xC1;
 pub const MAX_DESKTOPS: usize = 64;
 const MAX_NAME: usize = 256;
 const UNKNOWN: u16 = u16::MAX;
@@ -25,7 +25,7 @@ pub struct VirtualDesktops {
 }
 
 impl VirtualDesktops {
-    pub(super) fn write(&self, out: &mut impl Write) -> io::Result<()> {
+    pub fn write(&self, out: &mut impl Write) -> io::Result<()> {
         let names = &self.names[..self.names.len().min(MAX_DESKTOPS)];
         let current = self
             .current
@@ -46,7 +46,7 @@ impl VirtualDesktops {
     }
 
     /// Reads the message after its type byte.
-    pub(super) fn read(stream: &mut impl Read) -> io::Result<Self> {
+    pub fn read(stream: &mut impl Read) -> io::Result<Self> {
         let [_, current_hi, current_lo, count_hi, count_lo] = read_array(stream)?;
         let count = usize::from(u16::from_be_bytes([count_hi, count_lo]));
         if count > MAX_DESKTOPS {
