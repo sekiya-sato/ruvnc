@@ -765,6 +765,18 @@ impl Drop for Controls {
 
 impl State {
     fn key(&mut self, vk: VIRTUAL_KEY, scan: u32, extended: bool, down: bool) {
+        if is_ime_key(vk) {
+            // IME キーは切り替えるだけなので、押したときに離すところまで送る。半角/全角キーは
+            // 離したときの仮想キーが押したときと違うことがあり、対応付けると離し損ねる。
+            if down && let Some(keysym) = viewer_keysym(vk, scan, extended) {
+                self.pending.push(Input::Key { keysym, down: true });
+                self.pending.push(Input::Key {
+                    keysym,
+                    down: false,
+                });
+            }
+            return;
+        }
         let id = (vk.0, scan, extended);
         if down {
             let keysym = if let Some(&keysym) = self.keys.get(&id) {
@@ -1138,11 +1150,6 @@ impl HookState {
         if key.flags.contains(LLKHF_INJECTED) {
             return false;
         }
-        let was_swallowed = if released {
-            self.swallowed.remove(&key.vkCode)
-        } else {
-            self.swallowed.contains(&key.vkCode)
-        };
         // Win+Shift+S などは Win だけを横取りすれば手元では発動しない。残りのキーは
         // 通常どおりウィンドウに届き、Win と一緒に接続先へ送られる。
         // Print Screen も手元の切り取りツールを開かないよう横取りする。
@@ -1151,14 +1158,11 @@ impl HookState {
             || vk == VK_ESCAPE && unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) } < 0;
         let hwnd = HWND(self.hwnd as *mut _);
         let active = unsafe { GetForegroundWindow() } == hwnd;
-        // 半角/全角などの IME キーは手元の IME に渡すと日本語入力が始まってしまうため、
-        // Scroll Lock に関係なく常に横取りして接続先へ送る。
-        let grab = active && (is_ime_key(vk) || self.enabled && special);
-        if !was_swallowed && (released || !grab) {
+        // 半角/全角キーは押すたびに仮想キーが 0xF3 と 0xF4 で入れ替わり、離したときの
+        // 仮想キーが押したときと違うことがある。物理キー (スキャンコード) で対応付ける。
+        let id = key.scanCode | u32::from(key.flags.contains(LLKHF_EXTENDED)) << 8;
+        if !self.grab(vk, id, released, special, active) {
             return false;
-        }
-        if !released {
-            self.swallowed.insert(key.vkCode);
         }
         if active {
             let flags = (key.scanCode as isize) << 16
@@ -1179,11 +1183,78 @@ impl HookState {
         }
         true
     }
+
+    /// 手元に渡さず横取りするか。`id` は押したキーと離したキーを対応付ける値。
+    fn grab(
+        &mut self,
+        vk: VIRTUAL_KEY,
+        id: u32,
+        released: bool,
+        special: bool,
+        active: bool,
+    ) -> bool {
+        if released {
+            // 横取りしたキーを離したときだけ横取りする (押している間に前面が変わっても)。
+            return self.swallowed.remove(&id);
+        }
+        // 半角/全角などの IME キーは手元の IME に渡すと日本語入力が始まってしまうため、
+        // Scroll Lock に関係なく常に横取りして接続先へ送る。押したときはその時点の前面で
+        // 決め、離した通知が届かずに残った記録で手元のキーを止めない。
+        let grab = active && (is_ime_key(vk) || self.enabled && special);
+        if grab {
+            self.swallowed.insert(id);
+        } else {
+            self.swallowed.remove(&id);
+        }
+        grab
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{OriginalViewport, POINT, fit_client_size, scale_percent};
+    use super::{HookState, OriginalViewport, POINT, fit_client_size, scale_percent};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_DBE_DBCSCHAR, VK_DBE_SBCSCHAR};
+
+    fn hook() -> HookState {
+        HookState {
+            hwnd: 0,
+            enabled: false,
+            scroll_held: false,
+            swallowed: Default::default(),
+        }
+    }
+
+    /// 半角/全角キー (スキャンコード 0x29) は押すたびに 0xF3 と 0xF4 が入れ替わり、
+    /// 押したときと離したときで仮想キーが違うことがある。
+    #[test]
+    fn hankaku_zenkaku_returns_to_the_local_ime_after_the_viewer() {
+        let mut hook = hook();
+        // ビューアが前面: 接続先へ送るため横取りする。
+        assert!(hook.grab(VK_DBE_SBCSCHAR, 0x29, false, false, true));
+        assert!(hook.grab(VK_DBE_DBCSCHAR, 0x29, true, false, true));
+        // 別のアプリが前面: 手元の IME に渡す。
+        assert!(!hook.grab(VK_DBE_SBCSCHAR, 0x29, false, false, false));
+        assert!(!hook.grab(VK_DBE_SBCSCHAR, 0x29, true, false, false));
+    }
+
+    #[test]
+    fn a_lost_release_does_not_hold_the_key_back_from_other_windows() {
+        let mut hook = hook();
+        // 離した通知が届かなかった。
+        assert!(hook.grab(VK_DBE_SBCSCHAR, 0x29, false, false, true));
+        assert!(!hook.grab(VK_DBE_DBCSCHAR, 0x29, false, false, false));
+        assert!(!hook.grab(VK_DBE_DBCSCHAR, 0x29, true, false, false));
+    }
+
+    #[test]
+    fn a_key_grabbed_while_active_is_released_by_the_viewer() {
+        let mut hook = hook();
+        hook.enabled = true;
+        assert!(hook.grab(VK_A, 0x1e, false, true, true));
+        // 押している間にほかのウィンドウへ移っても、離したことは横取りして接続先へ送る。
+        assert!(hook.grab(VK_A, 0x1e, true, true, false));
+        assert!(!hook.grab(VK_A, 0x1e, false, false, false));
+    }
 
     #[test]
     fn scale_percent_uses_the_limiting_axis() {
