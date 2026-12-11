@@ -193,26 +193,22 @@ impl Encoder {
         stride: usize,
         pixels: &[u32],
     ) -> io::Result<()> {
-        let first = rect.rows(stride, pixels).next().unwrap()[0];
-        if rect
-            .rows(stride, pixels)
-            .all(|row| row.iter().all(|&pixel| pixel == first))
-        {
+        let colors = self.palette.build(rect, stride, pixels, PALETTE_MAX);
+        if colors == 1 {
             out.write_all(&[0x80])?;
             self.plain.clear();
-            format.write_tight_pixel(first, &mut self.plain);
+            format.write_tight_pixel(self.palette.colors[0], &mut self.plain);
             return out.write_all(&self.plain);
         }
-        self.plain.clear();
-        for row in rect.rows(stride, pixels) {
-            for &value in row {
-                format.write_tight_pixel(value, &mut self.plain);
+        if let Some(quality) = quality.filter(|_| {
+            format.tight_rgb24() && rect.area() >= JPEG_MIN_AREA && colors > PALETTE_MAX
+        }) {
+            self.plain.clear();
+            for row in rect.rows(stride, pixels) {
+                for &value in row {
+                    format.write_tight_pixel(value, &mut self.plain);
+                }
             }
-        }
-        if let Some(quality) =
-            quality.filter(|_| format.tight_rgb24() && rect.area() >= JPEG_MIN_AREA)
-            && photo_like(&self.plain)
-        {
             self.compressed.clear();
             let mut jpeg = jpeg_encoder::Encoder::new(&mut self.compressed, quality);
             jpeg.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
@@ -227,11 +223,47 @@ impl Encoder {
             write_compact_length(out, self.compressed.len())?;
             return out.write_all(&self.compressed);
         }
-        out.write_all(&[0])?;
+        self.plain.clear();
+        let stream = if colors <= PALETTE_MAX {
+            // Palette filter: text and flat UI shrink to one bit or one byte per pixel before
+            // zlib, instead of three bytes (TightVNC, TigerVNC and UltraVNC all do this).
+            out.write_all(&[if colors == 2 { 0x50 } else { 0x60 }, 1, (colors - 1) as u8])?;
+            for &color in &self.palette.colors {
+                format.write_tight_pixel(color, &mut self.plain);
+            }
+            out.write_all(&self.plain)?;
+            self.plain.clear();
+            if colors == 2 {
+                let one = self.palette.colors[1];
+                for row in rect.rows(stride, pixels) {
+                    for group in row.chunks(8) {
+                        let bits = group.iter().enumerate().fold(0_u8, |bits, (i, &value)| {
+                            bits | (u8::from(value == one) << (7 - i))
+                        });
+                        self.plain.push(bits);
+                    }
+                }
+                1
+            } else {
+                for row in rect.rows(stride, pixels) {
+                    self.plain
+                        .extend(row.iter().map(|&value| self.palette.index(value)));
+                }
+                2
+            }
+        } else {
+            out.write_all(&[0])?;
+            for row in rect.rows(stride, pixels) {
+                for &value in row {
+                    format.write_tight_pixel(value, &mut self.plain);
+                }
+            }
+            0
+        };
         if self.plain.len() < 12 {
             return out.write_all(&self.plain);
         }
-        deflate(&mut self.tight, &self.plain, &mut self.compressed)?;
+        deflate(&mut self.tight[stream], &self.plain, &mut self.compressed)?;
         write_compact_length(out, self.compressed.len())?;
         out.write_all(&self.compressed)
     }
@@ -241,47 +273,105 @@ impl Encoder {
 /// but well under one as JPEG, headers included.
 const JPEG_MIN_AREA: usize = 4_096;
 
-/// More distinct colors than this send the rectangle as JPEG, like the UltraVNC server
-/// (palMaxColorsWithJPEG at its default Tight level). Fewer colors (text, flat UI) stay
-/// lossless, where zlib also compresses them well.
-const JPEG_MIN_COLORS: usize = 24;
+/// Rectangles with at most this many colors send palette indices instead of RGB, and only
+/// rectangles with more go out as JPEG. Text and flat UI then stay lossless: anti-aliased
+/// text has a few dozen colors, which the UltraVNC limit of 24 (palMaxColorsWithJPEG) sent
+/// as blurred JPEG that was also larger. TigerVNC uses the same 256 limit. Exact colors are
+/// counted: coarse color buckets miss soft video such as pastel animation.
+const PALETTE_MAX: usize = 256;
 
-/// Whether the rectangle has more than JPEG_MIN_COLORS exact colors. Sampling or coarse
-/// color buckets miss soft video such as pastel animation: its tiles then went out lossless
-/// at several times the JPEG size.
-fn photo_like(rgb: &[u8]) -> bool {
-    let mut colors = [[0; 3]; JPEG_MIN_COLORS];
-    let mut count = 0;
-    for sample in rgb.as_chunks::<3>().0 {
-        if !colors[..count].contains(sample) {
-            if count == JPEG_MIN_COLORS {
-                return true;
-            }
-            colors[count] = *sample;
-            count += 1;
+/// The distinct colors of a rectangle, up to a limit, with a small open-addressing hash.
+pub(in crate::rfb) struct Palette {
+    colors: Vec<u32>,
+    /// Color and palette index + 1 (0 = empty).
+    slots: Box<[(u32, u16); PALETTE_SLOTS]>,
+    /// The occupied slots, to empty them for the next rectangle.
+    used: Vec<usize>,
+}
+
+const PALETTE_SLOTS: usize = 1024;
+
+impl Default for Palette {
+    fn default() -> Self {
+        Self {
+            colors: Vec::with_capacity(PALETTE_MAX + 1),
+            slots: Box::new([(0, 0); PALETTE_SLOTS]),
+            used: Vec::with_capacity(PALETTE_MAX + 1),
         }
     }
-    false
+}
+
+impl Palette {
+    fn slot(&self, color: u32) -> usize {
+        let mut slot = (color.wrapping_mul(2_654_435_761) >> 22) as usize;
+        loop {
+            let (key, index) = self.slots[slot];
+            if index == 0 || key == color {
+                return slot;
+            }
+            slot = (slot + 1) % PALETTE_SLOTS;
+        }
+    }
+
+    /// Collects the colors of `rect` and returns their count, or `limit + 1` as soon as
+    /// there are more than `limit`.
+    fn build(&mut self, rect: Rect, stride: usize, pixels: &[u32], limit: usize) -> usize {
+        for slot in self.used.drain(..) {
+            self.slots[slot].1 = 0;
+        }
+        self.colors.clear();
+        let mut last = None;
+        for row in rect.rows(stride, pixels) {
+            for &color in row {
+                if last == Some(color) {
+                    continue;
+                }
+                last = Some(color);
+                let slot = self.slot(color);
+                if self.slots[slot].1 == 0 {
+                    if self.colors.len() == limit {
+                        return limit + 1;
+                    }
+                    self.colors.push(color);
+                    self.slots[slot] = (color, self.colors.len() as u16);
+                    self.used.push(slot);
+                }
+            }
+        }
+        self.colors.len()
+    }
+
+    fn index(&self, color: u32) -> u8 {
+        (self.slots[self.slot(color)].1 - 1) as u8
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn count(rgb: &[u32]) -> usize {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 64,
+        };
+        Palette::default().build(rect, 64, rgb, PALETTE_MAX)
+    }
+
     #[test]
     fn soft_video_counts_as_photo_and_flat_areas_do_not() {
         // A pastel gradient stays inside a few coarse color buckets but has many colors.
-        let pastel: Vec<u8> = (0..4096_u32)
-            .flat_map(|i| [240, 200 + (i % 40) as u8, 220 + (i / 512) as u8])
+        let pastel: Vec<u32> = (0..4096_u32)
+            .map(|i| rgb24([240, 200 + (i % 40) as u8, 216 + (i / 128) as u8]))
             .collect();
-        assert!(photo_like(&pastel));
-        let few: Vec<u8> = (0..4096_u32)
-            .flat_map(|i| [(i % JPEG_MIN_COLORS as u32) as u8, 0, 0])
+        assert!(count(&pastel) > PALETTE_MAX);
+        let few: Vec<u32> = (0..4096_u32).map(|i| i % PALETTE_MAX as u32).collect();
+        assert_eq!(count(&few), PALETTE_MAX);
+        let more: Vec<u32> = (0..4096_u32)
+            .map(|i| i % (PALETTE_MAX as u32 + 1))
             .collect();
-        assert!(!photo_like(&few));
-        let more: Vec<u8> = (0..4096_u32)
-            .flat_map(|i| [(i % (JPEG_MIN_COLORS as u32 + 1)) as u8, 0, 0])
-            .collect();
-        assert!(photo_like(&more));
+        assert!(count(&more) > PALETTE_MAX);
     }
 }

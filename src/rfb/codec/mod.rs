@@ -1,4 +1,5 @@
 mod tight;
+use tight::Palette;
 mod zrle;
 
 use flate2::{Compress, Decompress, FlushCompress, FlushDecompress, Status};
@@ -107,7 +108,10 @@ pub(super) struct EncodeOptions {
 
 pub(super) struct Encoder {
     zrle: Compress,
-    tight: Compress,
+    /// Tight zlib streams 0 (full color), 1 (two-color bitmaps) and 2 (palette indices), so
+    /// that each keeps a dictionary of its own kind of data, as TightVNC and TigerVNC do.
+    tight: [Compress; 3],
+    palette: Palette,
     plain: Vec<u8>,
     compressed: Vec<u8>,
 }
@@ -116,7 +120,8 @@ impl Default for Encoder {
     fn default() -> Self {
         Self {
             zrle: Compress::new(flate2::Compression::fast(), true),
-            tight: Compress::new(flate2::Compression::fast(), true),
+            tight: std::array::from_fn(|_| Compress::new(flate2::Compression::fast(), true)),
+            palette: Palette::default(),
             plain: Vec::new(),
             compressed: Vec::new(),
         }

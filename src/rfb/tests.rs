@@ -432,6 +432,56 @@ fn small_photo_tiles_use_jpeg() {
 }
 
 #[test]
+fn tight_palettes_round_trip_exactly() {
+    use super::codec::{Decoder, EncodeOptions, Encoder, TIGHT};
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 77,
+        height: 64,
+    };
+    let mut encoder = Encoder::default();
+    let mut decoder = Decoder::default();
+    // Two colors (bitmap), a few, 256 (largest palette), 300 (full color), each with and
+    // without JPEG. Up to 256 colors stay lossless even when JPEG is allowed.
+    for colors in [2_u32, 9, 256, 300] {
+        let source: Vec<u32> = (0..rect.area() as u32)
+            .map(|i| (i * 7 + i / 77) % colors * 37)
+            .collect();
+        for quality in [None, Some(70)] {
+            let mut wire = Vec::new();
+            encoder
+                .rectangle(
+                    &mut wire,
+                    EncodeOptions {
+                        encoding: TIGHT,
+                        quality,
+                        format: PixelFormat::RGB,
+                    },
+                    rect,
+                    77,
+                    &source,
+                )
+                .unwrap();
+            let control = wire[12];
+            match colors {
+                2 => assert_eq!(control, 0x50),
+                9 | 256 => assert_eq!(control, 0x60),
+                _ => assert_eq!(control, if quality.is_some() { 0x90 } else { 0 }),
+            }
+            if control == 0x90 {
+                continue;
+            }
+            let mut decoded = vec![0; rect.area()];
+            decoder
+                .rectangle(&mut &wire[12..], TIGHT, rect, 77, 64, &mut decoded)
+                .unwrap();
+            assert_eq!(decoded, source, "{colors} colors, {quality:?}");
+        }
+    }
+}
+
+#[test]
 fn tight_jpeg_has_matching_dimensions_and_colors() {
     use super::codec::{Decoder, EncodeOptions, Encoder, TIGHT};
     let rect = Rect {
@@ -965,5 +1015,74 @@ fn virtual_desktop_list_arrives_before_the_first_update() {
         assert_eq!(client.virtual_desktops().as_deref(), expected.as_ref());
         client.socket().shutdown(std::net::Shutdown::Both).unwrap();
         worker.join().unwrap();
+    }
+}
+
+/// Measures Tight and ZRLE on real screens: raw BGRA dumps named `<name>_<w>x<h>.bgra` in
+/// the folder given by RUVNC_BENCH_DIR. Run with `cargo test --release -- --ignored bench_`.
+#[test]
+#[ignore]
+fn bench_screen_encodings() {
+    use super::codec::{EncodeOptions, Encoder, TIGHT, ZRLE};
+    let Ok(dir) = std::env::var("RUVNC_BENCH_DIR") else {
+        return;
+    };
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "bgra") {
+            continue;
+        }
+        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let size = stem.rsplit('_').next().unwrap();
+        let (w, h) = size.split_once('x').unwrap();
+        let (width, height): (u16, u16) = (w.parse().unwrap(), h.parse().unwrap());
+        let pixels: Vec<u32> = std::fs::read(&path)
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| u32::from_le_bytes(*bytes) & 0xff_ffff)
+            .collect();
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        for (label, encoding, quality) in [
+            ("Tight lossless", TIGHT, None),
+            ("Tight JPEG q50", TIGHT, Some(50)),
+            ("Tight JPEG q78", TIGHT, Some(78)),
+            ("ZRLE", ZRLE, None),
+        ] {
+            let mut encoder = Encoder::default();
+            let mut wire = Vec::new();
+            let started = std::time::Instant::now();
+            let tiles: Vec<_> = if encoding == TIGHT {
+                whole.even_tiles(256, 64).collect()
+            } else {
+                vec![whole]
+            };
+            for tile in tiles {
+                encoder
+                    .rectangle(
+                        &mut wire,
+                        EncodeOptions {
+                            encoding,
+                            quality,
+                            format: PixelFormat::RGB,
+                        },
+                        tile,
+                        usize::from(width),
+                        &pixels,
+                    )
+                    .unwrap();
+            }
+            println!(
+                "{stem} {label}: {} KB, {:.1} ms",
+                wire.len() / 1024,
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
     }
 }
