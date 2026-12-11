@@ -1,4 +1,6 @@
 use super::*;
+use ruvnc_rfb_core::MAX_TEXT;
+use std::io::Read;
 use std::net::TcpListener;
 use std::thread;
 
@@ -228,7 +230,7 @@ fn lossless_encodings_round_trip_with_multiple_updates() {
     ] {
         let (server, client) = local_pair();
         let worker = thread::spawn(move || {
-            serve(
+            let result = serve(
                 server,
                 &Password::new(b"testvnc").unwrap(),
                 || {
@@ -238,8 +240,18 @@ fn lossless_encodings_round_trip_with_multiple_updates() {
                     }))
                 },
                 || {},
-            )
-            .unwrap();
+            );
+            // The viewer pipelines its next request, so the server may still be writing an
+            // update when the viewer disconnects; a reset means the peer closed.
+            if let Err(error) = result {
+                assert!(
+                    matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                    ),
+                    "{error}"
+                );
+            }
         });
         let mut client = Client::with_options(
             client,

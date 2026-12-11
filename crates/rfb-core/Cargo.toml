@@ -1,0 +1,18 @@
+[package]
+name = "ruvnc-rfb-core"
+version = "0.8.6"
+edition = "2024"
+publish = false
+description = "RFB codecs and messages shared by the ruVNC executable and web client"
+
+[features]
+# サーバー側のエンコーダーと VNC 認証の検証。Web クライアントのビルドには含めない。
+server = ["dep:jpeg-encoder", "dep:getrandom", "dep:subtle"]
+
+[dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+jpeg-decoder = { version = "0.3.2", default-features = false }
+des = { version = "0.8.1", features = ["zeroize"] }
+jpeg-encoder = { version = "0.6.1", features = ["simd"], optional = true }
+getrandom = { version = "0.3.4", features = ["std"], optional = true }
+subtle = { version = "2.6", optional = true }

@@ -1,9 +1,9 @@
 use std::io;
 
-use super::invalid;
+use crate::invalid;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct PixelFormat {
+pub struct PixelFormat {
     bits: u8,
     depth: u8,
     big_endian: bool,

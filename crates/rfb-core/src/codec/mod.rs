@@ -1,38 +1,39 @@
 mod tight;
+#[cfg(feature = "server")]
 use tight::Palette;
 mod zrle;
 
-use flate2::{Compress, Decompress, FlushCompress, FlushDecompress, Status};
-use std::io::{self, Read, Write};
+#[cfg(feature = "server")]
+use flate2::{Compress, FlushCompress};
+use flate2::{Decompress, FlushDecompress, Status};
+#[cfg(feature = "server")]
+use std::io::Write;
+use std::io::{self, Read};
 
-use super::{PixelFormat, Rect, invalid, read_array, read_u32};
+#[cfg(feature = "server")]
+use crate::PixelFormat;
+use crate::{Rect, invalid, read_array, read_u32};
 
-pub(super) const RAW: i32 = 0;
-pub(super) const COPY_RECT: i32 = 1;
-pub(super) const TIGHT: i32 = 7;
-pub(super) const ZRLE: i32 = 16;
-pub(super) const CURSOR: i32 = -239;
-pub(super) const DESKTOP_SIZE: i32 = -223;
-pub(super) const EXTENDED_DESKTOP_SIZE: i32 = -308;
-pub(super) const LAST_RECT: i32 = -224;
+pub const RAW: i32 = 0;
+pub const COPY_RECT: i32 = 1;
+pub const TIGHT: i32 = 7;
+pub const ZRLE: i32 = 16;
+pub const CURSOR: i32 = -239;
+pub const DESKTOP_SIZE: i32 = -223;
+pub const EXTENDED_DESKTOP_SIZE: i32 = -308;
+pub const LAST_RECT: i32 = -224;
 // ruVNC pseudo-encoding with a fixed ASCII yy/mm/dd HH:mm payload.
-pub(super) const BUILD_TIME: i32 = 0xC072_7556_u32 as i32;
-pub(super) const BUILD_TIME_LEN: usize = 14;
-#[cfg(windows)]
-pub(super) const OPEN_H264: i32 = 50;
+pub const BUILD_TIME: i32 = 0xC072_7556_u32 as i32;
+pub const BUILD_TIME_LEN: usize = 14;
+pub const OPEN_H264: i32 = 50;
 // Opt-in for ruVNC's single, full-screen H.264 context and GPU-side presentation.
-#[cfg(windows)]
-pub(super) const GPU_VIDEO: i32 = 0xC072_4750_u32 as i32;
-#[cfg(windows)]
-pub(super) const GPU_REQUEST_WINDOW: i32 = 0xC072_4751_u32 as i32;
-#[cfg(windows)]
-pub(super) const GPU_REQUEST_WINDOW_ACK: u32 = 1 << 31;
-#[cfg(windows)]
-pub(super) const GPU_MAX_REQUESTS: u8 = 2;
-#[cfg(windows)]
-pub(super) const MAX_VIDEO_PAYLOAD: usize = 16 * 1024 * 1024;
+pub const GPU_VIDEO: i32 = 0xC072_4750_u32 as i32;
+pub const GPU_REQUEST_WINDOW: i32 = 0xC072_4751_u32 as i32;
+pub const GPU_REQUEST_WINDOW_ACK: u32 = 1 << 31;
+pub const GPU_MAX_REQUESTS: u8 = 2;
+pub const MAX_VIDEO_PAYLOAD: usize = 16 * 1024 * 1024;
 
-pub(super) struct Decoder {
+pub struct Decoder {
     zrle: Decompress,
     tight: [Decompress; 4],
     payload: Vec<u8>,
@@ -99,14 +100,16 @@ impl Decoder {
     }
 }
 
+#[cfg(feature = "server")]
 #[derive(Clone, Copy)]
-pub(super) struct EncodeOptions {
+pub struct EncodeOptions {
     pub encoding: i32,
     pub quality: Option<u8>,
     pub format: PixelFormat,
 }
 
-pub(super) struct Encoder {
+#[cfg(feature = "server")]
+pub struct Encoder {
     zrle: Compress,
     /// Tight zlib streams 0 (full color), 1 (two-color bitmaps) and 2 (palette indices), so
     /// that each keeps a dictionary of its own kind of data, as TightVNC and TigerVNC do.
@@ -116,6 +119,7 @@ pub(super) struct Encoder {
     compressed: Vec<u8>,
 }
 
+#[cfg(feature = "server")]
 impl Default for Encoder {
     fn default() -> Self {
         Self {
@@ -128,6 +132,7 @@ impl Default for Encoder {
     }
 }
 
+#[cfg(feature = "server")]
 impl Encoder {
     pub fn rectangle(
         &mut self,
@@ -196,6 +201,7 @@ fn inflate<'a>(
     Ok(&decoded[..produced])
 }
 
+#[cfg(feature = "server")]
 fn deflate(stream: &mut Compress, input: &[u8], output: &mut Vec<u8>) -> io::Result<()> {
     output.clear();
     output.reserve(input.len() + input.len() / 8 + 128);
@@ -234,6 +240,7 @@ fn read_compact_length(input: &mut impl Read) -> io::Result<usize> {
     Ok(result)
 }
 
+#[cfg(feature = "server")]
 fn write_compact_length(out: &mut impl Write, length: usize) -> io::Result<()> {
     if length > 0x3f_ffff {
         return Err(invalid("Tight rectangle exceeded its wire length"));

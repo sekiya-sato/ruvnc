@@ -2,9 +2,10 @@ use std::io::{self, Read, Write};
 
 use des::Des;
 use des::cipher::{Block, BlockEncrypt, KeyInit};
+#[cfg(feature = "server")]
 use subtle::ConstantTimeEq;
 
-use super::{Version, invalid, read_array, read_text, read_u32};
+use crate::{Version, invalid, read_array, read_text, read_u32};
 
 const VNC_AUTH: u8 = 2;
 
@@ -27,7 +28,7 @@ impl Password {
     }
 
     #[cfg(windows)]
-    pub(crate) fn restart_value(&self) -> String {
+    pub fn restart_value(&self) -> String {
         self.0
             .iter()
             .copied()
@@ -50,7 +51,8 @@ impl Password {
     }
 }
 
-pub(super) fn server(
+#[cfg(feature = "server")]
+pub fn server(
     stream: &mut (impl Read + Write),
     version: Version,
     password: &Password,
@@ -86,7 +88,7 @@ pub(super) fn server(
     ))
 }
 
-pub(super) fn client(
+pub fn client(
     stream: &mut (impl Read + Write),
     version: Version,
     password: &Password,

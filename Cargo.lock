@@ -638,6 +638,7 @@ dependencies = [
  "rustls",
  "rustls-pemfile",
  "rusty-opus",
+ "ruvnc-rfb-core",
  "serde",
  "serde_json",
  "socket2",
@@ -647,6 +648,18 @@ dependencies = [
  "wasapi",
  "windows",
  "winresource",
+]
+
+[[package]]
+name = "ruvnc-rfb-core"
+version = "0.8.6"
+dependencies = [
+ "des",
+ "flate2",
+ "getrandom 0.3.4",
+ "jpeg-decoder",
+ "jpeg-encoder",
+ "subtle",
 ]
 
 [[package]]

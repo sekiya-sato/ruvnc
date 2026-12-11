@@ -1,7 +1,7 @@
 use super::*;
 
 impl Decoder {
-    pub(super) fn zrle(
+    pub fn zrle(
         &mut self,
         input: &mut impl Read,
         rect: Rect,
@@ -31,8 +31,9 @@ impl Decoder {
     }
 }
 
+#[cfg(feature = "server")]
 impl Encoder {
-    pub(super) fn write_zrle(
+    pub fn write_zrle(
         &mut self,
         out: &mut impl Write,
         format: PixelFormat,

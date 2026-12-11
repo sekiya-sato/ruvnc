@@ -1,7 +1,7 @@
 use super::*;
 
 impl Decoder {
-    pub(super) fn tight(
+    pub fn tight(
         &mut self,
         input: &mut impl Read,
         rect: Rect,
@@ -183,8 +183,9 @@ fn decode_jpeg(data: &[u8], rect: Rect, stride: usize, pixels: &mut [u32]) -> io
     Ok(())
 }
 
+#[cfg(feature = "server")]
 impl Encoder {
-    pub(super) fn write_tight(
+    pub fn write_tight(
         &mut self,
         out: &mut impl Write,
         quality: Option<u8>,
@@ -269,10 +270,12 @@ impl Encoder {
     }
 }
 
+#[cfg(feature = "server")]
 /// Smaller areas stay lossless. A 64x64 area of video costs several kilobytes through zlib
 /// but well under one as JPEG, headers included.
 const JPEG_MIN_AREA: usize = 4_096;
 
+#[cfg(feature = "server")]
 /// Rectangles with at most this many colors send palette indices instead of RGB, and only
 /// rectangles with more go out as JPEG. Text and flat UI then stay lossless: anti-aliased
 /// text has a few dozen colors, which the UltraVNC limit of 24 (palMaxColorsWithJPEG) sent
@@ -280,8 +283,9 @@ const JPEG_MIN_AREA: usize = 4_096;
 /// counted: coarse color buckets miss soft video such as pastel animation.
 const PALETTE_MAX: usize = 256;
 
+#[cfg(feature = "server")]
 /// The distinct colors of a rectangle, up to a limit, with a small open-addressing hash.
-pub(in crate::rfb) struct Palette {
+pub struct Palette {
     colors: Vec<u32>,
     /// Color and palette index + 1 (0 = empty).
     slots: Box<[(u32, u16); PALETTE_SLOTS]>,
@@ -289,8 +293,10 @@ pub(in crate::rfb) struct Palette {
     used: Vec<usize>,
 }
 
+#[cfg(feature = "server")]
 const PALETTE_SLOTS: usize = 1024;
 
+#[cfg(feature = "server")]
 impl Default for Palette {
     fn default() -> Self {
         Self {
@@ -301,6 +307,7 @@ impl Default for Palette {
     }
 }
 
+#[cfg(feature = "server")]
 impl Palette {
     fn slot(&self, color: u32) -> usize {
         let mut slot = (color.wrapping_mul(2_654_435_761) >> 22) as usize;
@@ -346,7 +353,7 @@ impl Palette {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "server"))]
 mod tests {
     use super::*;
 
