@@ -7,6 +7,39 @@ use super::frames::{Frame, FrameStream};
 
 /// A turn of the viewer loop this long means a menu or dialog held it.
 const STALLED_TURN: std::time::Duration = std::time::Duration::from_millis(250);
+/// Enlarging by this much or more first repeats each pixel (see [`prescale_factor`]).
+const PRESCALE_FROM: f64 = 1.2;
+
+/// GDI の拡大 (HALFTONE) は文字がぼやける。1.2 倍以上に拡大するときは、先に画素をそのまま
+/// 2〜3 倍に広げてから縮小させる (sharp bilinear)。文字の輪郭が締まる。原寸表示では使わない。
+fn prescale_factor(client: (i32, i32), frame: (u16, u16)) -> usize {
+    if client.0 <= 0 || client.1 <= 0 || frame.0 == 0 || frame.1 == 0 {
+        return 1;
+    }
+    let scale =
+        (f64::from(client.0) / f64::from(frame.0)).min(f64::from(client.1) / f64::from(frame.1));
+    if scale < PRESCALE_FROM {
+        1
+    } else {
+        (scale.ceil() as usize).clamp(2, 3)
+    }
+}
+
+/// 各画素を `factor` x `factor` に広げる。
+fn upscale_nearest(source: &[u32], width: usize, factor: usize, out: &mut Vec<u32>) {
+    out.clear();
+    out.reserve(source.len() * factor * factor);
+    let row_length = width * factor;
+    for row in source.chunks_exact(width) {
+        let start = out.len();
+        for &pixel in row {
+            out.extend(std::iter::repeat_n(pixel, factor));
+        }
+        for _ in 1..factor {
+            out.extend_from_within(start..start + row_length);
+        }
+    }
+}
 
 pub(super) struct ReconnectTarget(PathBuf);
 
@@ -146,6 +179,8 @@ pub(super) fn window(
     let mut fps = 0.0;
     let mut updates = 0.0;
     let mut speed = 0.0;
+    let mut prescale = 1_usize;
+    let mut spare_buffer = Vec::new();
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let (mut start, mut presented, mut last_sequence) = (Instant::now(), 0_u64, 0_u64);
         let mut stats_bytes = traffic.bytes().1;
@@ -181,14 +216,24 @@ pub(super) fn window(
             controls.set_gpu_paint(frame.video.is_some());
             let viewport = controls.update_viewport(&frame.pixels)?;
             sync_framebuffer_viewport(&window);
+            let hwnd = HWND(window.get_window_handle());
+            let mut client_area = RECT::default();
+            unsafe { GetClientRect(hwnd, &mut client_area) }.map_err(io::Error::other)?;
+            let factor = if viewport.is_some() {
+                1
+            } else {
+                prescale_factor(
+                    (client_area.right, client_area.bottom),
+                    (frame.width, frame.height),
+                )
+            };
             let draw = next.is_some()
                 || viewport != last_viewport
+                || (frame.video.is_none() && factor != prescale)
                 || std::mem::take(&mut repaint)
                 || controls.take_paint_request();
             if let Some(video) = &frame.video {
                 window.update();
-                let hwnd = HWND(window.get_window_handle());
-                let mut client_area = RECT::default();
                 unsafe { GetClientRect(hwnd, &mut client_area) }.map_err(io::Error::other)?;
                 if !gpu_failed && client_area.right > 0 && client_area.bottom > 0 && draw {
                     let size = (client_area.right as u32, client_area.bottom as u32);
@@ -248,13 +293,21 @@ pub(super) fn window(
                 }
             } else if draw {
                 presenter = None;
-                let previous_buffer = std::mem::replace(&mut gdi_buffer, frame.pixels.clone());
-                window.update_with_buffer(
-                    &gdi_buffer,
-                    usize::from(frame.width),
-                    usize::from(frame.height),
-                )?;
-                drop(previous_buffer);
+                let (width, height) = (usize::from(frame.width), usize::from(frame.height));
+                let next_buffer = if factor > 1 {
+                    let mut upscaled = std::mem::take(&mut spare_buffer);
+                    upscale_nearest(&frame.pixels, width, factor, &mut upscaled);
+                    Arc::new(upscaled)
+                } else {
+                    frame.pixels.clone()
+                };
+                let previous_buffer = std::mem::replace(&mut gdi_buffer, next_buffer);
+                window.update_with_buffer(&gdi_buffer, width * factor, height * factor)?;
+                prescale = factor;
+                // minifb now paints from the new buffer; reuse the old one's memory.
+                if let Ok(buffer) = Arc::try_unwrap(previous_buffer) {
+                    spare_buffer = buffer;
+                }
                 last_viewport = viewport;
                 presented += 1;
                 sample_draws += 1;
@@ -490,5 +543,27 @@ impl Drop for ClipboardSharing {
         if let Some(sender) = self.sender.take() {
             let _ = sender.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{prescale_factor, upscale_nearest};
+
+    #[test]
+    fn enlargement_repeats_pixels_first() {
+        assert_eq!(prescale_factor((1152, 864), (1152, 864)), 1);
+        assert_eq!(prescale_factor((1300, 1000), (1152, 864)), 1);
+        // 1152x864 を最大化した 2560x1380 に表示する (約 1.6 倍)。
+        assert_eq!(prescale_factor((2560, 1380), (1152, 864)), 2);
+        assert_eq!(prescale_factor((3840, 2100), (1152, 864)), 3);
+        assert_eq!(prescale_factor((0, 0), (1152, 864)), 1);
+    }
+
+    #[test]
+    fn upscale_repeats_rows_and_columns() {
+        let mut out = Vec::new();
+        upscale_nearest(&[1, 2, 3, 4], 2, 2, &mut out);
+        assert_eq!(out, [1, 1, 2, 2, 1, 1, 2, 2, 3, 3, 4, 4, 3, 3, 4, 4]);
     }
 }
