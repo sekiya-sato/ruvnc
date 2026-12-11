@@ -243,6 +243,8 @@ pub fn run(args: impl Iterator<Item = String>, config: crate::config::ServerConf
     let Some(mut args) = ServerArgs::parse(args, config)? else {
         return Ok(());
     };
+    // ファイル転送モードで前回の起動中に作った一時フォルダーを消す。
+    ruvnc::transfer::mark_started();
     if args.service && args.service_uninstall {
         return Err("choose either --service or --service-uninstall".into());
     }

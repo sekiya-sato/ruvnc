@@ -89,6 +89,8 @@ pub struct ClientConfig {
     pub wake_command: Vec<String>,
     /// 起動を待つ秒数。省略時は 90。
     pub wake_wait: Option<u64>,
+    /// この大きさ (MiB) 以上のファイル転送は、始める前に確かめる。省略時は 1024。
+    pub transfer_warn_mb: Option<u64>,
     #[serde(flatten)]
     pub(crate) unknown: Unknown,
 }

@@ -5,7 +5,10 @@
 //! このスレッドは利用者の Default デスクトップに固定する。
 //! 自分で設定した変更は、設定を頼んだ接続へは送り返さない (所有者が自分のウィンドウなら無視)。
 
+use std::ffi::OsString;
 use std::io;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
@@ -15,16 +18,20 @@ use windows::Win32::{
     System::{
         DataExchange::{
             AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
-            GetClipboardOwner, OpenClipboard, SetClipboardData,
+            GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+            OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
         },
         LibraryLoader::GetModuleHandleW,
-        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
+        Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
         StationsAndDesktops::{DESKTOP_CONTROL_FLAGS, OpenDesktopW, SetThreadDesktop},
     },
-    UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG,
-        PostMessageW, RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE,
-        WNDCLASSW,
+    UI::{
+        Shell::{DROPFILES, DragQueryFileW, HDROP},
+        WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+            HWND_MESSAGE, MSG, PostMessageW, RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+            WM_CLIPBOARDUPDATE, WNDCLASSW,
+        },
     },
 };
 use windows::core::w;
@@ -228,10 +235,11 @@ fn apply(shared: &Shared, hwnd: HWND) {
 struct Opened;
 
 impl Opened {
-    fn new(hwnd: HWND) -> io::Result<Self> {
+    fn new(hwnd: impl Into<Option<HWND>>) -> io::Result<Self> {
+        let hwnd = hwnd.into();
         let mut attempt = 0;
         loop {
-            match unsafe { OpenClipboard(Some(hwnd)) } {
+            match unsafe { OpenClipboard(hwnd) } {
                 Ok(()) => return Ok(Self),
                 Err(_) if attempt + 1 < OPEN_ATTEMPTS => {
                     attempt += 1;
@@ -290,6 +298,142 @@ fn write_text(hwnd: HWND, text: &str) -> io::Result<()> {
         let _ = unsafe { GlobalFree(Some(memory)) };
     }
     result.map(|_| ())
+}
+
+const CF_HDROP: u32 = 15;
+
+/// クリップボードの変更番号。書き換えるたびに増える。
+pub fn clipboard_sequence() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// クリップボードにファイル (エクスプローラーでコピーしたもの) があるか。
+pub fn clipboard_has_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP) }.is_ok()
+}
+
+/// クリップボードの変更番号と、そこにあるファイルやフォルダーのパス。ファイルがなければ空。
+pub fn read_clipboard_files() -> io::Result<(u32, Vec<PathBuf>)> {
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    if !clipboard_has_files() {
+        return Ok((sequence, Vec::new()));
+    }
+    let _open = Opened::new(None)?;
+    let Ok(handle) = (unsafe { GetClipboardData(CF_HDROP) }) else {
+        return Ok((sequence, Vec::new()));
+    };
+    let drop = HDROP(handle.0);
+    let count = unsafe { DragQueryFileW(drop, u32::MAX, None) };
+    let mut paths = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let length = unsafe { DragQueryFileW(drop, index, None) } as usize;
+        let mut buffer = vec![0u16; length + 1];
+        let copied = unsafe { DragQueryFileW(drop, index, Some(&mut buffer)) } as usize;
+        paths.push(PathBuf::from(OsString::from_wide(&buffer[..copied])));
+    }
+    Ok((sequence, paths))
+}
+
+/// ファイルやフォルダーをクリップボードに入れる (エクスプローラーで「コピー」したのと同じ)。
+pub fn write_clipboard_files(paths: &[PathBuf]) -> io::Result<()> {
+    let mut names: Vec<u16> = Vec::new();
+    for path in paths {
+        names.extend(path.as_os_str().encode_wide());
+        names.push(0);
+    }
+    names.push(0);
+    let header = size_of::<DROPFILES>();
+    let files = global_copy(header + names.len() * 2, |data| unsafe {
+        let dropfiles = DROPFILES {
+            pFiles: header as u32,
+            fWide: true.into(),
+            ..Default::default()
+        };
+        std::ptr::write_unaligned(data.cast::<DROPFILES>(), dropfiles);
+        std::ptr::copy_nonoverlapping(
+            names.as_ptr().cast::<u8>(),
+            data.add(header),
+            names.len() * 2,
+        );
+    })?;
+    // 貼り付け先には「移動」ではなく「コピー」として扱わせる。
+    let effect = global_copy(4, |data| unsafe {
+        std::ptr::write_unaligned(data.cast::<u32>(), DROPEFFECT_COPY);
+    });
+    let effect = match effect {
+        Ok(effect) => effect,
+        Err(error) => {
+            let _ = unsafe { GlobalFree(Some(files)) };
+            return Err(error);
+        }
+    };
+    // SetClipboardData には持ち主のウィンドウが要る。開いている間だけのウィンドウを作る。
+    let owner = Owner::new()?;
+    let mut pending = [Some(files), Some(effect)];
+    let result = Opened::new(Some(owner.0)).and_then(|_open| {
+        unsafe { EmptyClipboard() }.map_err(io::Error::other)?;
+        unsafe { SetClipboardData(CF_HDROP, Some(HANDLE(files.0))) }.map_err(io::Error::other)?;
+        // 設定できたものはシステムが持つ。
+        pending[0] = None;
+        let format = unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) };
+        if format != 0 && unsafe { SetClipboardData(format, Some(HANDLE(effect.0))) }.is_ok() {
+            pending[1] = None;
+        }
+        Ok(())
+    });
+    for memory in pending.into_iter().flatten() {
+        let _ = unsafe { GlobalFree(Some(memory)) };
+    }
+    result
+}
+
+const DROPEFFECT_COPY: u32 = 1;
+
+/// `size` バイトの共有メモリを用意し、`fill` で書き込む。
+fn global_copy(size: usize, fill: impl FnOnce(*mut u8)) -> io::Result<HGLOBAL> {
+    let memory =
+        unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size) }.map_err(io::Error::other)?;
+    let data = unsafe { GlobalLock(memory) } as *mut u8;
+    if data.is_null() {
+        let _ = unsafe { GlobalFree(Some(memory)) };
+        return Err(io::Error::last_os_error());
+    }
+    fill(data);
+    let _ = unsafe { GlobalUnlock(memory) };
+    Ok(memory)
+}
+
+/// クリップボードの持ち主にする、見えないメッセージ専用ウィンドウ。
+struct Owner(HWND);
+
+impl Owner {
+    fn new() -> io::Result<Self> {
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("ruVNC clipboard files"),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .map_err(io::Error::other)?;
+        Ok(Self(hwnd))
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // 設定済みのデータは、持ち主のウィンドウがなくなってもクリップボードに残る。
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
 }
 
 impl LocalClipboard for ClipboardHub {

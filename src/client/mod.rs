@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod file_mode;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod frames;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -38,6 +40,8 @@ pub fn run(
     let Some(config) = select_configuration(config, target_override.as_deref())? else {
         return Ok(());
     };
+    // ファイル転送モードで前回の起動中に受け取った一時フォルダーを消す。
+    ruvnc::transfer::mark_viewer_started();
     #[cfg(windows)]
     let remember_target = target_override.is_none();
     let profile_name = config.name.filter(|name| !name.trim().is_empty());
@@ -74,6 +78,11 @@ pub fn run(
     let mut update_now = false;
     let mut wake_mac = config.wake_mac;
     let mut wake_command = config.wake_command;
+    #[cfg(windows)]
+    let transfer_warn = config
+        .transfer_warn_mb
+        .unwrap_or(DEFAULT_TRANSFER_WARN_MB)
+        .saturating_mul(1 << 20);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--encoding" => options.encoding = args.next().ok_or("missing encoding")?.parse()?,
@@ -244,6 +253,7 @@ pub fn run(
                 title,
                 versions,
                 server_version,
+                transfer_warn,
                 view_only,
                 audio_playback: audio_playback.as_ref(),
                 clipboard,
@@ -264,6 +274,10 @@ pub fn run(
         Err("the GUI is unavailable on this platform; use --snapshot".into())
     }
 }
+
+/// この大きさ (MiB) 以上のファイル転送は、始める前に確かめる。
+#[cfg(windows)]
+const DEFAULT_TRANSFER_WARN_MB: u64 = 1024;
 
 fn select_configuration(
     config: Option<ClientSection>,

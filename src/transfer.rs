@@ -3,7 +3,11 @@ use std::{
     collections::HashMap,
     io,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -17,6 +21,25 @@ const DOWNLOAD: u8 = 3;
 const MAKE_FOLDER: u8 = 4;
 /// 同じ名前のファイルを置き換えて送る (0.7.3 以降)。
 const UPLOAD_REPLACE: u8 = 5;
+/// 対応する機能を問い合わせる。古いサーバーは知らない操作として断り、接続を閉じる。
+const CAPABILITIES: u8 = 6;
+/// 更新日時を付けて送る・受け取る。
+const UPLOAD_TIMED: u8 = 7;
+const UPLOAD_REPLACE_TIMED: u8 = 8;
+const DOWNLOAD_TIMED: u8 = 9;
+/// サーバーのクリップボードにあるファイルを調べる。
+const CLIPBOARD_FILES: u8 = 10;
+/// サーバーに新しい一時フォルダー (クリップボードへ渡すファイルの置き場) を作る。
+const CLIPBOARD_STAGE: u8 = 11;
+/// 一時フォルダーの中身をサーバーのクリップボードに入れる。
+const CLIPBOARD_SET: u8 = 12;
+/// 更新日時を送受信できる。
+pub const CAP_TIMESTAMPS: u32 = 1;
+/// クリップボードのファイルを扱える。
+pub const CAP_CLIPBOARD: u32 = 2;
+const UNKNOWN_OPERATION: &str = "unknown file operation";
+/// クリップボードへ渡すファイルを置く一時フォルダーの名前。
+const STAGE_DIRECTORY: &str = "ruVNC-clip";
 /// フォルダーの作成・上書き・接続の使い回しに対応するサーバーの版。
 const EXTENDED_SINCE: [u32; 3] = [0, 7, 3];
 /// サーバーが次の操作を待つ時間。
@@ -41,6 +64,16 @@ pub struct FilePeer {
     route: Route,
     /// フォルダーの作成・上書き・接続の使い回しに対応するサーバーか。
     pub(crate) extended: bool,
+    /// サーバーが対応する機能 (`CAP_*`)。初めて必要になったときに問い合わせる。
+    capabilities: OnceLock<u32>,
+}
+
+/// サーバーのクリップボードにあるファイルやフォルダー。
+pub struct RemoteItem {
+    pub path: String,
+    pub folder: bool,
+    /// ファイルの大きさ。フォルダーは 0。
+    pub size: u64,
 }
 
 /// サーバーの版がフォルダーの作成と上書きに対応するか。
@@ -68,6 +101,7 @@ impl FilePeer {
         Self {
             route: Route::Tls { endpoint, ticket },
             extended,
+            capabilities: OnceLock::new(),
         }
     }
 
@@ -81,6 +115,7 @@ impl FilePeer {
             peer: self,
             runtime: crate::session::runtime()?,
             stream: None,
+            progress: None,
         })
     }
 
@@ -132,11 +167,105 @@ pub struct FileSession<'a> {
     peer: &'a FilePeer,
     runtime: tokio::runtime::Runtime,
     stream: Option<(Stream, Instant)>,
+    /// 送受信したバイト数を足していく先。
+    progress: Option<Arc<AtomicU64>>,
 }
 
 impl FileSession<'_> {
     pub fn extended(&self) -> bool {
         self.peer.extended
+    }
+
+    /// サーバーが対応する機能 (`CAP_*`)。知らないサーバーは 0。
+    pub fn capabilities(&mut self) -> io::Result<u32> {
+        if let Some(&capabilities) = self.peer.capabilities.get() {
+            return Ok(capabilities);
+        }
+        let mut stream = self.begin(CAPABILITIES, "")?;
+        let result = self.runtime.block_on(async {
+            tokio::time::timeout(TIMEOUT, async {
+                check(&mut stream).await?;
+                stream.read_u32().await
+            })
+            .await?
+        });
+        let capabilities = match result {
+            Ok(capabilities) => {
+                self.finish(stream, Ok(()))?;
+                capabilities
+            }
+            // 古いサーバーはここで接続を閉じる。次の操作はつなぎ直す。
+            Err(error) if error.to_string() == UNKNOWN_OPERATION => 0,
+            Err(error) => return Err(error),
+        };
+        let _ = self.peer.capabilities.set(capabilities);
+        Ok(capabilities)
+    }
+
+    fn require(&mut self, capability: u32) -> io::Result<()> {
+        if self.capabilities()? & capability == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "サーバーの ruVNC がこの機能に対応していません。サーバ更新をしてからお試しください。",
+            ));
+        }
+        Ok(())
+    }
+
+    /// サーバーのクリップボードの変更番号と、そこにあるファイルやフォルダー。
+    pub fn clipboard_files(&mut self) -> io::Result<(u32, Vec<RemoteItem>)> {
+        self.require(CAP_CLIPBOARD)?;
+        let mut stream = self.begin(CLIPBOARD_FILES, "")?;
+        let result = self.runtime.block_on(async {
+            tokio::time::timeout(TIMEOUT, async {
+                check(&mut stream).await?;
+                let sequence = stream.read_u32().await?;
+                let count = stream.read_u32().await? as usize;
+                if count > MAX_ENTRIES {
+                    return Err(invalid("too many entries"));
+                }
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let path = read_string(&mut stream).await?;
+                    let folder = stream.read_u8().await? != 0;
+                    let size = stream.read_u64().await?;
+                    items.push(RemoteItem { path, folder, size });
+                }
+                Ok((sequence, items))
+            })
+            .await?
+        });
+        self.finish(stream, result)
+    }
+
+    /// サーバーに新しい一時フォルダーを作り、そのパスと空き容量を返す。
+    pub fn clipboard_stage(&mut self) -> io::Result<(String, u64)> {
+        self.require(CAP_CLIPBOARD)?;
+        let mut stream = self.begin(CLIPBOARD_STAGE, "")?;
+        let result = self.runtime.block_on(async {
+            tokio::time::timeout(TIMEOUT, async {
+                check(&mut stream).await?;
+                let path = read_string(&mut stream).await?;
+                Ok((path, stream.read_u64().await?))
+            })
+            .await?
+        });
+        self.finish(stream, result)
+    }
+
+    /// サーバーの一時フォルダー `stage` の中身を、サーバーのクリップボードに入れる。
+    /// 入れた後のクリップボードの変更番号を返す。
+    pub fn set_clipboard(&mut self, stage: &str) -> io::Result<u32> {
+        self.require(CAP_CLIPBOARD)?;
+        let mut stream = self.begin(CLIPBOARD_SET, stage)?;
+        let result = self.runtime.block_on(async {
+            tokio::time::timeout(TIMEOUT, async {
+                check(&mut stream).await?;
+                stream.read_u32().await
+            })
+            .await?
+        });
+        self.finish(stream, result)
     }
 
     /// 操作を始める。失敗した操作の接続は使い回さない (やり取りの途中かもしれないため)。
@@ -216,24 +345,34 @@ impl FileSession<'_> {
         if replace && !self.peer.extended {
             return Err(needs_extended());
         }
-        let (mut file, size) = self.runtime.block_on(async {
+        let timed = self.capabilities()? & CAP_TIMESTAMPS != 0;
+        let (mut file, size, modified) = self.runtime.block_on(async {
             let file = tokio::fs::File::open(local).await?;
             let info = file.metadata().await?;
             if !info.is_file() {
                 return Err(invalid("select a regular file"));
             }
-            Ok((file, info.len()))
+            Ok((file, info.len(), info.modified().ok()))
         })?;
-        let kind = if replace { UPLOAD_REPLACE } else { UPLOAD };
+        let kind = match (replace, timed) {
+            (false, false) => UPLOAD,
+            (true, false) => UPLOAD_REPLACE,
+            (false, true) => UPLOAD_TIMED,
+            (true, true) => UPLOAD_REPLACE_TIMED,
+        };
         let mut stream = self.begin(kind, remote)?;
+        let progress = self.progress.clone();
         let result = self.runtime.block_on(async {
             tokio::time::timeout(TIMEOUT, async {
                 stream.write_u64(size).await?;
+                if timed {
+                    stream.write_u64(to_millis(modified)).await?;
+                }
                 stream.flush().await?;
                 check(&mut stream).await
             })
             .await??;
-            copy_exact(&mut file, &mut stream, size).await?;
+            copy_exact(&mut file, &mut stream, size, progress.as_deref()).await?;
             // サーバーはディスクへ書き終えてから答えるため、大きいファイルほど待つ。
             tokio::time::timeout(saving_time(size), check(&mut stream)).await?
         });
@@ -242,17 +381,179 @@ impl FileSession<'_> {
 
     /// サーバーの `remote` をローカルへ受け取る。`replace` なら同名のファイルを置き換える。
     pub fn download(&mut self, remote: &str, local: &Path, replace: bool) -> io::Result<()> {
-        let mut stream = self.begin(DOWNLOAD, remote)?;
+        let timed = self.capabilities()? & CAP_TIMESTAMPS != 0;
+        let mut stream = self.begin(if timed { DOWNLOAD_TIMED } else { DOWNLOAD }, remote)?;
+        let progress = self.progress.clone();
         let result = self.runtime.block_on(async {
-            let size = tokio::time::timeout(TIMEOUT, async {
+            let (size, modified) = tokio::time::timeout(TIMEOUT, async {
                 check(&mut stream).await?;
-                stream.read_u64().await
+                let size = stream.read_u64().await?;
+                let modified = if timed { stream.read_u64().await? } else { 0 };
+                Ok::<_, io::Error>((size, from_millis(modified)))
             })
             .await??;
-            save(&mut stream, local, size, replace).await
+            let pending = Pending::create(local, replace).await?;
+            let target = Target {
+                path: local,
+                replace,
+                modified,
+            };
+            finish_save(&mut stream, size, pending, target, progress.as_deref()).await
         });
         self.finish(stream, result)
     }
+}
+
+/// 更新日時を UNIX 時刻のミリ秒で表す。分からなければ 0。
+fn to_millis(time: Option<SystemTime>) -> u64 {
+    time.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |elapsed| {
+            elapsed.as_millis().min(u128::from(u64::MAX)) as u64
+        })
+}
+
+fn from_millis(millis: u64) -> Option<SystemTime> {
+    (millis != 0).then(|| SystemTime::UNIX_EPOCH + Duration::from_millis(millis))
+}
+
+/// このプログラム (サービスで動くサーバーでは、その SYSTEM のプロセス) を起動した時刻。
+static STARTED: OnceLock<SystemTime> = OnceLock::new();
+
+/// 起動したことを記録し、前回までに作った一時フォルダーを消す。
+/// 貼り付けがいつ終わるか分からないため、使っている間は消さず、次に起動したときに消す。
+pub fn mark_started() {
+    set_started(SystemTime::now());
+}
+
+/// ビューアー用。一時フォルダーにプロセス ID を付け、同時に開いているほかのビューアーの分は消さない。
+pub fn mark_viewer_started() {
+    let _ = OWNER.set(std::process::id());
+    mark_started();
+}
+
+/// 一時フォルダーの名前に付けるプロセス ID (ビューアーのみ)。
+static OWNER: OnceLock<u32> = OnceLock::new();
+
+/// 一時フォルダーの名前から、作ったプロセスの ID と乱数部分を読む。
+fn parse_stage_name(name: &str) -> Option<(Option<u32>, &str)> {
+    let (owner, nonce) = match name.split_once('-') {
+        Some((owner, nonce)) => (Some(owner.parse().ok()?), nonce),
+        None => (None, name),
+    };
+    (nonce.len() == 16 && nonce.bytes().all(|b| b.is_ascii_hexdigit())).then_some((owner, nonce))
+}
+
+#[cfg(windows)]
+fn process_running(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        return false;
+    };
+    let mut code = 0;
+    let running =
+        unsafe { GetExitCodeProcess(process, &mut code) }.is_ok() && code == STILL_ACTIVE.0 as u32;
+    let _ = unsafe { CloseHandle(process) };
+    running
+}
+
+#[cfg(not(windows))]
+fn process_running(_pid: u32) -> bool {
+    false
+}
+
+fn set_started(time: SystemTime) {
+    let _ = STARTED.set(time);
+    remove_old_stages();
+}
+
+/// 起動より前に作った一時フォルダーを消す。開いているファイルがあれば残し、次の機会に消す。
+fn remove_old_stages() {
+    let Some(&started) = STARTED.get() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir().join(STAGE_DIRECTORY)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((owner, _)) = name.to_str().and_then(parse_stage_name) else {
+            continue;
+        };
+        if owner.is_some_and(process_running) {
+            continue;
+        }
+        let created = entry
+            .metadata()
+            .and_then(|info| info.created().or_else(|_| info.modified()));
+        if created.is_ok_and(|created| created < started) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// クリップボードへ渡すファイルを置く、新しい一時フォルダーを作る。
+pub fn new_stage() -> io::Result<PathBuf> {
+    let root = std::env::temp_dir().join(STAGE_DIRECTORY);
+    // サービスでは利用者ごとの一時フォルダーを使うため、ここで前回の分を消す。
+    remove_old_stages();
+    let mut nonce = [0; 8];
+    getrandom::fill(&mut nonce).map_err(io::Error::other)?;
+    let nonce = u64::from_be_bytes(nonce);
+    let name = match OWNER.get() {
+        Some(pid) => format!("{pid}-{nonce:016x}"),
+        None => format!("{nonce:016x}"),
+    };
+    let path = root.join(name);
+    std::fs::create_dir_all(&path)?;
+    Ok(path)
+}
+
+/// `stage` が `new_stage` の作る一時フォルダーか。
+fn is_stage(stage: &Path) -> bool {
+    let root = std::env::temp_dir().join(STAGE_DIRECTORY);
+    stage.parent() == Some(root.as_path())
+        && stage
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(parse_stage_name)
+            .is_some()
+}
+
+/// 一時フォルダーの直下にあるもの (クリップボードに入れるファイルやフォルダー)。
+pub fn stage_items(stage: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut items: Vec<PathBuf> = std::fs::read_dir(stage)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<_>>()?;
+    items.retain(|path| {
+        !path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(".ruvnc-transfer-"))
+    });
+    items.sort();
+    Ok(items)
+}
+
+/// `path` のあるドライブの空き容量。分からなければ `u64::MAX`。
+#[cfg(windows)]
+pub fn free_space(path: &Path) -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows::core::PCWSTR;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available = 0;
+    match unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut available), None, None) } {
+        Ok(()) => available,
+        Err(_) => u64::MAX,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn free_space(_path: &Path) -> u64 {
+    u64::MAX
 }
 
 /// 送り終えたファイルをサーバーが保存し終えるまで待つ時間。8 MiB ごとに 1 秒足す (上限 10 分)。
@@ -285,6 +586,8 @@ pub struct FileStep {
     pub local: PathBuf,
     /// 転送先に同じ名前のファイルがある。
     pub exists: bool,
+    /// 大きさ (バイト)。
+    pub size: u64,
 }
 
 /// 転送の計画。転送先に作るフォルダーと、送受信するファイル。
@@ -327,7 +630,12 @@ impl Plan {
             if info.is_dir() {
                 plan.send_folder(session, local, remote, existing.get(name).copied(), 0)?;
             } else if info.is_file() {
-                plan.add_file(remote, local.clone(), existing.get(name).copied());
+                plan.add_file(
+                    remote,
+                    local.clone(),
+                    existing.get(name).copied(),
+                    info.len(),
+                );
             } else {
                 plan.blocked.push(local.display().to_string());
             }
@@ -379,7 +687,8 @@ impl Plan {
             if kind.is_dir() {
                 self.send_folder(session, &path, target, existing, depth + 1)?;
             } else if kind.is_file() {
-                self.add_file(target, path, existing);
+                let size = entry.metadata().map_or(0, |info| info.len());
+                self.add_file(target, path, existing, size);
             } else {
                 // シンボリックリンクなどはたどらない。
                 self.blocked.push(path.display().to_string());
@@ -388,35 +697,36 @@ impl Plan {
         Ok(())
     }
 
-    /// サーバーのファイルとフォルダー (パスとフォルダーか) をローカルの `directory` へ受け取る計画を立てる。
+    /// サーバーのファイルとフォルダーをローカルの `directory` へ受け取る計画を立てる。
     pub fn receive(
         session: &mut FileSession<'_>,
-        remotes: &[(String, bool)],
+        remotes: &[RemoteItem],
         directory: &Path,
     ) -> io::Result<Self> {
         let mut plan = Self::new(false);
-        for (remote, folder) in remotes {
+        for item in remotes {
+            let remote = &item.path;
             let name = remote.trim_end_matches('\\').rsplit('\\').next();
             let Some(name) = name.filter(|name| safe_name(name)) else {
                 plan.blocked.push(remote.clone());
                 continue;
             };
             let local = directory.join(name);
-            if *folder {
+            if item.folder {
                 plan.receive_folder(session, remote, local, 0)?;
             } else {
                 let existing = local_kind(&local);
-                plan.add_file(remote.clone(), local, existing);
+                plan.add_file(remote.clone(), local, existing, item.size);
             }
         }
         Ok(plan)
     }
 
     /// 1 つのファイルを指定の名前で受け取る。上書きの確認はファイルの保存ダイアログで済んでいる。
-    pub fn receive_as(remote: String, local: PathBuf) -> Self {
+    pub fn receive_as(remote: String, local: PathBuf, size: u64) -> Self {
         let mut plan = Self::new(false);
         let existing = local_kind(&local);
-        plan.add_file(remote, local, existing);
+        plan.add_file(remote, local, existing, size);
         plan
     }
 
@@ -459,13 +769,13 @@ impl Plan {
                 self.receive_folder(session, &path, target, depth + 1)?;
             } else {
                 let existing = local_kind(&target);
-                self.add_file(path, target, existing);
+                self.add_file(path, target, existing, entry.size);
             }
         }
         Ok(())
     }
 
-    fn add_file(&mut self, remote: String, local: PathBuf, existing: Option<bool>) {
+    fn add_file(&mut self, remote: String, local: PathBuf, existing: Option<bool>, size: u64) {
         match existing {
             // 同じ名前のフォルダーがあるため、ファイルを置けない。
             Some(true) => self.blocked.push(if self.send {
@@ -477,12 +787,18 @@ impl Plan {
                 remote,
                 local,
                 exists: exists.is_some(),
+                size,
             }),
         }
     }
 
     pub fn is_empty(&self) -> bool {
         self.files.is_empty() && self.folders.is_empty()
+    }
+
+    /// 転送するファイルの合計 (バイト)。
+    pub fn total_bytes(&self) -> u64 {
+        self.files.iter().map(|file| file.size).sum()
     }
 
     /// サーバーにフォルダーを作る必要があるか。
@@ -505,10 +821,21 @@ impl Plan {
 
     /// 計画どおりに転送する。`overwrite` でなければ同名のファイルは飛ばす。結果の説明を返す。
     pub fn run(&self, peer: &FilePeer, overwrite: bool) -> io::Result<String> {
+        self.run_with_progress(peer, overwrite, None)
+    }
+
+    /// `run` と同じ。送受信したバイト数を `progress` に足していく。
+    pub fn run_with_progress(
+        &self,
+        peer: &FilePeer,
+        overwrite: bool,
+        progress: Option<Arc<AtomicU64>>,
+    ) -> io::Result<String> {
         if self.files.len() > MAX_FILES {
             return Err(invalid("too many files"));
         }
         let mut session = peer.session()?;
+        session.progress = progress.clone();
         let mut sent = 0;
         let mut replaced = 0;
         let mut skipped = 0;
@@ -536,6 +863,9 @@ impl Plan {
         for file in &self.files {
             if file.exists && !overwrite {
                 skipped += 1;
+                if let Some(progress) = &progress {
+                    progress.fetch_add(file.size, Ordering::Relaxed);
+                }
                 continue;
             }
             let result = if self.send {
@@ -613,17 +943,84 @@ pub(crate) async fn serve(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) ->
 }
 
 async fn serve_one(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), kind: u8) -> io::Result<()> {
-    let (path, size) = tokio::time::timeout(TIMEOUT, async {
+    let timed = matches!(kind, UPLOAD_TIMED | UPLOAD_REPLACE_TIMED);
+    let (path, size, modified) = tokio::time::timeout(TIMEOUT, async {
         let path = read_string(stream).await?;
-        let size = if matches!(kind, UPLOAD | UPLOAD_REPLACE) {
+        let size = if matches!(kind, UPLOAD | UPLOAD_REPLACE) || timed {
             stream.read_u64().await?
         } else {
             0
         };
-        Ok::<_, io::Error>((path, size))
+        let modified = if timed { stream.read_u64().await? } else { 0 };
+        Ok::<_, io::Error>((path, size, from_millis(modified)))
     })
     .await??;
     match kind {
+        CAPABILITIES => {
+            let capabilities = CAP_TIMESTAMPS | if cfg!(windows) { CAP_CLIPBOARD } else { 0 };
+            tokio::time::timeout(TIMEOUT, async {
+                report(stream, Ok(())).await?;
+                stream.write_u32(capabilities).await?;
+                stream.flush().await
+            })
+            .await?
+        }
+        CLIPBOARD_FILES => {
+            let files = tokio::task::spawn_blocking(clipboard_files)
+                .await
+                .map_err(io::Error::other)?;
+            tokio::time::timeout(TIMEOUT, async {
+                if let Some((sequence, items)) = report(stream, files).await? {
+                    stream.write_u32(sequence).await?;
+                    stream.write_u32(items.len() as u32).await?;
+                    for item in items {
+                        write_string(stream, &item.path).await?;
+                        stream.write_u8(u8::from(item.folder)).await?;
+                        stream.write_u64(item.size).await?;
+                    }
+                }
+                stream.flush().await
+            })
+            .await?
+        }
+        CLIPBOARD_STAGE => {
+            let stage = tokio::task::spawn_blocking(|| {
+                let stage = new_stage()?;
+                let path = stage
+                    .to_str()
+                    .ok_or_else(|| invalid("temporary folder path is not Unicode"))?
+                    .to_owned();
+                Ok((path, free_space(&stage)))
+            })
+            .await
+            .map_err(io::Error::other)?;
+            tokio::time::timeout(TIMEOUT, async {
+                if let Some((path, free)) = report(stream, stage).await? {
+                    write_string(stream, &path).await?;
+                    stream.write_u64(free).await?;
+                }
+                stream.flush().await
+            })
+            .await?
+        }
+        CLIPBOARD_SET => {
+            let result = tokio::task::spawn_blocking(move || {
+                let stage = PathBuf::from(path);
+                if !is_stage(&stage) {
+                    return Err(invalid("not a clipboard staging folder"));
+                }
+                set_clipboard_files(&stage_items(&stage)?)
+            })
+            .await
+            .map_err(io::Error::other)?;
+            tokio::time::timeout(TIMEOUT, async {
+                if let Some(sequence) = report(stream, result).await? {
+                    stream.write_u32(sequence).await?;
+                }
+                stream.flush().await
+            })
+            .await?
+        }
         LIST => {
             let entries = tokio::task::spawn_blocking(move || list(&path))
                 .await
@@ -660,8 +1057,8 @@ async fn serve_one(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), kind: u8)
             tokio::time::timeout(TIMEOUT, report(stream, result)).await??;
             Ok(())
         }
-        UPLOAD | UPLOAD_REPLACE => {
-            let replace = kind == UPLOAD_REPLACE;
+        UPLOAD | UPLOAD_REPLACE | UPLOAD_TIMED | UPLOAD_REPLACE_TIMED => {
+            let replace = matches!(kind, UPLOAD_REPLACE | UPLOAD_REPLACE_TIMED);
             let path = validate_path(&path, false).map(PathBuf::from);
             let target = match path {
                 Ok(path) => match Pending::create(&path, replace).await {
@@ -676,11 +1073,16 @@ async fn serve_one(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), kind: u8)
                 // 拒んだ送信のデータは送られてこない。
                 return Ok(());
             };
-            let result = finish_save(stream, &path, size, pending, replace).await;
+            let target = Target {
+                path: &path,
+                replace,
+                modified,
+            };
+            let result = finish_save(stream, size, pending, target, None).await;
             tokio::time::timeout(TIMEOUT, report(stream, result)).await??;
             Ok(())
         }
-        DOWNLOAD => {
+        DOWNLOAD | DOWNLOAD_TIMED => {
             let file = async {
                 let path = validate_path(&path, false)?;
                 let file = tokio::fs::File::open(path).await?;
@@ -688,33 +1090,83 @@ async fn serve_one(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), kind: u8)
                 if !info.is_file() {
                     return Err(invalid("select a regular file"));
                 }
-                Ok((file, info.len()))
+                Ok((file, info.len(), info.modified().ok()))
             }
             .await;
-            let Some((mut file, size)) =
+            let Some((mut file, size, modified)) =
                 tokio::time::timeout(TIMEOUT, report(stream, file)).await??
             else {
                 return Ok(());
             };
-            tokio::time::timeout(TIMEOUT, stream.write_u64(size)).await??;
-            copy_exact(&mut file, stream, size).await
+            tokio::time::timeout(TIMEOUT, async {
+                stream.write_u64(size).await?;
+                if kind == DOWNLOAD_TIMED {
+                    stream.write_u64(to_millis(modified)).await?;
+                }
+                Ok::<_, io::Error>(())
+            })
+            .await??;
+            copy_exact(&mut file, stream, size, None).await
         }
         _ => {
             tokio::time::timeout(
                 TIMEOUT,
-                report::<()>(stream, Err(invalid("unknown file operation"))),
+                report::<()>(stream, Err(invalid(UNKNOWN_OPERATION))),
             )
             .await??;
             // 知らない操作の続きは読めないため、接続を終える。
-            Err(invalid("unknown file operation"))
+            Err(invalid(UNKNOWN_OPERATION))
         }
     }
+}
+
+/// サーバーのクリップボードにあるファイルやフォルダー。
+#[cfg(windows)]
+fn clipboard_files() -> io::Result<(u32, Vec<RemoteItem>)> {
+    let (sequence, paths) = crate::platform::windows::read_clipboard_files()?;
+    let mut items = Vec::new();
+    for path in paths {
+        // ドライブのパスで表せないもの (ネットワーク上の場所など) は扱わない。
+        let Some(text) = path
+            .to_str()
+            .filter(|text| validate_path(text, false).is_ok())
+        else {
+            continue;
+        };
+        let Ok(info) = std::fs::metadata(&path) else {
+            continue;
+        };
+        items.push(RemoteItem {
+            path: text.to_owned(),
+            folder: info.is_dir(),
+            size: if info.is_file() { info.len() } else { 0 },
+        });
+    }
+    Ok((sequence, items))
+}
+
+#[cfg(not(windows))]
+fn clipboard_files() -> io::Result<(u32, Vec<RemoteItem>)> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// ファイルをクリップボードに入れ、そのときの変更番号を返す。
+#[cfg(windows)]
+fn set_clipboard_files(paths: &[PathBuf]) -> io::Result<u32> {
+    crate::platform::windows::write_clipboard_files(paths)?;
+    Ok(crate::platform::windows::clipboard_sequence())
+}
+
+#[cfg(not(windows))]
+fn set_clipboard_files(_paths: &[PathBuf]) -> io::Result<u32> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 async fn copy_exact(
     from: &mut (impl AsyncRead + Unpin),
     to: &mut (impl AsyncWrite + Unpin),
     mut size: u64,
+    progress: Option<&AtomicU64>,
 ) -> io::Result<()> {
     let mut bytes = vec![0; CHUNK];
     while size > 0 {
@@ -722,6 +1174,9 @@ async fn copy_exact(
         tokio::time::timeout(TIMEOUT, from.read_exact(&mut bytes[..count])).await??;
         tokio::time::timeout(TIMEOUT, to.write_all(&bytes[..count])).await??;
         size -= count as u64;
+        if let Some(progress) = progress {
+            progress.fetch_add(count as u64, Ordering::Relaxed);
+        }
     }
     tokio::time::timeout(TIMEOUT, to.flush()).await?
 }
@@ -919,28 +1374,33 @@ impl Drop for Pending {
     }
 }
 
-async fn save(
-    stream: &mut (impl AsyncRead + Unpin),
-    path: &Path,
-    size: u64,
+/// 保存先と、置き換えるか、付ける更新日時。
+struct Target<'a> {
+    path: &'a Path,
     replace: bool,
-) -> io::Result<()> {
-    let pending = Pending::create(path, replace).await?;
-    finish_save(stream, path, size, pending, replace).await
+    modified: Option<SystemTime>,
 }
 
 async fn finish_save(
     stream: &mut (impl AsyncRead + Unpin),
-    path: &Path,
     size: u64,
     pending: (Pending, tokio::fs::File),
-    replace: bool,
+    target: Target<'_>,
+    progress: Option<&AtomicU64>,
 ) -> io::Result<()> {
     let (work, mut file) = pending;
-    copy_exact(stream, &mut file, size).await?;
+    copy_exact(stream, &mut file, size, progress).await?;
     file.sync_all().await?;
-    drop(file);
-    publish(&work.0, path, replace)
+    if let Some(modified) = target.modified {
+        let file = file.into_std().await;
+        // 日時を付けられなくても中身は保存する。
+        if let Err(error) = file.set_modified(modified) {
+            crate::log_error!("File transfer: could not set the modified time: {error}");
+        }
+    } else {
+        drop(file);
+    }
+    publish(&work.0, target.path, target.replace)
 }
 
 #[cfg(windows)]
@@ -1007,6 +1467,9 @@ pub(crate) async fn serve_as_session_user(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "file worker did not start"))??;
     worker.set_nodelay(true)?;
+    // 一時フォルダーを「サーバーの起動より前のもの」だけ消せるよう、起動した時刻を伝える。
+    let started = to_millis(STARTED.get().copied());
+    tokio::time::timeout(TIMEOUT, worker.write_u64(started)).await??;
     tokio::io::copy_bidirectional(stream, &mut worker).await?;
     Ok(())
 }
@@ -1027,6 +1490,10 @@ pub fn run_user_worker(port: u16, secret: &str) -> io::Result<()> {
         let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
         socket.set_nodelay(true)?;
         socket.write_all(&secret).await?;
+        let started = tokio::time::timeout(TIMEOUT, socket.read_u64()).await??;
+        if let Some(started) = from_millis(started) {
+            let _ = STARTED.set(started);
+        }
         serve(&mut socket).await?;
         socket.shutdown().await
     })
@@ -1139,9 +1606,9 @@ mod tests {
     #[test]
     fn plan_marks_conflicts() {
         let mut plan = Plan::new(false);
-        plan.add_file(r"C:\a".into(), PathBuf::from("a"), None);
-        plan.add_file(r"C:\b".into(), PathBuf::from("b"), Some(false));
-        plan.add_file(r"C:\c".into(), PathBuf::from("c"), Some(true));
+        plan.add_file(r"C:\a".into(), PathBuf::from("a"), None, 1);
+        plan.add_file(r"C:\b".into(), PathBuf::from("b"), Some(false), 2);
+        plan.add_file(r"C:\c".into(), PathBuf::from("c"), Some(true), 4);
         assert_eq!(plan.files.len(), 2);
         assert_eq!(plan.conflicts().count(), 1);
         assert_eq!(plan.blocked, ["c"]);
@@ -1186,12 +1653,133 @@ mod tests {
                 tokio::spawn(serve(stream));
             })),
             extended: true,
+            capabilities: OnceLock::new(),
         }
     }
 
     fn write(path: &Path, data: &[u8]) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, data).unwrap();
+    }
+
+    fn item(path: String, folder: bool) -> RemoteItem {
+        RemoteItem {
+            path,
+            folder,
+            size: 0,
+        }
+    }
+
+    fn modified(path: &Path) -> SystemTime {
+        std::fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    #[test]
+    fn modified_time_round_trips_in_milliseconds() {
+        let time = SystemTime::UNIX_EPOCH + Duration::from_millis(1_700_000_000_123);
+        assert_eq!(from_millis(to_millis(Some(time))), Some(time));
+        assert_eq!(to_millis(None), 0);
+        assert_eq!(from_millis(0), None);
+    }
+
+    /// 古いサーバーは機能の問い合わせを断る。そのときは対応する機能がないものとして続ける。
+    #[test]
+    fn old_server_has_no_capabilities() {
+        let peer = responder(|mut stream| async move {
+            stream.write_u8(0).await.unwrap();
+            let kind = stream.read_u8().await.unwrap();
+            let _ = read_string(&mut stream).await;
+            assert_eq!(kind, CAPABILITIES);
+            report::<()>(&mut stream, Err(invalid(UNKNOWN_OPERATION)))
+                .await
+                .unwrap();
+        });
+        let mut session = peer.session().unwrap();
+        assert_eq!(session.capabilities().unwrap(), 0);
+        let error = session.clipboard_files().err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    }
+
+    /// 一時フォルダーへ送ったファイルを、サーバーの操作でクリップボードに入れ、読み戻せる。
+    /// 実際のクリップボードを書き換えるため、明示したときだけ動かす
+    /// (`cargo test --locked -- --ignored clipboard`)。
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "overwrites the clipboard"]
+    fn clipboard_round_trip_through_server() {
+        let local = TempDir::new("clip-local");
+        write(&local.join("a.txt"), b"alpha");
+        write(&local.join(r"folder\b.txt"), b"beta");
+        let peer = local_peer();
+        let mut session = peer.session().unwrap();
+        assert_eq!(
+            session.capabilities().unwrap(),
+            CAP_TIMESTAMPS | CAP_CLIPBOARD
+        );
+        let (stage, free) = session.clipboard_stage().unwrap();
+        assert!(free > 0);
+        let locals = [local.join("a.txt"), local.join("folder")];
+        let plan = Plan::send(&mut session, &stage, &locals).unwrap();
+        plan.run(&peer, false).unwrap();
+        let sequence = session.set_clipboard(&stage).unwrap();
+        // 一時フォルダーでないものは入れない。
+        assert!(session.set_clipboard(&local.remote("")).is_err());
+
+        let (now, items) = session.clipboard_files().unwrap();
+        assert_eq!(now, sequence);
+        let names: Vec<_> = items
+            .iter()
+            .map(|item| {
+                (
+                    item.path.rsplit('\\').next().unwrap().to_owned(),
+                    item.folder,
+                    item.size,
+                )
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("a.txt".to_owned(), false, 5),
+                ("folder".to_owned(), true, 0)
+            ]
+        );
+
+        // 受け取る側: クリップボードのファイルを一時フォルダーへ受け取る。
+        let back = TempDir::new("clip-back");
+        let plan = Plan::receive(&mut session, &items, &back.0).unwrap();
+        assert_eq!(plan.total_bytes(), 9);
+        plan.run(&peer, false).unwrap();
+        assert_eq!(std::fs::read(back.join(r"folder\b.txt")).unwrap(), b"beta");
+        let _ = std::fs::remove_dir_all(&stage);
+    }
+
+    /// 一時フォルダーの名前は、ビューアーならプロセス ID 付き、サーバーなら乱数だけ。
+    /// それ以外のフォルダーはクリップボードに入れず、消さない。
+    #[test]
+    fn stage_names_are_recognized() {
+        assert_eq!(
+            parse_stage_name("0123456789abcdef"),
+            Some((None, "0123456789abcdef"))
+        );
+        assert_eq!(
+            parse_stage_name("4242-0123456789abcdef"),
+            Some((Some(4242), "0123456789abcdef"))
+        );
+        assert_eq!(parse_stage_name("x-0123456789abcdef"), None);
+        assert_eq!(parse_stage_name("0123"), None);
+        let root = std::env::temp_dir().join(STAGE_DIRECTORY);
+        assert!(is_stage(&root.join("0123456789abcdef")));
+        assert!(!is_stage(&root.join("other")));
+        assert!(!is_stage(&std::env::temp_dir().join("0123456789abcdef")));
+    }
+
+    #[test]
+    fn plan_totals_file_sizes() {
+        let mut plan = Plan::new(true);
+        plan.add_file(r"C:\a".into(), PathBuf::from("a"), None, 10);
+        plan.add_file(r"C:\b".into(), PathBuf::from("b"), None, 32);
+        assert_eq!(plan.total_bytes(), 42);
     }
 
     /// ファイルとフォルダーを送って受け取り直すと、中身と構成がそろう。
@@ -1207,6 +1795,14 @@ mod tests {
         write(&local.join("日本語 ファイル.txt"), "こんにちは".as_bytes());
         write(&local.join(r"sub\inner\deep.txt"), b"deep");
         std::fs::create_dir_all(local.join(r"sub\空のフォルダー")).unwrap();
+        // 送受信しても更新日時は変わらない。
+        let old = SystemTime::UNIX_EPOCH + Duration::from_millis(1_600_000_000_500);
+        std::fs::File::options()
+            .write(true)
+            .open(local.join("big.bin"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
         let locals: Vec<PathBuf> = ["empty.txt", "big.bin", "日本語 ファイル.txt", "sub"]
             .iter()
             .map(|name| local.join(name))
@@ -1217,8 +1813,13 @@ mod tests {
         assert_eq!(plan.files.len(), 4);
         assert_eq!(plan.conflicts().count(), 0);
         assert!(plan.blocked.is_empty());
-        plan.run(&peer, false).unwrap();
+        assert_eq!(plan.total_bytes(), big.len() as u64 + 15 + 4);
+        let progress = Arc::new(AtomicU64::new(0));
+        plan.run_with_progress(&peer, false, Some(progress.clone()))
+            .unwrap();
+        assert_eq!(progress.load(Ordering::Relaxed), plan.total_bytes());
         assert_eq!(std::fs::read(server.join("big.bin")).unwrap(), big);
+        assert_eq!(modified(&server.join("big.bin")), old);
         assert_eq!(
             std::fs::read(server.join(r"sub\inner\deep.txt")).unwrap(),
             b"deep"
@@ -1241,13 +1842,14 @@ mod tests {
         );
 
         let remotes = [
-            (server.remote("sub"), true),
-            (server.remote("big.bin"), false),
-            (server.remote("日本語 ファイル.txt"), false),
+            item(server.remote("sub"), true),
+            item(server.remote("big.bin"), false),
+            item(server.remote("日本語 ファイル.txt"), false),
         ];
         let plan = Plan::receive(&mut peer.session().unwrap(), &remotes, &back.0).unwrap();
         plan.run(&peer, false).unwrap();
         assert_eq!(std::fs::read(back.join("big.bin")).unwrap(), big);
+        assert_eq!(modified(&back.join("big.bin")), old);
         assert_eq!(
             std::fs::read(back.join(r"sub\inner\deep.txt")).unwrap(),
             b"changed"
@@ -1261,7 +1863,7 @@ mod tests {
         // 名前を付けて保存は、既にあるファイルを置き換える。
         let target = back.join("renamed.bin");
         write(&target, b"old");
-        Plan::receive_as(server.remote("big.bin"), target.clone())
+        Plan::receive_as(server.remote("big.bin"), target.clone(), big.len() as u64)
             .run(&peer, true)
             .unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), big);
@@ -1308,7 +1910,7 @@ mod tests {
                 stream.flush().await.unwrap();
             }
         });
-        let remotes = [(r"C:\shared\folder".to_owned(), true)];
+        let remotes = [item(r"C:\shared\folder".to_owned(), true)];
         let plan = Plan::receive(&mut peer.session().unwrap(), &remotes, &back.0).unwrap();
         let files: Vec<_> = plan.files.iter().map(|file| file.local.clone()).collect();
         assert_eq!(files, [back.join("folder").join("ok.txt")]);

@@ -1,12 +1,25 @@
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use ruvnc::rfb::Client;
 
+use super::file_mode::{self, Step};
 use super::frames::{Frame, FrameStream};
 
 /// A turn of the viewer loop this long means a menu or dialog held it.
 const STALLED_TURN: std::time::Duration = std::time::Duration::from_millis(250);
+/// タイトルの進み具合を書き換える間隔と、知らせを出しておく時間。
+const TITLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+const NOTICE_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 大きい転送を確かめる目安。回線の推定速度でかかる時間を見込む。
+fn size_warning(threshold: u64, frame: &Frame) -> ruvnc::platform::windows::SizeWarning {
+    ruvnc::platform::windows::SizeWarning {
+        threshold,
+        kbps: frame.link_kbps,
+    }
+}
 /// Enlarging by this much or more first repeats each pixel (see [`prescale_factor`]).
 const PRESCALE_FROM: f64 = 1.2;
 
@@ -74,6 +87,8 @@ pub(super) struct ViewerSession<'a> {
     pub(super) title: String,
     pub(super) versions: String,
     pub(super) server_version: String,
+    /// この大きさ (バイト) 以上のファイル転送は、始める前に確かめる。
+    pub(super) transfer_warn: u64,
     pub(super) view_only: bool,
     pub(super) audio_playback: Option<&'a ruvnc::audio::Playback>,
     pub(super) clipboard: bool,
@@ -93,6 +108,7 @@ pub(super) fn window(
         title,
         versions,
         server_version,
+        transfer_warn,
         view_only,
         audio_playback,
         clipboard,
@@ -106,8 +122,8 @@ pub(super) fn window(
         enable_per_monitor_dpi,
         video::Presenter,
         viewer::{
-            Command, Controls, enable_smooth_scaling, fit_to_work_area, set_application_icon,
-            sync_framebuffer_viewport,
+            Command, Controls, MenuItems, enable_smooth_scaling, fit_to_work_area,
+            set_application_icon, sync_framebuffer_viewport,
         },
     };
     use std::sync::Arc;
@@ -146,12 +162,16 @@ pub(super) fn window(
     });
     let remote = client.input_sender();
     let sharing = ClipboardSharing::start(&mut client, clipboard, view_only);
+    let transfer = transfer.filter(|_| !view_only).map(Arc::new);
     let mut controls = Controls::install(
         &window,
         current.width,
         current.height,
         !view_only,
-        update_peer.is_some(),
+        MenuItems {
+            updates: update_peer.is_some(),
+            file_mode: transfer.is_some(),
+        },
         sharing.as_ref().map(|sharing| sharing.enabled.clone()),
         current.virtual_desktops.clone(),
     )?;
@@ -171,8 +191,19 @@ pub(super) fn window(
     let update_peer = update_peer.map(Arc::new);
     let mut updating = None::<std::thread::JoinHandle<io::Result<()>>>;
     let mut connection_error = None;
-    let transfer = transfer.filter(|_| !view_only).map(Arc::new);
-    let mut transferring = None::<std::thread::JoinHandle<io::Result<String>>>;
+    let mut transferring = None::<std::thread::JoinHandle<io::Result<Step>>>;
+    // 転送した量と合計 (バイト)。タイトルに進み具合を出す。
+    let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut progress_total = 0_u64;
+    // 計画を立てている間も「準備中」と出すか。接続先でのコピーは、テキストのコピーでも
+    // クリップボードを調べるため出さない。
+    let mut preparing = false;
+    // 接続先のクリップボードの変更番号。前にコピーしたファイルを受け取り直さないため。
+    let baseline = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    // タイトルにしばらく添える知らせ。
+    let mut notice = None::<(String, Instant)>;
+    let mut shown_title = title.clone();
+    let mut title_checked = Instant::now();
     let mut sample = Instant::now();
     let mut previous_bytes = traffic.bytes().1;
     let mut sample_draws = 0u64;
@@ -386,9 +417,16 @@ pub(super) fn window(
                 }
                 Some(Command::File) if updating.is_none() && transferring.is_none() => {
                     if let Some(peer) = transfer.clone() {
-                        match controls.choose_transfer(&peer) {
+                        let warning = size_warning(transfer_warn, &current);
+                        match controls.choose_transfer(&peer, warning) {
                             Ok(Some(task)) => {
-                                transferring = Some(std::thread::spawn(move || task.run(&peer)))
+                                progress.store(0, Ordering::Relaxed);
+                                progress_total = task.total_bytes();
+                                preparing = false;
+                                let counter = progress.clone();
+                                transferring = Some(std::thread::spawn(move || {
+                                    task.run(&peer, counter).map(Step::Summary)
+                                }))
                             }
                             Ok(None) => (),
                             Err(error) => controls.show_info("ruVNC File", &error.to_string()),
@@ -412,6 +450,60 @@ pub(super) fn window(
                 Some(Command::Update | Command::File) => {
                     controls.show_info("ruVNC", "処理が終わってからもう一度選択してください。")
                 }
+                Some(Command::FileMode) => {
+                    if controls.file_mode() {
+                        controls.set_file_mode(false);
+                    } else if updating.is_some() || transferring.is_some() {
+                        // サーバーはファイル転送の接続を同時に 1 本しか受けない。
+                        controls.show_info("ruVNC", "処理が終わってからもう一度選択してください。");
+                    } else if let Some(peer) = &transfer {
+                        // 対応するサーバーか確かめ、今のクリップボードを基準にする。
+                        match peer.session().and_then(|mut session| session.clipboard_files()) {
+                            Ok((sequence, _)) => {
+                                baseline.store(sequence, Ordering::Relaxed);
+                                controls.set_file_mode(true);
+                            }
+                            Err(error) => controls.show_info(
+                                "ruVNC File",
+                                &format!("ファイル転送モードを使えません。\n{error}"),
+                            ),
+                        }
+                    }
+                }
+                Some(Command::CopyFiles) => {
+                    if let Some(peer) = transfer.clone()
+                        && updating.is_none()
+                        && transferring.is_none()
+                    {
+                        progress.store(0, Ordering::Relaxed);
+                        progress_total = 0;
+                        preparing = false;
+                        let baseline = baseline.clone();
+                        transferring = Some(std::thread::spawn(move || {
+                            file_mode::plan_copy(&peer, &baseline)
+                        }));
+                    }
+                }
+                Some(Command::PasteFiles) => {
+                    let files = ruvnc::platform::windows::read_clipboard_files()
+                        .map(|(_, files)| files)
+                        .unwrap_or_default();
+                    match transfer.clone() {
+                        _ if files.is_empty() => controls.send_paste(),
+                        Some(peer) if updating.is_none() && transferring.is_none() => {
+                            progress.store(0, Ordering::Relaxed);
+                            progress_total = 0;
+                            preparing = true;
+                            transferring = Some(std::thread::spawn(move || {
+                                file_mode::plan_paste(&peer, &files)
+                            }));
+                        }
+                        _ => controls.show_info(
+                            "ruVNC File",
+                            "前の転送が終わってから、もう一度貼り付けてください。",
+                        ),
+                    }
+                }
                 None => (),
             }
             if transferring
@@ -424,10 +516,70 @@ pub(super) fn window(
                     .join()
                     .map_err(|_| io::Error::other("file transfer worker stopped"))?;
                 match result {
-                    Ok(summary) => controls.show_info("ruVNC File", &summary),
+                    Ok(Step::Planned(clip)) => {
+                        let warning = size_warning(transfer_warn, &current);
+                        match controls.confirm_clipboard(&clip.plan, clip.free, warning) {
+                            Ok(true) => {
+                                if let Some(peer) = transfer.clone() {
+                                    progress.store(0, Ordering::Relaxed);
+                                    progress_total = clip.plan.total_bytes();
+                                    let counter = progress.clone();
+                                    transferring = Some(std::thread::spawn(move || {
+                                        file_mode::run(&peer, clip, counter)
+                                    }));
+                                }
+                            }
+                            Ok(false) => (),
+                            Err(error) => controls.show_info("ruVNC File", &error.to_string()),
+                        }
+                    }
+                    Ok(Step::Nothing) => (),
+                    Ok(Step::Summary(summary)) => controls.show_info("ruVNC File", &summary),
+                    Ok(Step::Received(files)) => {
+                        match ruvnc::platform::windows::write_clipboard_files(&files) {
+                            Ok(()) => {
+                                notice = Some((
+                                    format!("[{} 件をコピーしました。手元で貼り付けられます]", files.len()),
+                                    Instant::now(),
+                                ))
+                            }
+                            Err(error) => controls.show_info(
+                                "ruVNC File",
+                                &format!("受け取ったファイルをクリップボードに入れられませんでした。\n{error}"),
+                            ),
+                        }
+                    }
+                    Ok(Step::Sent(sequence)) => {
+                        baseline.store(sequence, Ordering::Relaxed);
+                        controls.send_paste();
+                        notice = Some(("[接続先へ送りました]".to_owned(), Instant::now()));
+                    }
                     Err(error) => {
                         controls.show_info("ruVNC File", &format!("転送に失敗しました。\n{error}"))
                     }
+                }
+            }
+            if title_checked.elapsed() >= TITLE_INTERVAL {
+                title_checked = Instant::now();
+                if notice
+                    .as_ref()
+                    .is_some_and(|(_, since)| since.elapsed() >= NOTICE_TIME)
+                {
+                    notice = None;
+                }
+                let next = if transferring.is_some() && (progress_total > 0 || preparing) {
+                    format!(
+                        "{title}  {}",
+                        file_mode::progress_label(progress.load(Ordering::Relaxed), progress_total)
+                    )
+                } else if let Some((text, _)) = &notice {
+                    format!("{title}  {text}")
+                } else {
+                    title.clone()
+                };
+                if next != shown_title {
+                    window.set_title(&next);
+                    shown_title = next;
                 }
             }
             if updating.as_ref().is_some_and(|worker| worker.is_finished()) {

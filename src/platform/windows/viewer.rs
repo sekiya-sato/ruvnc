@@ -22,7 +22,7 @@ use windows::Win32::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, GetCapture, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE,
             TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE,
-            VK_LWIN, VK_RWIN, VK_SCROLL, VK_SNAPSHOT, VK_TAB,
+            VK_LWIN, VK_MENU, VK_RWIN, VK_SCROLL, VK_SNAPSHOT, VK_TAB,
         },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
@@ -47,6 +47,7 @@ const ORIGINAL_COMMAND: usize = 104;
 const CLIPBOARD_COMMAND: usize = 105;
 const REFRESH_COMMAND: usize = 106;
 const VIRTUAL_DESKTOP_COMMAND: usize = 107;
+const FILE_MODE_COMMAND: usize = 108;
 /// 仮想デスクトップの一覧から選ぶ項目の ID (先頭)。
 const DESKTOP_ITEMS: usize = 300;
 const PREVIOUS_DESKTOP: usize = 290;
@@ -64,6 +65,12 @@ pub enum Command {
     File,
     About,
     Refresh,
+    /// ファイル転送モードの切り替えを求められた。
+    FileMode,
+    /// ファイル転送モードで、接続先へ Ctrl+C (Ctrl+X) を送った。
+    CopyFiles,
+    /// ファイル転送モードで、手元のファイルを貼り付ける Ctrl+V を止めた。
+    PasteFiles,
 }
 /// 接続先へ送るキー操作 (アイコン, 説明, キー)。メニューの ID は添字 + 1。
 const COMMANDS: &[(char, &str, &[u32])] = &[
@@ -203,6 +210,11 @@ struct State {
     clipboard: Option<Arc<AtomicBool>>,
     /// 接続先の仮想デスクトップ。None は一覧を送らないサーバー (0.8.0 より前)。
     desktops: Option<Arc<VirtualDesktops>>,
+    /// ファイル転送モードのオン/オフ。None ならメニューに出さない。
+    file_mode: Option<bool>,
+    /// Ctrl+C と Ctrl+V を押したままか。キーリピートで何度も転送しないため。
+    copy_held: bool,
+    paste_held: bool,
     fonts: Option<Fonts>,
     tooltip: Option<Tooltip>,
     /// 説明を出している項目と、出す予定の項目 (メニューの ID)。
@@ -515,16 +527,25 @@ fn desktop_switch_keys(from: usize, to: usize) -> Vec<Input> {
     keys
 }
 
+/// サーバーが対応するときだけメニューに出す項目。
+pub struct MenuItems {
+    /// サーバ更新。
+    pub updates: bool,
+    /// ファイル転送モード。
+    pub file_mode: bool,
+}
+
 impl Controls {
     pub fn install(
         window: &Window,
         width: u16,
         height: u16,
         input_enabled: bool,
-        updates: bool,
+        items: MenuItems,
         clipboard: Option<Arc<AtomicBool>>,
         desktops: Option<Arc<VirtualDesktops>>,
     ) -> io::Result<Self> {
+        let MenuItems { updates, file_mode } = items;
         let hwnd = HWND(window.get_window_handle());
         let mut state = Box::new(State {
             width,
@@ -545,6 +566,9 @@ impl Controls {
             label: None,
             clipboard,
             desktops,
+            file_mode: file_mode.then_some(false),
+            copy_held: false,
+            paste_held: false,
             fonts: None,
             tooltip: Tooltip::new(hwnd),
             tip_shown: None,
@@ -559,6 +583,9 @@ impl Controls {
             items.extend([REFRESH_COMMAND, ORIGINAL_COMMAND]);
             if state.clipboard.is_some() {
                 items.push(CLIPBOARD_COMMAND);
+            }
+            if state.file_mode.is_some() {
+                items.push(FILE_MODE_COMMAND);
             }
             if updates {
                 items.push(UPDATE_COMMAND);
@@ -780,8 +807,36 @@ impl Controls {
     pub fn choose_transfer(
         &self,
         peer: &crate::transfer::FilePeer,
+        warning: super::SizeWarning,
     ) -> io::Result<Option<super::Transfer>> {
-        super::file_dialog::choose(self.hwnd, peer)
+        super::file_dialog::choose(self.hwnd, peer, warning)
+    }
+
+    /// ファイル転送モードのコピーと貼り付けを始めてよいか確かめる。
+    pub fn confirm_clipboard(
+        &self,
+        plan: &crate::transfer::Plan,
+        free: u64,
+        warning: super::SizeWarning,
+    ) -> io::Result<bool> {
+        super::file_dialog::confirm_clipboard(self.hwnd, plan, free, warning)
+    }
+
+    /// ファイル転送モードがオンか。
+    pub fn file_mode(&self) -> bool {
+        self.state.file_mode == Some(true)
+    }
+
+    pub fn set_file_mode(&mut self, on: bool) {
+        if self.state.file_mode.is_some() {
+            self.state.file_mode = Some(on);
+            let _ = unsafe { DrawMenuBar(self.hwnd) };
+        }
+    }
+
+    /// 接続先へ Ctrl+V を送る (サーバーのクリップボードにファイルを入れた後)。
+    pub fn send_paste(&mut self) {
+        self.state.send_chord(&[CONTROL, u32::from(b'v')]);
     }
 
     pub fn confirm_update(&self) -> bool {
@@ -855,6 +910,9 @@ impl Drop for Controls {
 
 impl State {
     fn key(&mut self, vk: VIRTUAL_KEY, scan: u32, extended: bool, down: bool) {
+        if self.file_mode == Some(true) && self.file_mode_key(vk, down) {
+            return;
+        }
         if is_ime_key(vk) {
             // IME キーは切り替えるだけなので、押したときに離すところまで送る。半角/全角キーは
             // 離したときの仮想キーが押したときと違うことがあり、対応付けると離し損ねる。
@@ -883,6 +941,32 @@ impl State {
                 keysym,
                 down: false,
             });
+        }
+    }
+
+    /// ファイル転送モードの Ctrl+C / Ctrl+X / Ctrl+V。キーを送らずに済ませたら true。
+    fn file_mode_key(&mut self, vk: VIRTUAL_KEY, down: bool) -> bool {
+        let control = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0
+            && unsafe { GetKeyState(i32::from(VK_MENU.0)) } >= 0;
+        match vk.0 {
+            0x43 | 0x58 => {
+                // コピーは接続先で行う。キーはそのまま送り、届いた後にクリップボードを調べる。
+                if down && control && !self.copy_held {
+                    self.command = Some(Command::CopyFiles);
+                }
+                self.copy_held = down;
+                false
+            }
+            0x56 if down && control && super::clipboard::clipboard_has_files() => {
+                // 手元のファイルを送ってから、接続先へ Ctrl+V を送る。
+                if !self.paste_held {
+                    self.command = Some(Command::PasteFiles);
+                }
+                self.paste_held = true;
+                true
+            }
+            0x56 if !down && std::mem::take(&mut self.paste_held) => true,
+            _ => false,
         }
     }
 
@@ -1008,6 +1092,7 @@ impl State {
                 None,
                 toggle(self.clipboard.as_ref()?.load(Ordering::Relaxed)),
             ),
+            FILE_MODE_COMMAND => ('\u{E8C8}', None, toggle(self.file_mode?)),
             UPDATE_COMMAND => ('\u{E777}', None, Look::Normal),
             STATUS_COMMAND => ('\u{E9D9}', None, Look::Normal),
             FILE_COMMAND => ('\u{E8B7}', None, Look::Normal),
@@ -1039,6 +1124,10 @@ impl State {
             CLIPBOARD_COMMAND => format!(
                 "クリップボード共有 {}",
                 on_off(self.clipboard.as_ref()?.load(Ordering::Relaxed))
+            ),
+            FILE_MODE_COMMAND => format!(
+                "ファイル転送モード {} (Ctrl+C / Ctrl+V でファイルを接続先とやり取り)",
+                on_off(self.file_mode?)
             ),
             UPDATE_COMMAND => "サーバ更新 (このクライアントの版をサーバーへ送る)".to_owned(),
             STATUS_COMMAND => "接続状態 (Status)".to_owned(),
@@ -1328,6 +1417,7 @@ unsafe extern "system" fn callback(
             FILE_COMMAND => Some(Command::File),
             ABOUT_COMMAND => Some(Command::About),
             REFRESH_COMMAND => Some(Command::Refresh),
+            FILE_MODE_COMMAND => Some(Command::FileMode),
             _ => None,
         } {
             state.command = Some(command);

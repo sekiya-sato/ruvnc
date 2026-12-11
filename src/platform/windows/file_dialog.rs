@@ -1,6 +1,12 @@
 use super::process::wide;
-use crate::transfer::{FilePeer, FileSession, Plan, with_separator};
-use std::{ffi::OsString, io, os::windows::ffi::OsStringExt, path::PathBuf};
+use crate::transfer::{FilePeer, FileSession, Plan, RemoteItem, with_separator};
+use std::{
+    ffi::OsString,
+    io,
+    os::windows::ffi::OsStringExt,
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicU64},
+};
 use windows::{
     Win32::{
         Foundation::{ERROR_CANCELLED, HWND},
@@ -29,17 +35,129 @@ pub struct Transfer {
 }
 
 impl Transfer {
-    /// 転送して、結果の説明を返す。
-    pub fn run(self, peer: &FilePeer) -> io::Result<String> {
-        self.plan.run(peer, self.overwrite)
+    /// 転送して、結果の説明を返す。送受信したバイト数を `progress` に足していく。
+    pub fn run(self, peer: &FilePeer, progress: Arc<AtomicU64>) -> io::Result<String> {
+        self.plan
+            .run_with_progress(peer, self.overwrite, Some(progress))
     }
+
+    /// 転送するファイルの合計 (バイト)。
+    pub fn total_bytes(&self) -> u64 {
+        self.plan.total_bytes()
+    }
+}
+
+/// 大きい転送を始める前に確かめるための目安。
+#[derive(Clone, Copy)]
+pub struct SizeWarning {
+    /// これ以上なら確かめる (バイト)。
+    pub threshold: u64,
+    /// 回線の推定速度 (kbit/s)。かかる時間の見込みに使う。
+    pub kbps: Option<f64>,
+}
+
+/// バイト数を読みやすく表す。
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// 合計の大きさと、かかる時間の見込み。
+fn size_summary(bytes: u64, kbps: Option<f64>) -> String {
+    let mut text = format!("合計  {}", format_bytes(bytes));
+    if let Some(kbps) = kbps.filter(|kbps| *kbps > 0.0) {
+        let seconds = (bytes as f64 * 8.0 / 1000.0 / kbps).ceil() as u64;
+        text += &match seconds {
+            0..60 => format!("  (約 {seconds} 秒の見込み)"),
+            60..3600 => format!("  (約 {} 分の見込み)", seconds.div_ceil(60)),
+            _ => format!(
+                "  (約 {} 時間 {} 分の見込み)",
+                seconds / 3600,
+                (seconds % 3600).div_ceil(60)
+            ),
+        };
+    }
+    text
+}
+
+fn large_warning(bytes: u64, warning: SizeWarning) -> &'static str {
+    if bytes >= warning.threshold {
+        "\n\n⚠ 大きい転送です。時間がかかり、転送中は回線が混み合います。"
+    } else {
+        ""
+    }
+}
+
+/// ファイル転送モードのコピーと貼り付けで、転送してよいか確かめる。
+/// 空き容量が足りなければ止める。小さい転送はそのまま進める。
+pub fn confirm_clipboard(
+    hwnd: HWND,
+    plan: &Plan,
+    free: u64,
+    warning: SizeWarning,
+) -> io::Result<bool> {
+    let blocked = plan.blocked.first().map(|first| {
+        format!(
+            "\n転送できないためスキップ  {} 件 (例: {first})",
+            plan.blocked.len()
+        )
+    });
+    if plan.is_empty() {
+        let content = format!(
+            "コピーできるファイルがありません。{}",
+            blocked.unwrap_or_default()
+        );
+        dialog(hwnd, "ファイル転送モード", &content, &[])?;
+        return Ok(false);
+    }
+    let total = plan.total_bytes();
+    if total > free {
+        let content = format!(
+            "{}\n空き容量  {}\n\n転送先のドライブの空きを増やしてからお試しください。",
+            size_summary(total, warning.kbps),
+            format_bytes(free)
+        );
+        dialog(hwnd, "空き容量が足りません", &content, &[])?;
+        return Ok(false);
+    }
+    if total < warning.threshold && blocked.is_none() {
+        return Ok(true);
+    }
+    let content = format!(
+        "{}  {} 件のファイル\n{}{}{}",
+        if plan.send { "送信" } else { "受信" },
+        plan.files.len(),
+        size_summary(total, warning.kbps),
+        blocked.unwrap_or_default(),
+        large_warning(total, warning)
+    );
+    Ok(dialog(
+        hwnd,
+        "転送を始めますか？",
+        &content,
+        &[(START, "転送する".into())],
+    )? == START)
 }
 
 const SEND_FILES: i32 = 100;
 const SEND_FOLDER: i32 = 101;
 const RECEIVE: i32 = 102;
 
-pub(super) fn choose(hwnd: HWND, peer: &FilePeer) -> io::Result<Option<Transfer>> {
+pub(super) fn choose(
+    hwnd: HWND,
+    peer: &FilePeer,
+    warning: SizeWarning,
+) -> io::Result<Option<Transfer>> {
     let mut session = peer.session()?;
     let (plan, confirmed) = match dialog(
         hwnd,
@@ -89,13 +207,31 @@ pub(super) fn choose(hwnd: HWND, peer: &FilePeer) -> io::Result<Option<Transfer>
             let selection = remote_selection(hwnd, &mut session)?;
             match selection.as_slice() {
                 [] => return Ok(None),
-                [(remote, false)] => {
+                [item] if !item.folder => {
                     // 1 ファイルなら名前を付けて保存する。上書きは保存ダイアログで確認する。
-                    let name = remote.rsplit('\\').next().unwrap_or_default();
+                    let name = item.path.rsplit('\\').next().unwrap_or_default();
                     let Some(local) = save_file(hwnd, name)? else {
                         return Ok(None);
                     };
-                    (Plan::receive_as(remote.clone(), local), true)
+                    let plan = Plan::receive_as(item.path.clone(), local, item.size);
+                    // 上書きの確認は済んでいるが、大きいときは確かめる。
+                    if plan.total_bytes() >= warning.threshold {
+                        let content = format!(
+                            "受信  1 件のファイル\n{}{}",
+                            size_summary(plan.total_bytes(), warning.kbps),
+                            large_warning(plan.total_bytes(), warning)
+                        );
+                        if dialog(
+                            hwnd,
+                            "転送を始めますか？",
+                            &content,
+                            &[(START, "転送する".into())],
+                        )? != START
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    (plan, true)
                 }
                 _ => {
                     let Some(directory) = pick_folder(hwnd, "受信先のフォルダー")? else {
@@ -130,7 +266,7 @@ pub(super) fn choose(hwnd: HWND, peer: &FilePeer) -> io::Result<Option<Transfer>
     let overwrite = if confirmed {
         true
     } else {
-        match confirm_overwrite(hwnd, &plan, session.extended())? {
+        match confirm_overwrite(hwnd, &plan, session.extended(), warning)? {
             Some(overwrite) => overwrite,
             None => return Ok(None),
         }
@@ -143,12 +279,19 @@ const SKIP: i32 = 301;
 const START: i32 = 302;
 
 /// 転送の内容を示し、同じ名前のファイルを上書きするか確かめる。中止なら None。
-fn confirm_overwrite(hwnd: HWND, plan: &Plan, can_replace: bool) -> io::Result<Option<bool>> {
+fn confirm_overwrite(
+    hwnd: HWND,
+    plan: &Plan,
+    can_replace: bool,
+    warning: SizeWarning,
+) -> io::Result<Option<bool>> {
     let conflicts: Vec<_> = plan.conflicts().collect();
+    let total = plan.total_bytes();
     let mut content = format!(
-        "{}  {} 件のファイル",
+        "{}  {} 件のファイル\n{}",
         if plan.send { "送信" } else { "受信" },
-        plan.files.len()
+        plan.files.len(),
+        size_summary(total, warning.kbps)
     );
     if let Some(first) = plan.blocked.first() {
         content += &format!(
@@ -156,6 +299,7 @@ fn confirm_overwrite(hwnd: HWND, plan: &Plan, can_replace: bool) -> io::Result<O
             plan.blocked.len()
         );
     }
+    content += large_warning(total, warning);
     if conflicts.is_empty() {
         return match dialog(
             hwnd,
@@ -212,7 +356,7 @@ fn remote_folder(hwnd: HWND, session: &mut FileSession<'_>) -> io::Result<Option
 }
 
 /// サーバーから受信するファイルとフォルダーを選ぶ。
-fn remote_selection(hwnd: HWND, session: &mut FileSession<'_>) -> io::Result<Vec<(String, bool)>> {
+fn remote_selection(hwnd: HWND, session: &mut FileSession<'_>) -> io::Result<Vec<RemoteItem>> {
     match browse(hwnd, session, false)? {
         Browse::Selection(selection) => Ok(selection),
         Browse::Folder(_) | Browse::Cancel => Ok(Vec::new()),
@@ -221,7 +365,7 @@ fn remote_selection(hwnd: HWND, session: &mut FileSession<'_>) -> io::Result<Vec
 
 enum Browse {
     Folder(String),
-    Selection(Vec<(String, bool)>),
+    Selection(Vec<RemoteItem>),
     Cancel,
 }
 
@@ -230,7 +374,7 @@ enum Browse {
 fn browse(hwnd: HWND, session: &mut FileSession<'_>, pick_folder: bool) -> io::Result<Browse> {
     let mut trail = vec![String::new()];
     // 選んだもの (パス, フォルダーか)。フォルダーを移っても残る。
-    let mut selected: Vec<(String, bool)> = Vec::new();
+    let mut selected: Vec<RemoteItem> = Vec::new();
     loop {
         let current = trail.last().unwrap().clone();
         let entries = match session.list(&current) {
@@ -258,7 +402,7 @@ fn browse(hwnd: HWND, session: &mut FileSession<'_>, pick_folder: bool) -> io::R
         let mut page = 0;
         let last = entries.len().saturating_sub(1) / PAGE;
         loop {
-            let is_selected = |path: &str| selected.iter().any(|(item, _)| item == path);
+            let is_selected = |path: &str| selected.iter().any(|item| item.path == path);
             let mut buttons = Vec::new();
             if pick_folder && !current.is_empty() {
                 buttons.push((USE_FOLDER, "このフォルダーを使う".into()));
@@ -334,7 +478,7 @@ fn browse(hwnd: HWND, session: &mut FileSession<'_>, pick_folder: bool) -> io::R
             )? {
                 USE_FOLDER => return Ok(Browse::Folder(current)),
                 RECEIVE_SELECTED => return Ok(Browse::Selection(without_nested(selected))),
-                TOGGLE_FOLDER => toggle(&mut selected, current.clone(), true),
+                TOGGLE_FOLDER => toggle(&mut selected, current.clone(), true, 0),
                 PARENT => {
                     trail.pop();
                     break;
@@ -350,7 +494,7 @@ fn browse(hwnd: HWND, session: &mut FileSession<'_>, pick_folder: bool) -> io::R
                         trail.push(path);
                         break;
                     }
-                    toggle(&mut selected, path, false);
+                    toggle(&mut selected, path, false, entry.size);
                 }
                 _ => return Ok(Browse::Cancel),
             }
@@ -358,27 +502,27 @@ fn browse(hwnd: HWND, session: &mut FileSession<'_>, pick_folder: bool) -> io::R
     }
 }
 
-fn toggle(selected: &mut Vec<(String, bool)>, path: String, folder: bool) {
-    if let Some(index) = selected.iter().position(|(item, _)| *item == path) {
+fn toggle(selected: &mut Vec<RemoteItem>, path: String, folder: bool, size: u64) {
+    if let Some(index) = selected.iter().position(|item| item.path == path) {
         selected.remove(index);
     } else {
-        selected.push((path, folder));
+        selected.push(RemoteItem { path, folder, size });
     }
 }
 
 /// 選んだフォルダーの中にあるものは、フォルダーごと受け取るので除く。
-fn without_nested(selected: Vec<(String, bool)>) -> Vec<(String, bool)> {
+fn without_nested(selected: Vec<RemoteItem>) -> Vec<RemoteItem> {
     let folders: Vec<String> = selected
         .iter()
-        .filter(|(_, folder)| *folder)
-        .map(|(path, _)| with_separator(path))
+        .filter(|item| item.folder)
+        .map(|item| with_separator(&item.path))
         .collect();
     selected
         .into_iter()
-        .filter(|(path, _)| {
+        .filter(|item| {
             !folders
                 .iter()
-                .any(|folder| path.starts_with(folder.as_str()))
+                .any(|folder| item.path.starts_with(folder.as_str()))
         })
         .collect()
 }
