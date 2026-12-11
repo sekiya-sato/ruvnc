@@ -373,8 +373,11 @@ pub(super) fn window(
                     let quality = current
                         .quality
                         .map_or_else(|| "可逆".to_owned(), |quality| quality.to_string());
+                    let paced = current
+                        .paced_rate
+                        .map_or_else(|| "制限なし".to_owned(), |rate| format!("{rate:.1} 回/s"));
                     let status = format!(
-                        "サーバー  {host}\nポート  {port}\n接続状態  接続中\n解像度  {} × {}\nエンコード  {}\nJPEG 画質  {quality}\n受信速度  {speed:.1} kbit/s\n回線の推定  {link}\n受信  {updates:.1} 更新/s\n表示  {fps:.1} FPS\n\nRFB 送信  {sent} B\nRFB 受信  {received} B\n\n{versions}",
+                        "サーバー  {host}\nポート  {port}\n接続状態  接続中\n解像度  {} × {}\nエンコード  {}\nJPEG 画質  {quality}\n受信速度  {speed:.1} kbit/s\n回線の推定  {link}\n更新の上限  {paced}\n受信  {updates:.1} 更新/s\n表示  {fps:.1} FPS\n\nRFB 送信  {sent} B\nRFB 受信  {received} B\n\n{versions}",
                         current.width, current.height, current.encoding
                     );
                     controls.show_info("ruVNC Status", &status);
@@ -442,7 +445,7 @@ pub(super) fn window(
             if stats && start.elapsed().as_secs_f64() >= 2.0 {
                 let elapsed = start.elapsed().as_secs_f64();
                 ruvnc::log_info!(
-                    "RFB {}; {:.1} updates/s, {:.1} draws/s, {:.0} kbit/s, link {}, JPEG {}; Raw/CopyRect/ZRLE/Tight/Cursor/Size totals: {:?}",
+                    "RFB {}; {:.1} updates/s, {:.1} draws/s, {:.0} kbit/s, link {}, pace {}, JPEG {}; Raw/CopyRect/ZRLE/Tight/Cursor/Size totals: {:?}",
                     current.encoding,
                     (current.sequence - last_sequence) as f64 / elapsed,
                     presented as f64 / elapsed,
@@ -450,6 +453,9 @@ pub(super) fn window(
                     current
                         .link_kbps
                         .map_or_else(|| "-".to_owned(), |kbps| format!("{kbps:.0} kbit/s")),
+                    current
+                        .paced_rate
+                        .map_or_else(|| "-".to_owned(), |rate| format!("{rate:.1}/s")),
                     current
                         .quality
                         .map_or_else(|| "lossless".to_owned(), |quality| quality.to_string()),

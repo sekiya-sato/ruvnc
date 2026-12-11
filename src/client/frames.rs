@@ -28,6 +28,8 @@ pub(super) struct Frame {
     #[cfg(windows)]
     pub(super) link_kbps: Option<f64>,
     #[cfg(windows)]
+    pub(super) paced_rate: Option<f64>,
+    #[cfg(windows)]
     pub(super) quality: Option<u8>,
 }
 
@@ -50,6 +52,8 @@ impl Frame {
             encoding: client.image_encoding(),
             #[cfg(windows)]
             link_kbps: client.link_kbps(),
+            #[cfg(windows)]
+            paced_rate: client.paced_rate(),
             #[cfg(windows)]
             quality: client.quality(),
         }

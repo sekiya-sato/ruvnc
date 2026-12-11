@@ -74,8 +74,16 @@ const PACE_BELOW_KBPS: f64 = 50_000.0;
 const MEASURE_MIN_BYTES: u64 = 32 * 1024;
 /// The adaptive JPEG quality changes at most this often.
 const QUALITY_HOLD: Duration = Duration::from_secs(10);
-/// A wrong estimate must not freeze the screen for long.
-const MAX_SPACING: Duration = Duration::from_secs(1);
+/// Request intervals the pacer chooses from: 60, 30, 25, 20, 15, 12, 10, 8, 6, 5, 4, 3, 2.5,
+/// 2, 1.5 and 1 updates/s. A steady rate looks smoother than one that follows each frame's
+/// size.
+const PACE_STEPS_MS: [u64; 16] = [
+    16, 33, 40, 50, 66, 83, 100, 125, 166, 200, 250, 333, 400, 500, 666, 1000,
+];
+/// A faster rate is taken only when the average frame fits in this share of its interval.
+const PACE_HEADROOM: f64 = 0.9;
+/// A faster rate must fit this long before it is taken; slower rates apply at once.
+const PACE_RAISE_AFTER: Duration = Duration::from_secs(1);
 
 /// Link speed estimated from the time spent waiting for update data, smoothed like the
 /// UltraVNC viewer (ClientConnection, avg_kbitsPerSecond).
@@ -102,11 +110,64 @@ impl LinkSpeed {
         });
         self.samples += 1;
     }
+}
 
-    /// Time the link needs for `bytes` at the screen's share, when pacing applies.
-    fn spacing(&self, bytes: u64) -> Option<Duration> {
-        let kbps = self.kbps.filter(|&kbps| kbps < PACE_BELOW_KBPS)?;
-        Some(Duration::from_secs_f64(bytes as f64 * 0.008 / (kbps * LINK_SHARE)).min(MAX_SPACING))
+/// Chooses a steady update rate that the measured link can carry. Updates in between are
+/// skipped: the server always answers with the screen as it is when the request arrives.
+#[derive(Default)]
+struct FramePacer {
+    /// Average update size in bytes.
+    frame_bytes: Option<f64>,
+    /// Index into PACE_STEPS_MS; None while the link is fast or not measured yet.
+    step: Option<usize>,
+    /// Since when a faster step has fitted.
+    faster_since: Option<Instant>,
+}
+
+impl FramePacer {
+    /// Records an update and returns the interval between requests, if pacing applies.
+    fn record(&mut self, bytes: u64, kbps: Option<f64>, now: Instant) -> Option<Duration> {
+        let bytes = bytes as f64;
+        // Sizes rise quickly, so a scene change slows down at once, and fall slowly.
+        self.frame_bytes = Some(match self.frame_bytes {
+            None => bytes,
+            Some(average) if bytes > average => (average + bytes) / 2.0,
+            Some(average) => (average * 3.0 + bytes) / 4.0,
+        });
+        let Some(kbps) = kbps.filter(|&kbps| kbps < PACE_BELOW_KBPS) else {
+            (self.step, self.faster_since) = (None, None);
+            return None;
+        };
+        let ideal_ms = self.frame_bytes.unwrap_or(bytes) * 8.0 / (kbps * LINK_SHARE);
+        let fit = |ms: f64| {
+            PACE_STEPS_MS
+                .iter()
+                .position(|&step| step as f64 >= ms)
+                .unwrap_or(PACE_STEPS_MS.len() - 1)
+        };
+        let slower = fit(ideal_ms);
+        let faster = fit(ideal_ms / PACE_HEADROOM);
+        match self.step {
+            Some(current) if slower > current => {
+                self.step = Some(slower);
+                self.faster_since = None;
+            }
+            Some(current) if faster < current => {
+                let since = *self.faster_since.get_or_insert(now);
+                if now.duration_since(since) >= PACE_RAISE_AFTER {
+                    self.step = Some(faster);
+                    self.faster_since = None;
+                }
+            }
+            Some(_) => self.faster_since = None,
+            None => self.step = Some(slower),
+        }
+        self.interval()
+    }
+
+    fn interval(&self) -> Option<Duration> {
+        self.step
+            .map(|step| Duration::from_millis(PACE_STEPS_MS[step]))
     }
 }
 
@@ -146,6 +207,10 @@ pub struct Client {
     min_quality: u8,
     quality_changed: Option<Instant>,
     link: LinkSpeed,
+    pacer: FramePacer,
+    /// When the last incremental request went out; paced requests follow it at a steady
+    /// interval.
+    requested_at: Option<Instant>,
     /// The next request waits until then, so screen updates leave part of the link free.
     not_before: Option<Instant>,
     clipboard: Arc<Mutex<ClipboardState>>,
@@ -325,6 +390,8 @@ impl Client {
             min_quality: options.min_quality,
             quality_changed: None,
             link: LinkSpeed::default(),
+            pacer: FramePacer::default(),
+            requested_at: None,
             not_before: None,
             clipboard: Arc::new(Mutex::new(ClipboardState {
                 peer: Peer::new(clipboard::CLIENT_CUT_TEXT),
@@ -378,6 +445,12 @@ impl Client {
     /// Estimated link speed in kbit/s, once a large enough update has arrived.
     pub fn link_kbps(&self) -> Option<f64> {
         self.link.kbps
+    }
+    /// Updates per second the client paces requests to, while the link is slow.
+    pub fn paced_rate(&self) -> Option<f64> {
+        self.pacer
+            .interval()
+            .map(|interval| 1.0 / interval.as_secs_f64())
     }
     /// JPEG quality level currently requested (None for lossless).
     pub fn quality(&self) -> Option<u8> {
@@ -475,6 +548,9 @@ impl Client {
         request[1] = u8::from(incremental);
         request[2..].copy_from_slice(&rect.encode());
         self.input.write(&request)?;
+        if incremental {
+            self.requested_at = Some(Instant::now());
+        }
         self.requests = if incremental {
             (self.requests + 1).min(self.request_limit())
         } else {
@@ -530,7 +606,7 @@ impl Client {
                     let bytes = self.stream.get_ref().traffic.bytes().1
                         - self.stream.buffer().len() as u64
                         - before;
-                    self.pace(started, bytes, waited)?;
+                    self.pace(bytes, waited)?;
                     if resized || (!incremental && !received_pixels) {
                         incremental = false;
                         self.request(false)?;
@@ -563,9 +639,22 @@ impl Client {
 
     /// Measures the link from the update just read, spaces the next request so that the
     /// screen leaves room for audio, and adapts the JPEG quality to the link.
-    fn pace(&mut self, started: Instant, bytes: u64, waited: Duration) -> io::Result<()> {
+    fn pace(&mut self, bytes: u64, waited: Duration) -> io::Result<()> {
         self.link.record(bytes, waited);
-        self.not_before = self.link.spacing(bytes).map(|spacing| started + spacing);
+        let previous = self.pacer.step;
+        let interval = self.pacer.record(bytes, self.link.kbps, Instant::now());
+        // Requests keep a steady rhythm from the last one, instead of waiting after each
+        // update for as long as that update took: large and small frames then alternate
+        // evenly rather than in bursts and pauses.
+        self.not_before = interval.zip(self.requested_at).map(|(gap, at)| at + gap);
+        if self.pacer.step != previous
+            && let (Some(rate), Some(kbps)) = (self.paced_rate(), self.link.kbps)
+        {
+            crate::log_info!(
+                "Screen: link about {kbps:.0} kbit/s, update about {:.0} KB; pacing at {rate:.1} updates/s",
+                self.pacer.frame_bytes.unwrap_or_default() / 1024.0
+            );
+        }
         let Some(kbps) = self.link.kbps.filter(|_| self.adaptive_quality) else {
             return Ok(());
         };
@@ -858,16 +947,47 @@ mod pacing_tests {
     }
 
     #[test]
-    fn slow_links_space_requests_and_fast_links_do_not() {
-        let mut link = LinkSpeed::default();
-        assert_eq!(link.spacing(100_000), None);
-        link.record(750_000, Duration::from_secs(1)); // 6,000 kbit/s
-        // 100 KB at 75% of 6 Mbit/s takes 177.8 ms.
-        let spacing = link.spacing(100_000).unwrap().as_secs_f64();
-        assert!((spacing - 0.17778).abs() < 0.0001, "{spacing}");
-        let mut lan = LinkSpeed::default();
-        lan.record(10_000_000, Duration::from_millis(100));
-        assert_eq!(lan.spacing(1_000_000), None);
+    fn slow_links_get_a_steady_rate_and_fast_links_none() {
+        let now = Instant::now();
+        let mut pacer = FramePacer::default();
+        assert_eq!(pacer.record(100_000, None, now), None);
+        assert_eq!(pacer.record(100_000, Some(100_000.0), now), None);
+        // 100 KB at 75% of 6 Mbit/s takes 177.8 ms: 5 updates/s.
+        let mut pacer = FramePacer::default();
+        let interval = pacer.record(100_000, Some(6000.0), now);
+        assert_eq!(interval, Some(Duration::from_millis(200)));
+        // Tiny updates on a slow link still stop at 60 updates/s.
+        let mut pacer = FramePacer::default();
+        assert_eq!(
+            pacer.record(100, Some(6000.0), now),
+            Some(Duration::from_millis(16))
+        );
+        // Links too slow even for 1 update/s still get one.
+        let mut pacer = FramePacer::default();
+        assert_eq!(
+            pacer.record(1_000_000, Some(500.0), now),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn the_rate_drops_at_once_and_rises_only_after_it_fits_for_a_while() {
+        let now = Instant::now();
+        let mut pacer = FramePacer::default();
+        assert_eq!(
+            pacer.record(40_000, Some(6000.0), now),
+            Some(Duration::from_millis(83))
+        );
+        // A scene change: the average jumps to 120 KB and the rate drops right away.
+        let slow = pacer.record(200_000, Some(6000.0), now);
+        assert_eq!(slow, Some(Duration::from_millis(250)));
+        // Small frames again: the rate stays until the faster one has fitted for a second.
+        for _ in 0..10 {
+            assert_eq!(pacer.record(10_000, Some(6000.0), now), slow);
+        }
+        let later = now + PACE_RAISE_AFTER;
+        let fast = pacer.record(10_000, Some(6000.0), later).unwrap();
+        assert!(fast < Duration::from_millis(100), "{fast:?}");
     }
 
     #[test]
