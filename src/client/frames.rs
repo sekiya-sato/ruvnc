@@ -20,6 +20,8 @@ pub(super) struct Frame {
     #[cfg(windows)]
     pub(super) video: Option<GpuFrame>,
     pub(super) sequence: u64,
+    #[cfg(windows)]
+    pub(super) virtual_desktops: Option<Arc<ruvnc::rfb::VirtualDesktops>>,
     pub(super) encodings: [u64; 6],
     #[cfg(windows)]
     pub(super) encoding: &'static str,
@@ -41,6 +43,8 @@ impl Frame {
             #[cfg(windows)]
             video: None,
             sequence,
+            #[cfg(windows)]
+            virtual_desktops: client.virtual_desktops(),
             encodings: client.encoding_counts(),
             #[cfg(windows)]
             encoding: client.image_encoding(),

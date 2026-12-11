@@ -111,6 +111,7 @@ pub struct SecureCapture {
     desktop: String,
     /// 画面を取り込めない間に入力を送る。消灯中の画面を操作で起こすために使う。
     fallback: Option<Injector>,
+    desktops: super::DesktopList,
 }
 
 impl SecureCapture {
@@ -144,6 +145,7 @@ impl SecureCapture {
             next_open: Instant::now(),
             desktop,
             fallback: None,
+            desktops: super::DesktopList::default(),
         })
     }
 
@@ -279,6 +281,10 @@ impl Desktop for SecureCapture {
             local: super::clipboard_hub()?,
             writable: !self.view_only,
         })
+    }
+
+    fn virtual_desktops(&mut self) -> Option<crate::rfb::VirtualDesktops> {
+        (!self.view_only).then(|| self.desktops.read()).flatten()
     }
 
     fn input(&mut self, event: Input) -> io::Result<()> {

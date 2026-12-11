@@ -16,6 +16,8 @@ ruVNC は、サーバーとクライアントの両方を全面的に Rust で�
 - **Wake-on-LAN** — スリープ中や電源オフの接続先を起こしてから接続します。SSH のポート転送で別の LAN にある PC も、ゲートウェイでコマンドを実行して起こせます。 [Wake-on-LAN の設定](docs/readme_detail.md#wake-on-lan-で起こしてから接続する-wake_macwake_command)
 - **認証の強化** — 相互 TLS でサーバーとクライアントの証明書を検証し、暗号化した接続内で VNC パスワードも確認します。 [TLS 証明書の発行と設定](docs/TLS証明書の発行と設定.md)
 
+Windows クライアントのメニューはアイコンで並び、マウスを乗せると説明が出ます。接続先の**仮想デスクトップ**も一覧から選んで切り替えられます。 [メニューと仮想デスクトップ](docs/readme_detail.md#メニュー)
+
 既存の UltraVNC サーバーやビューアーとは、VNC パスワードを使う互換モードで双方向に接続できます。 [UltraVNC 互換モード](docs/readme_detail.md#ultravnc-互換モード)
 
 ## 動作環境

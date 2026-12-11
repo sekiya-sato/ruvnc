@@ -913,3 +913,57 @@ fn full_update_request_resyncs_the_desktop() {
     client.socket().shutdown(std::net::Shutdown::Both).unwrap();
     worker.join().unwrap();
 }
+
+/// 一覧を返すデスクトップなら、最初の画面更新より前に一覧が届く。返さないデスクトップ
+/// (古いサーバーと同じ) なら何も届かない。
+#[test]
+fn virtual_desktop_list_arrives_before_the_first_update() {
+    struct Screen(Option<VirtualDesktops>);
+
+    impl Desktop for Screen {
+        fn size(&self) -> (u16, u16) {
+            (1, 1)
+        }
+        fn name(&self) -> &str {
+            "Desktop list test"
+        }
+        fn pixels(&self) -> &[u32] {
+            &[0]
+        }
+        fn refresh(&mut self) -> io::Result<bool> {
+            Ok(false)
+        }
+        fn virtual_desktops(&mut self) -> Option<VirtualDesktops> {
+            self.0.clone()
+        }
+    }
+
+    let list = VirtualDesktops {
+        names: vec!["デスクトップ 1".into(), "作業".into()],
+        current: Some(1),
+    };
+    // 複数接続の共有デスクトップも元のデスクトップの一覧を返す。
+    let source = list.clone();
+    let shared = SharedDesktop::new(move || Ok(Box::new(Screen(Some(source.clone())))));
+    assert_eq!(
+        shared.connect().unwrap().virtual_desktops(),
+        Some(list.clone())
+    );
+    for expected in [Some(list), None] {
+        let (server, client) = local_pair();
+        let served = expected.clone();
+        let worker = thread::spawn(move || {
+            let _ = serve(
+                server,
+                &Password::new(b"testvnc").unwrap(),
+                || Ok(Box::new(Screen(served))),
+                || {},
+            );
+        });
+        let mut client = Client::new(client, &Password::new(b"testvnc").unwrap()).unwrap();
+        client.update(false).unwrap();
+        assert_eq!(client.virtual_desktops().as_deref(), expected.as_ref());
+        client.socket().shutdown(std::net::Shutdown::Both).unwrap();
+        worker.join().unwrap();
+    }
+}

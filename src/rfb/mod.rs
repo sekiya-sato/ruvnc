@@ -2,6 +2,7 @@ mod auth;
 mod client;
 mod clipboard;
 mod codec;
+mod desktops;
 mod pixel;
 mod server;
 mod shared;
@@ -12,6 +13,7 @@ pub use client::{
     Client, ClientOptions, ClipboardLink, CursorShape, Encoding, MAX_CURSOR_SIDE, Traffic,
 };
 pub use clipboard::{ClipboardAccess, LocalClipboard, MAX_CLIPBOARD};
+pub use desktops::{MAX_DESKTOPS, VirtualDesktops};
 pub(crate) use server::serve_initialized;
 pub use server::{Damage, Desktop, MoveRect, serve, serve_test_screen, test_desktop};
 

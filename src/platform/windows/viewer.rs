@@ -16,12 +16,13 @@ use windows::Win32::{
     },
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
-        Controls::{SetScrollInfo, ShowScrollBar},
+        Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODT_MENU, SetScrollInfo, ShowScrollBar},
         HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
         Input::Ime::{HIMC, ImmAssociateContext},
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, GetCapture, GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY,
-            VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RWIN, VK_SCROLL, VK_SNAPSHOT, VK_TAB,
+            GetAsyncKeyState, GetCapture, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE,
+            TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE,
+            VK_LWIN, VK_RWIN, VK_SCROLL, VK_SNAPSHOT, VK_TAB,
         },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
@@ -29,11 +30,12 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::rfb::{Input, InputSender};
+use crate::rfb::{Input, InputSender, VirtualDesktops};
 
 use super::input::{
     ALT, CONTROL, DELETE, ESCAPE, INJECTION_MARKER, TAB, WIN, is_ime_key, viewer_keysym,
 };
+use super::menu_bar::{self, Fonts, Look, Tooltip};
 
 const SUBCLASS_ID: usize = 1;
 const HOOKED_KEY: u32 = WM_APP + 1;
@@ -44,6 +46,17 @@ const ABOUT_COMMAND: usize = 103;
 const ORIGINAL_COMMAND: usize = 104;
 const CLIPBOARD_COMMAND: usize = 105;
 const REFRESH_COMMAND: usize = 106;
+const VIRTUAL_DESKTOP_COMMAND: usize = 107;
+/// 仮想デスクトップの一覧から選ぶ項目の ID (先頭)。
+const DESKTOP_ITEMS: usize = 300;
+const PREVIOUS_DESKTOP: usize = 290;
+const NEXT_DESKTOP: usize = 291;
+const TASK_VIEW: usize = 292;
+/// マウスを乗せてから説明を出すまでのタイマー。
+const TIP_TIMER: usize = 0x5256;
+const TIP_DELAY_MS: u32 = 400;
+const LEFT: u32 = 0xff51;
+const RIGHT: u32 = 0xff53;
 
 pub enum Command {
     Update,
@@ -52,12 +65,25 @@ pub enum Command {
     About,
     Refresh,
 }
-const COMMANDS: &[(PCWSTR, &[u32])] = &[
-    (w!("Ct+Al+Del"), &[CONTROL, ALT, DELETE]),
-    (w!("Win"), &[WIN]),
-    (w!("Alt+Tab"), &[ALT, TAB]),
-    (w!("Win+D"), &[WIN, b'd' as u32]),
-    (w!("Ctrl+Esc"), &[CONTROL, ESCAPE]),
+/// 接続先へ送るキー操作 (アイコン, 説明, キー)。メニューの ID は添字 + 1。
+const COMMANDS: &[(char, &str, &[u32])] = &[
+    ('\u{E72E}', "Ctrl+Alt+Del を送る", &[CONTROL, ALT, DELETE]),
+    ('\u{E8A9}', "Win キーを送る (スタート メニュー)", &[WIN]),
+    (
+        '\u{E8AB}',
+        "Alt+Tab を送る (ウィンドウの切り替え)",
+        &[ALT, TAB],
+    ),
+    (
+        '\u{E7F4}',
+        "Win+D を送る (デスクトップの表示)",
+        &[WIN, b'd' as u32],
+    ),
+    (
+        '\u{E700}',
+        "Ctrl+Esc を送る (スタート メニュー)",
+        &[CONTROL, ESCAPE],
+    ),
 ];
 
 /// 低レベルキーボードフックの状態。フックは専用スレッドで動くため Mutex で共有する。
@@ -175,6 +201,13 @@ struct State {
     label: Option<(bool, u32)>,
     /// クリップボード共有のオン/オフ。None ならメニューに出さない。
     clipboard: Option<Arc<AtomicBool>>,
+    /// 接続先の仮想デスクトップ。None は一覧を送らないサーバー (0.8.0 より前)。
+    desktops: Option<Arc<VirtualDesktops>>,
+    fonts: Option<Fonts>,
+    tooltip: Option<Tooltip>,
+    /// 説明を出している項目と、出す予定の項目 (メニューの ID)。
+    tip_shown: Option<usize>,
+    tip_pending: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -456,12 +489,30 @@ pub fn sync_framebuffer_viewport(window: &Window) {
     };
 }
 
-/// メニューバーの項目にはチェック印が出ないため、状態を文字で示す。
-fn clipboard_label(enabled: bool) -> Vec<u16> {
-    format!("クリップボード共有{}", if enabled { "On" } else { "Off" })
-        .encode_utf16()
-        .chain(Some(0))
-        .collect()
+/// メニューバーの項目を描画用に登録する。項目のデータにメニューの ID を入れる。
+fn owner_drawn(id: usize) -> PCWSTR {
+    PCWSTR(std::ptr::without_provenance(id))
+}
+
+/// 仮想デスクトップの項目を出すか。一覧を送らない古いサーバーでも、キー操作で切り替えられる
+/// よう出しておく。一覧が分かれば、デスクトップが 2 つ以上のときだけ出す。
+fn shows_desktops(input_enabled: bool, desktops: Option<&VirtualDesktops>) -> bool {
+    input_enabled && desktops.is_none_or(|list| list.names.len() >= 2)
+}
+
+/// `from` 番目から `to` 番目の仮想デスクトップへ移るキー操作 (Ctrl+Win+←/→ を繰り返す)。
+fn desktop_switch_keys(from: usize, to: usize) -> Vec<Input> {
+    if from == to {
+        return Vec::new();
+    }
+    let arrow = if to > from { RIGHT } else { LEFT };
+    let key = |keysym, down| Input::Key { keysym, down };
+    let mut keys = vec![key(CONTROL, true), key(WIN, true)];
+    for _ in 0..from.abs_diff(to) {
+        keys.extend([key(arrow, true), key(arrow, false)]);
+    }
+    keys.extend([key(WIN, false), key(CONTROL, false)]);
+    keys
 }
 
 impl Controls {
@@ -472,6 +523,7 @@ impl Controls {
         input_enabled: bool,
         updates: bool,
         clipboard: Option<Arc<AtomicBool>>,
+        desktops: Option<Arc<VirtualDesktops>>,
     ) -> io::Result<Self> {
         let hwnd = HWND(window.get_window_handle());
         let mut state = Box::new(State {
@@ -492,29 +544,28 @@ impl Controls {
             command: None,
             label: None,
             clipboard,
+            desktops,
+            fonts: None,
+            tooltip: Tooltip::new(hwnd),
+            tip_shown: None,
+            tip_pending: None,
         });
         let menu = unsafe { CreateMenu() }.map_err(io::Error::other)?;
         let setup = (|| -> windows::core::Result<()> {
-            for (index, (label, _)) in COMMANDS.iter().enumerate().filter(|_| input_enabled) {
-                unsafe {
-                    AppendMenuW(menu, MF_STRING, index + 1, *label)?;
-                }
+            let mut items: Vec<usize> = (1..=COMMANDS.len()).filter(|_| input_enabled).collect();
+            if shows_desktops(input_enabled, state.desktops.as_deref()) {
+                items.push(VIRTUAL_DESKTOP_COMMAND);
             }
-            unsafe {
-                AppendMenuW(menu, MF_STRING, REFRESH_COMMAND, w!("再表示"))?;
-                // メニューバーの項目にはチェック印が出ないため、状態を文字で示す。
-                AppendMenuW(menu, MF_STRING, ORIGINAL_COMMAND, w!("原寸表示Off"))?;
-                if let Some(sharing) = &state.clipboard {
-                    let label = clipboard_label(sharing.load(Ordering::Relaxed));
-                    AppendMenuW(menu, MF_STRING, CLIPBOARD_COMMAND, PCWSTR(label.as_ptr()))?;
-                }
-                if updates {
-                    AppendMenuW(menu, MF_STRING, UPDATE_COMMAND, w!("サーバ更新"))?;
-                }
-                AppendMenuW(menu, MF_STRING, STATUS_COMMAND, w!("Status"))?;
-                AppendMenuW(menu, MF_STRING, FILE_COMMAND, w!("File"))?;
-                AppendMenuW(menu, MF_STRING, ABOUT_COMMAND, w!("About"))?;
-                SetMenu(hwnd, Some(menu))?;
+            items.extend([REFRESH_COMMAND, ORIGINAL_COMMAND]);
+            if state.clipboard.is_some() {
+                items.push(CLIPBOARD_COMMAND);
+            }
+            if updates {
+                items.push(UPDATE_COMMAND);
+            }
+            items.extend([STATUS_COMMAND, FILE_COMMAND, ABOUT_COMMAND]);
+            for id in items {
+                unsafe { AppendMenuW(menu, MF_OWNERDRAW, id, owner_drawn(id))? };
             }
             Ok(())
         })();
@@ -532,11 +583,16 @@ impl Controls {
         }
         .as_bool()
         {
-            let _ = unsafe { SetMenu(hwnd, None) };
             let _ = unsafe { DestroyMenu(menu) };
             return Err(io::Error::other(
                 "could not attach the viewer input handler",
             ));
+        }
+        // 項目の幅は SetMenu のときに WM_MEASUREITEM で測られるので、受け取るサブクラスの後で付ける。
+        if let Err(error) = unsafe { SetMenu(hwnd, Some(menu)) } {
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(callback), SUBCLASS_ID) };
+            let _ = unsafe { DestroyMenu(menu) };
+            return Err(io::Error::other(error));
         }
         *hook_state() = Some(HookState {
             hwnd: hwnd.0 as isize,
@@ -574,6 +630,40 @@ impl Controls {
             ime,
             state,
         })
+    }
+
+    /// サーバーから届いた仮想デスクトップの一覧を反映し、項目を出し入れする。
+    pub fn set_virtual_desktops(&mut self, desktops: Option<Arc<VirtualDesktops>>) {
+        let same = match (&self.state.desktops, &desktops) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new) || old == new,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        let shown = shows_desktops(self.state.input_enabled, self.state.desktops.as_deref());
+        self.state.desktops = desktops;
+        let show = shows_desktops(self.state.input_enabled, self.state.desktops.as_deref());
+        if shown == show {
+            return;
+        }
+        self.state.hide_tip(self.hwnd);
+        unsafe {
+            if show {
+                // キー操作の項目の後ろに入れる。
+                let _ = InsertMenuW(
+                    self.menu,
+                    COMMANDS.len() as u32,
+                    MF_BYPOSITION | MF_OWNERDRAW,
+                    VIRTUAL_DESKTOP_COMMAND,
+                    owner_drawn(VIRTUAL_DESKTOP_COMMAND),
+                );
+            } else {
+                let _ = DeleteMenu(self.menu, VIRTUAL_DESKTOP_COMMAND as u32, MF_BYCOMMAND);
+            }
+            let _ = DrawMenuBar(self.hwnd);
+        }
     }
 
     pub fn take_command(&mut self) -> Option<Command> {
@@ -898,22 +988,187 @@ impl State {
             return;
         }
         self.label = Some(label);
-        let text: Vec<u16> = format!(
-            "原寸表示{}  {percent}%",
-            if self.original { "On" } else { "Off" }
-        )
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-        unsafe {
-            let _ = ModifyMenuW(
-                GetMenu(hwnd),
-                ORIGINAL_COMMAND as u32,
-                MF_BYCOMMAND | MF_STRING,
-                ORIGINAL_COMMAND,
-                PCWSTR(text.as_ptr()),
-            );
-            let _ = DrawMenuBar(hwnd);
+        let _ = unsafe { DrawMenuBar(hwnd) };
+    }
+
+    /// メニューバーの項目のアイコン、添える文字、見た目。
+    fn item_look(&self, id: usize) -> Option<(char, Option<String>, Look)> {
+        let toggle = |on: bool| if on { Look::On } else { Look::Off };
+        Some(match id {
+            1..=5 => (COMMANDS[id - 1].0, None, Look::Normal),
+            VIRTUAL_DESKTOP_COMMAND => ('\u{E7C4}', None, Look::Normal),
+            REFRESH_COMMAND => ('\u{E72C}', None, Look::Normal),
+            ORIGINAL_COMMAND => (
+                '\u{E8A3}',
+                self.label.map(|(_, percent)| format!("{percent}%")),
+                toggle(self.original),
+            ),
+            CLIPBOARD_COMMAND => (
+                '\u{E77F}',
+                None,
+                toggle(self.clipboard.as_ref()?.load(Ordering::Relaxed)),
+            ),
+            UPDATE_COMMAND => ('\u{E777}', None, Look::Normal),
+            STATUS_COMMAND => ('\u{E9D9}', None, Look::Normal),
+            FILE_COMMAND => ('\u{E8B7}', None, Look::Normal),
+            ABOUT_COMMAND => ('\u{E946}', None, Look::Normal),
+            _ => return None,
+        })
+    }
+
+    /// マウスを乗せた項目の説明。
+    fn tip_text(&self, id: usize) -> Option<String> {
+        let on_off = |on: bool| if on { "On" } else { "Off" };
+        Some(match id {
+            1..=5 => COMMANDS[id - 1].1.to_owned(),
+            VIRTUAL_DESKTOP_COMMAND => match self.desktops.as_deref() {
+                Some(list) => match list.current.and_then(|index| list.names.get(index)) {
+                    Some(name) => format!("仮想デスクトップの切り替え (現在: {name})"),
+                    None => "仮想デスクトップの切り替え".to_owned(),
+                },
+                None => "仮想デスクトップの切り替え (Ctrl+Win+←/→)".to_owned(),
+            },
+            REFRESH_COMMAND => "再表示 (画面全体を取り直す)".to_owned(),
+            ORIGINAL_COMMAND => format!(
+                "原寸表示 {}{}",
+                on_off(self.original),
+                self.label
+                    .map(|(_, percent)| format!(" (表示倍率 {percent}%)"))
+                    .unwrap_or_default()
+            ),
+            CLIPBOARD_COMMAND => format!(
+                "クリップボード共有 {}",
+                on_off(self.clipboard.as_ref()?.load(Ordering::Relaxed))
+            ),
+            UPDATE_COMMAND => "サーバ更新 (このクライアントの版をサーバーへ送る)".to_owned(),
+            STATUS_COMMAND => "接続状態 (Status)".to_owned(),
+            FILE_COMMAND => "ファイル転送 (File)".to_owned(),
+            ABOUT_COMMAND => "バージョン情報 (About)".to_owned(),
+            _ => return None,
+        })
+    }
+
+    fn fonts(&mut self, hwnd: HWND) -> &Fonts {
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+        if self.fonts.as_ref().is_none_or(|fonts| fonts.dpi() != dpi) {
+            self.fonts = Some(Fonts::new(dpi));
+        }
+        self.fonts.as_ref().unwrap()
+    }
+
+    /// メニューバー上のマウスの位置 (画面座標) に合わせて説明を出し入れする。
+    fn hover(&mut self, hwnd: HWND, at: POINT) {
+        let menu = unsafe { GetMenu(hwnd) };
+        let index = unsafe { MenuItemFromPoint(Some(hwnd), menu, at) };
+        let id = (index >= 0)
+            .then(|| unsafe { GetMenuItemID(menu, index) } as usize)
+            .filter(|&id| self.tip_text(id).is_some());
+        let Some(id) = id else {
+            self.hide_tip(hwnd);
+            return;
+        };
+        if self.tip_shown == Some(id) || self.tip_pending == Some(id) {
+            return;
+        }
+        if self.tip_shown.is_some() {
+            // 説明を出している間は、隣の項目へ移ったらすぐ切り替える。
+            self.show_tip(hwnd, id);
+        } else {
+            self.tip_pending = Some(id);
+            unsafe { SetTimer(Some(hwnd), TIP_TIMER, TIP_DELAY_MS, None) };
+        }
+    }
+
+    fn show_tip(&mut self, hwnd: HWND, id: usize) {
+        self.tip_pending = None;
+        let _ = unsafe { KillTimer(Some(hwnd), TIP_TIMER) };
+        let Some(text) = self.tip_text(id) else {
+            return;
+        };
+        let Some(rect) = menu_item_rect(hwnd, id) else {
+            return;
+        };
+        if let Some(tooltip) = &mut self.tooltip {
+            tooltip.show(rect, &text);
+            self.tip_shown = Some(id);
+        }
+    }
+
+    fn hide_tip(&mut self, hwnd: HWND) {
+        if self.tip_pending.take().is_some() {
+            let _ = unsafe { KillTimer(Some(hwnd), TIP_TIMER) };
+        }
+        if self.tip_shown.take().is_some()
+            && let Some(tooltip) = &mut self.tooltip
+        {
+            tooltip.hide();
+        }
+    }
+
+    /// 仮想デスクトップの一覧とキー操作を、メニューバーの項目の下に出す。
+    fn choose_desktop(&mut self, hwnd: HWND) {
+        let Some(rect) = menu_item_rect(hwnd, VIRTUAL_DESKTOP_COMMAND) else {
+            return;
+        };
+        let Ok(popup) = (unsafe { CreatePopupMenu() }) else {
+            return;
+        };
+        let current = self.desktops.as_ref().and_then(|list| list.current);
+        let wide = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let selected = (|| -> windows::core::Result<u32> {
+            if let Some(list) = self.desktops.clone() {
+                for (index, name) in list.names.iter().enumerate() {
+                    let flags = if current == Some(index) {
+                        MF_STRING | MF_CHECKED
+                    } else if current.is_some() {
+                        MF_STRING
+                    } else {
+                        MF_STRING | MF_GRAYED
+                    };
+                    let text = wide(&format!("{}  {name}", index + 1));
+                    unsafe {
+                        AppendMenuW(popup, flags, DESKTOP_ITEMS + index, PCWSTR(text.as_ptr()))?
+                    };
+                }
+                unsafe { AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null())? };
+            }
+            for (id, text) in [
+                (PREVIOUS_DESKTOP, "前のデスクトップ\tCtrl+Win+←"),
+                (NEXT_DESKTOP, "次のデスクトップ\tCtrl+Win+→"),
+                (TASK_VIEW, "タスク ビュー\tWin+Tab"),
+            ] {
+                let text = wide(text);
+                unsafe { AppendMenuW(popup, MF_STRING, id, PCWSTR(text.as_ptr()))? };
+            }
+            Ok(unsafe {
+                TrackPopupMenu(
+                    popup,
+                    TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY,
+                    rect.left,
+                    rect.bottom,
+                    None,
+                    hwnd,
+                    None,
+                )
+            }
+            .0 as u32)
+        })();
+        let _ = unsafe { DestroyMenu(popup) };
+        let Ok(selected) = selected.map(|id| id as usize) else {
+            return;
+        };
+        match selected {
+            PREVIOUS_DESKTOP => self.send_chord(&[CONTROL, WIN, LEFT]),
+            NEXT_DESKTOP => self.send_chord(&[CONTROL, WIN, RIGHT]),
+            TASK_VIEW => self.send_chord(&[WIN, TAB]),
+            id if id >= DESKTOP_ITEMS => {
+                if let Some(from) = current {
+                    self.release();
+                    self.pending
+                        .extend(desktop_switch_keys(from, id - DESKTOP_ITEMS));
+                }
+            }
+            _ => (),
         }
     }
 
@@ -943,6 +1198,16 @@ impl State {
     }
 }
 
+/// メニューバーの項目の位置 (画面座標)。
+fn menu_item_rect(hwnd: HWND, id: usize) -> Option<RECT> {
+    let menu = unsafe { GetMenu(hwnd) };
+    let count = unsafe { GetMenuItemCount(Some(menu)) };
+    let index = (0..count).find(|&index| unsafe { GetMenuItemID(menu, index) } as usize == id)?;
+    let mut rect = RECT::default();
+    unsafe { GetMenuItemRect(Some(hwnd), menu, index as u32, &mut rect) }.ok()?;
+    Some(rect)
+}
+
 fn point(lparam: LPARAM) -> POINT {
     POINT {
         x: lparam.0 as i16 as i32,
@@ -960,6 +1225,57 @@ unsafe extern "system" fn callback(
 ) -> LRESULT {
     // Windows invokes this on the viewer's UI thread. The subclass is removed before State is freed.
     let state = unsafe { &mut *(reference as *mut State) };
+    match message {
+        WM_MEASUREITEM => {
+            // Menus send the item through lparam and 0 in wparam.
+            let item = unsafe { &mut *(lparam.0 as *mut MEASUREITEMSTRUCT) };
+            if wparam.0 == 0 && item.CtlType == ODT_MENU && state.item_look(item.itemData).is_some()
+            {
+                let labeled = item.itemData == ORIGINAL_COMMAND;
+                let fonts = state.fonts(hwnd);
+                item.itemWidth = menu_bar::measure(hwnd, fonts, labeled);
+                item.itemHeight =
+                    unsafe { GetSystemMetricsForDpi(SM_CYMENU, GetDpiForWindow(hwnd).max(96)) }
+                        as u32;
+                return LRESULT(1);
+            }
+        }
+        WM_DRAWITEM => {
+            let item = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+            if wparam.0 == 0
+                && item.CtlType == ODT_MENU
+                && let Some((glyph, label, look)) = state.item_look(item.itemData)
+            {
+                let fonts = state.fonts(hwnd);
+                menu_bar::draw(item, fonts, glyph, label.as_deref(), look);
+                return LRESULT(1);
+            }
+        }
+        WM_NCMOUSEMOVE => {
+            if wparam.0 == HTMENU as usize {
+                state.hover(hwnd, point(lparam));
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE | TME_NONCLIENT,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = unsafe { TrackMouseEvent(&mut track) };
+            } else {
+                state.hide_tip(hwnd);
+            }
+        }
+        WM_TIMER if wparam.0 == TIP_TIMER => {
+            if let Some(id) = state.tip_pending {
+                state.show_tip(hwnd, id);
+            }
+            return LRESULT(0);
+        }
+        WM_NCMOUSELEAVE | WM_MOUSEMOVE | WM_NCLBUTTONDOWN | WM_ENTERMENULOOP | WM_KILLFOCUS => {
+            state.hide_tip(hwnd);
+        }
+        _ => (),
+    }
     if message == WM_PAINT {
         if state.gpu_paint {
             let mut paint = PAINTSTRUCT::default();
@@ -998,18 +1314,12 @@ unsafe extern "system" fn callback(
         if wparam.0 & 0xffff == CLIPBOARD_COMMAND
             && let Some(sharing) = &state.clipboard
         {
-            let enabled = !sharing.fetch_xor(true, Ordering::Relaxed);
-            let label = clipboard_label(enabled);
-            unsafe {
-                let _ = ModifyMenuW(
-                    GetMenu(hwnd),
-                    CLIPBOARD_COMMAND as u32,
-                    MF_BYCOMMAND | MF_STRING,
-                    CLIPBOARD_COMMAND,
-                    PCWSTR(label.as_ptr()),
-                );
-                let _ = DrawMenuBar(hwnd);
-            }
+            sharing.fetch_xor(true, Ordering::Relaxed);
+            let _ = unsafe { DrawMenuBar(hwnd) };
+            return LRESULT(0);
+        }
+        if wparam.0 & 0xffff == VIRTUAL_DESKTOP_COMMAND {
+            state.choose_desktop(hwnd);
             return LRESULT(0);
         }
         if let Some(command) = match wparam.0 & 0xffff {
@@ -1023,7 +1333,7 @@ unsafe extern "system" fn callback(
             state.command = Some(command);
             return LRESULT(0);
         }
-        if let Some((_, chord)) = (wparam.0 & 0xffff)
+        if let Some((_, _, chord)) = (wparam.0 & 0xffff)
             .checked_sub(1)
             .and_then(|id| COMMANDS.get(id))
         {
@@ -1212,7 +1522,10 @@ impl HookState {
 
 #[cfg(test)]
 mod tests {
-    use super::{HookState, OriginalViewport, POINT, fit_client_size, scale_percent};
+    use super::{
+        CONTROL, HookState, Input, LEFT, OriginalViewport, POINT, RIGHT, VirtualDesktops, WIN,
+        desktop_switch_keys, fit_client_size, scale_percent, shows_desktops,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_DBE_DBCSCHAR, VK_DBE_SBCSCHAR};
 
     fn hook() -> HookState {
@@ -1287,5 +1600,38 @@ mod tests {
             viewport.remote_point(POINT { x: 400, y: 350 }, true),
             Some((799, 299))
         );
+    }
+
+    #[test]
+    fn desktop_switch_repeats_the_arrow_between_ctrl_win() {
+        let key = |keysym, down| Input::Key { keysym, down };
+        assert_eq!(
+            desktop_switch_keys(2, 0),
+            [
+                key(CONTROL, true),
+                key(WIN, true),
+                key(LEFT, true),
+                key(LEFT, false),
+                key(LEFT, true),
+                key(LEFT, false),
+                key(WIN, false),
+                key(CONTROL, false),
+            ]
+        );
+        assert_eq!(desktop_switch_keys(0, 1)[2], key(RIGHT, true));
+        assert!(desktop_switch_keys(1, 1).is_empty());
+    }
+
+    #[test]
+    fn desktop_item_needs_input_and_more_than_one_desktop() {
+        let list = |count| VirtualDesktops {
+            names: (0..count).map(|index| format!("{index}")).collect(),
+            current: Some(0),
+        };
+        // 一覧を送らない古いサーバーでも、キー操作で切り替えられるよう出す。
+        assert!(shows_desktops(true, None));
+        assert!(shows_desktops(true, Some(&list(2))));
+        assert!(!shows_desktops(true, Some(&list(1))));
+        assert!(!shows_desktops(false, None));
     }
 }

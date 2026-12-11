@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use super::clipboard::{self, ClipboardAccess, CutText, Peer};
 use super::codec::*;
+use super::desktops::{self, VirtualDesktops};
 use super::{
     CursorShape, IO_TIMEOUT, Input, MAX_RECTANGLES, Password, PixelFormat, Rect, Version, auth,
     configure, framebuffer_area, invalid, read_array, read_u32,
@@ -30,6 +31,9 @@ impl MoveRect {
             .fits(width, height)
     }
 }
+
+/// How often the virtual desktop list is read again while a viewer wants it.
+const DESKTOP_POLL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Default)]
 pub struct Damage {
@@ -71,6 +75,10 @@ pub trait Desktop {
     }
     /// 共有するクリップボード。None ならクリップボードは共有しない。
     fn clipboard(&self) -> Option<ClipboardAccess> {
+        None
+    }
+    /// 接続先の仮想デスクトップの一覧。取得できなければ None (ビューアーへ送らない)。
+    fn virtual_desktops(&mut self) -> Option<VirtualDesktops> {
         None
     }
 }
@@ -295,6 +303,7 @@ fn send_updates(
         if let Some(sharing) = sharing.as_mut() {
             sharing.send_local(&mut session.writer)?;
         }
+        session.send_virtual_desktops()?;
         if session.pending.is_some() && session.try_send()? {
             on_update();
         }
@@ -342,6 +351,9 @@ struct UpdateSession<'a, W: Write> {
     resizing: bool,
     cursor_sent: Option<Arc<CursorShape>>,
     build_time_sent: bool,
+    /// The virtual desktop list the viewer has, and when to read the list again.
+    desktops_sent: Option<VirtualDesktops>,
+    next_desktops: Option<std::time::Instant>,
     encoder: Encoder,
     /// The encoded rectangles of the update being sent.
     frame: Vec<u8>,
@@ -382,6 +394,8 @@ impl<'a, W: Write> UpdateSession<'a, W> {
             resizing: false,
             cursor_sent: None,
             build_time_sent: false,
+            desktops_sent: None,
+            next_desktops: None,
             encoder: Encoder::default(),
             frame: Vec::new(),
             mirror: Mirror::default(),
@@ -463,6 +477,28 @@ impl<'a, W: Write> UpdateSession<'a, W> {
             }
             Message::Input(event) if !self.resizing => self.desktop.input(event)?,
             Message::Input(_) | Message::CutText(_) | Message::Closed | Message::Ignore => (),
+        }
+        Ok(())
+    }
+
+    /// Sends the virtual desktop list when it changed, at most once per poll interval.
+    /// Between updates only, so the message never splits a framebuffer update.
+    fn send_virtual_desktops(&mut self) -> io::Result<()> {
+        if !self.encodings.virtual_desktops {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        if self.next_desktops.is_some_and(|at| now < at) {
+            return Ok(());
+        }
+        self.next_desktops = Some(now + DESKTOP_POLL);
+        let Some(list) = self.desktop.virtual_desktops() else {
+            return Ok(());
+        };
+        if self.desktops_sent.as_ref() != Some(&list) {
+            list.write(&mut self.writer)?;
+            self.writer.flush()?;
+            self.desktops_sent = Some(list);
         }
         Ok(())
     }
@@ -861,6 +897,7 @@ struct Encodings {
     extended_size: bool,
     extended_clipboard: bool,
     build_time: bool,
+    virtual_desktops: bool,
     #[cfg(windows)]
     video: bool,
     #[cfg(windows)]
@@ -885,6 +922,7 @@ impl Encodings {
                 EXTENDED_DESKTOP_SIZE => preferences.extended_size = true,
                 clipboard::EXTENDED_CLIPBOARD => preferences.extended_clipboard = true,
                 BUILD_TIME => preferences.build_time = true,
+                desktops::VIRTUAL_DESKTOPS => preferences.virtual_desktops = true,
                 #[cfg(windows)]
                 OPEN_H264 if !selected => h264 = true,
                 #[cfg(windows)]

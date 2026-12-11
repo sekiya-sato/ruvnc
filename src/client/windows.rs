@@ -118,6 +118,7 @@ pub(super) fn window(
         !view_only,
         update_peer.is_some(),
         sharing.as_ref().map(|sharing| sharing.enabled.clone()),
+        current.virtual_desktops.clone(),
     )?;
     let traffic = client.traffic();
     let mut cursor = RemoteCursor::install(&window)?;
@@ -174,6 +175,7 @@ pub(super) fn window(
                     controls.resize(&remote, image.width, image.height);
                 }
                 cursor.show(image.cursor.clone())?;
+                controls.set_virtual_desktops(image.virtual_desktops.clone());
             }
             let frame = next.as_ref().unwrap_or(&current);
             controls.set_gpu_paint(frame.video.is_some());

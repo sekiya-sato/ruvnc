@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::clipboard::{self, CutText, Peer};
 use super::codec::*;
+use super::desktops::{self, VirtualDesktops};
 use super::{
     IO_TIMEOUT, InputSender, MAX_RECTANGLES, Password, PixelFormat, Rect, Version, auth, configure,
     framebuffer_area, invalid, read_array, read_text, read_u32,
@@ -130,6 +131,8 @@ pub struct Client {
     pub height: u16,
     pub name: String,
     server_build_time: Option<String>,
+    /// The server's virtual desktops. None until a server that supports the list sends it.
+    virtual_desktops: Option<Arc<VirtualDesktops>>,
     pixels: Vec<u32>,
     counts: [u64; 6],
     encoding: &'static str,
@@ -287,6 +290,7 @@ impl Client {
             LAST_RECT,
             clipboard::EXTENDED_CLIPBOARD,
             BUILD_TIME,
+            desktops::VIRTUAL_DESKTOPS,
         ]);
         if options.quality.is_some_and(|quality| quality > 9) {
             return Err(invalid("JPEG quality must be between 0 and 9"));
@@ -308,6 +312,7 @@ impl Client {
             height,
             name,
             server_build_time: None,
+            virtual_desktops: None,
             pixels: vec![0; area],
             counts: [0; 6],
             encoding: "—",
@@ -400,6 +405,10 @@ impl Client {
 
     pub fn server_build_time(&self) -> Option<&str> {
         self.server_build_time.as_deref()
+    }
+    /// The server's virtual desktop list, if the server sends one (ruVNC 0.8.0 and later).
+    pub fn virtual_desktops(&self) -> Option<Arc<VirtualDesktops>> {
+        self.virtual_desktops.clone()
     }
     pub fn cursor(&self) -> Option<Arc<CursorShape>> {
         self.cursor.clone()
@@ -541,6 +550,11 @@ impl Client {
                     self.socket().set_read_timeout(Some(IO_TIMEOUT))?;
                     let message = clipboard::read(&mut self.stream)?;
                     self.receive_clipboard(message)?;
+                }
+                desktops::MESSAGE => {
+                    self.socket().set_read_timeout(Some(IO_TIMEOUT))?;
+                    let list = VirtualDesktops::read(&mut self.stream)?;
+                    self.virtual_desktops = Some(Arc::new(list));
                 }
                 kind => return Err(invalid(format!("unsupported RFB server message: {kind}"))),
             }

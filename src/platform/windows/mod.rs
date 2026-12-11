@@ -1,9 +1,12 @@
 mod capture;
 mod clipboard;
+mod desktops;
+pub use desktops::DesktopList;
 pub mod console;
 pub mod cursor;
 mod file_dialog;
 mod input;
+mod menu_bar;
 mod password;
 pub(crate) mod process;
 mod secure;

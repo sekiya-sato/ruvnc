@@ -58,6 +58,7 @@ pub struct Capture {
     video_frame: Option<super::video::CaptureFrame>,
     gpu_only: bool,
     damage: Option<Damage>,
+    desktops: super::DesktopList,
     cursor: Option<Arc<CursorShape>>,
     pointer_shape: Option<Arc<CursorShape>>,
     cursor_visible: bool,
@@ -197,6 +198,7 @@ impl Capture {
             video_frame: None,
             gpu_only: false,
             damage: None,
+            desktops: super::DesktopList::default(),
             cursor: None,
             pointer_shape: None,
             cursor_visible: false,
@@ -672,6 +674,11 @@ impl Desktop for Capture {
             local: super::clipboard_hub()?,
             writable: !self.view_only,
         })
+    }
+
+    fn virtual_desktops(&mut self) -> Option<crate::rfb::VirtualDesktops> {
+        // 閲覧専用では切り替えられないので送らない。
+        (!self.view_only).then(|| self.desktops.read()).flatten()
     }
 
     fn input(&mut self, event: Input) -> io::Result<()> {

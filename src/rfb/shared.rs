@@ -150,6 +150,10 @@ impl Desktop for View {
     fn clipboard(&self) -> Option<ClipboardAccess> {
         self.clipboard.clone()
     }
+    fn virtual_desktops(&mut self) -> Option<super::VirtualDesktops> {
+        let mut state = self.state.lock().unwrap();
+        state.source.as_mut()?.virtual_desktops()
+    }
 
     fn refresh(&mut self) -> io::Result<bool> {
         let mut state = self.state.lock().unwrap();
