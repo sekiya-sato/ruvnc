@@ -225,6 +225,9 @@ impl Endpoint {
 
 pub struct AudioPeer {
     endpoint: Endpoint,
+    /// The screen port, tried when a separate audio port (for example its own SSH tunnel)
+    /// cannot be reached, so audio falls back to sharing the screen connection's port.
+    fallback: Option<Endpoint>,
     pub(crate) ticket: [u8; 32],
 }
 impl AudioPeer {
@@ -232,7 +235,25 @@ impl AudioPeer {
         &self,
         controls: bool,
     ) -> io::Result<(TlsStream<tokio::net::TcpStream>, bool, bool)> {
-        let endpoint = &self.endpoint;
+        let error = match Self::connect_to(&self.endpoint, controls).await {
+            Ok(connection) => return Ok(connection),
+            Err(error) => error,
+        };
+        let Some(fallback) = &self.fallback else {
+            return Err(error);
+        };
+        crate::log_info!(
+            "Audio port {} failed ({error}); using screen port {}",
+            self.endpoint.port,
+            fallback.port
+        );
+        Self::connect_to(fallback, controls).await
+    }
+
+    async fn connect_to(
+        endpoint: &Endpoint,
+        controls: bool,
+    ) -> io::Result<(TlsStream<tokio::net::TcpStream>, bool, bool)> {
         let mut config = endpoint.config.clone();
         if controls {
             Arc::make_mut(&mut config).alpn_protocols.splice(
@@ -281,6 +302,9 @@ pub fn connect_screen(
         }
     };
     let audio = endpoint(audio_port.unwrap_or(port), AUDIO_ALPN);
+    let audio_fallback = audio_port
+        .filter(|&audio_port| audio_port != port)
+        .map(|_| endpoint(port, AUDIO_ALPN));
     let update = endpoint(port, UPDATE_ALPN);
     let transfer = endpoint(port, FILE_ALPN);
     let (local, bridge) = local_pair()?;
@@ -340,6 +364,7 @@ pub fn connect_screen(
     let client = Client::with_options(local, password, options)?;
     let audio = (ticket != EMPTY_TICKET).then(|| AudioPeer {
         endpoint: audio,
+        fallback: audio_fallback,
         ticket,
     });
     let transfer = (file_ticket != EMPTY_TICKET).then(|| {
@@ -390,4 +415,47 @@ async fn connect_tls(
     // rustls requires a name for its client API even with SNI disabled.
     let name = ServerName::try_from("ruvnc").expect("valid static DNS name");
     tokio::time::timeout(TIMEOUT, TlsConnector::from(config).connect(name, tcp)).await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint(port: u16) -> Endpoint {
+        let provider = rustls::crypto::ring::default_provider();
+        let config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        Endpoint {
+            host: "127.0.0.1".to_owned(),
+            port,
+            config: Arc::new(config),
+        }
+    }
+
+    #[test]
+    fn audio_falls_back_to_screen_port() {
+        runtime().unwrap().block_on(async {
+            // A port with nothing listening stands in for a broken audio tunnel.
+            let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let closed_port = closed.local_addr().unwrap().port();
+            drop(closed);
+            let screen = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let peer = AudioPeer {
+                endpoint: endpoint(closed_port),
+                fallback: Some(endpoint(screen.local_addr().unwrap().port())),
+                ticket: EMPTY_TICKET,
+            };
+            let (connect, ()) = tokio::join!(peer.connect(false), async {
+                let (stream, _) = screen.accept().await.unwrap();
+                drop(stream);
+            });
+            // The listener is not a TLS server, so only the reached port matters here.
+            assert!(connect.is_err());
+        });
+    }
 }
