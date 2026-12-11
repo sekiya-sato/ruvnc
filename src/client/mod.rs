@@ -40,6 +40,7 @@ pub fn run(
     };
     #[cfg(windows)]
     let remember_target = target_override.is_none();
+    let profile_name = config.name.filter(|name| !name.trim().is_empty());
     let target = target_override
         .or(config.target)
         .unwrap_or_else(|| "127.0.0.1".to_owned());
@@ -189,6 +190,7 @@ pub fn run(
         "ruVNC  Server {server_version}  Client {}",
         env!("CARGO_PKG_VERSION")
     );
+    let title = window_title(&server_version, profile_name.as_deref().unwrap_or(&target));
     client.update(false)?;
     let (width, height) = (client.width, client.height);
     ruvnc::log_info!("Connected: {width}x{height} RFB framebuffer | {versions}");
@@ -239,6 +241,7 @@ pub fn run(
             windows::ViewerSession {
                 host,
                 port,
+                title,
                 versions,
                 server_version,
                 view_only,
@@ -252,20 +255,12 @@ pub fn run(
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let _ = (clipboard, audio_peer, transfer);
-        let server_time = client
-            .server_build_time()
-            .map_or(String::new(), |time| format!(" {time}"));
-        let title = format!(
-            "ruVNC  Server {server_version}{server_time}  Client {} {}",
-            env!("CARGO_PKG_VERSION"),
-            env!("RUVNC_BUILD_TIME")
-        );
+        let _ = (clipboard, audio_peer, transfer, versions);
         portable::window(client, &title, view_only, stats)
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        let _ = (versions, view_only, clipboard, audio_peer, transfer);
+        let _ = (title, versions, view_only, clipboard, audio_peer, transfer);
         Err("the GUI is unavailable on this platform; use --snapshot".into())
     }
 }
@@ -331,6 +326,14 @@ fn select_configuration(
     }
     #[cfg(not(windows))]
     Err("give the target explicitly when multiple connections are configured".into())
+}
+
+/// Window title: app name, server/client versions, then the connection's name or target.
+fn window_title(server_version: &str, destination: &str) -> String {
+    format!(
+        "ruVNC (sv {server_version} cl {}) {destination}",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 fn legacy_version(name: &str) -> Option<&str> {

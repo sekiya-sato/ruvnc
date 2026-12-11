@@ -71,6 +71,7 @@ impl Drop for ReconnectTarget {
 pub(super) struct ViewerSession<'a> {
     pub(super) host: &'a str,
     pub(super) port: u16,
+    pub(super) title: String,
     pub(super) versions: String,
     pub(super) server_version: String,
     pub(super) view_only: bool,
@@ -89,6 +90,7 @@ pub(super) fn window(
     let ViewerSession {
         host,
         port,
+        title,
         versions,
         server_version,
         view_only,
@@ -122,7 +124,7 @@ pub(super) fn window(
     enable_per_monitor_dpi();
     // Open a provisional window so the monitor and menu can be measured.
     let mut window = Window::new(
-        &versions,
+        &title,
         usize::from(current.width).min(800),
         usize::from(current.height).min(600),
         WindowOptions {
