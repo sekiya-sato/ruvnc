@@ -27,7 +27,9 @@ const REUSE: Duration = Duration::from_secs(20);
 const MAX_DEPTH: usize = 64;
 const MAX_FILES: usize = 200_000;
 
-type Stream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+type Stream = Box<dyn Io>;
 
 pub struct Entry {
     pub name: String,
@@ -36,8 +38,7 @@ pub struct Entry {
 }
 
 pub struct FilePeer {
-    pub(crate) endpoint: Endpoint,
-    pub(crate) ticket: [u8; 32],
+    route: Route,
     /// フォルダーの作成・上書き・接続の使い回しに対応するサーバーか。
     pub(crate) extended: bool,
 }
@@ -51,7 +52,25 @@ pub(crate) fn supports_extended(version: Option<&str>) -> bool {
     parts.is_some_and(|parts| parts.as_slice() >= EXTENDED_SINCE.as_slice())
 }
 
+/// ファイル転送の接続先。
+enum Route {
+    Tls {
+        endpoint: Endpoint,
+        ticket: [u8; 32],
+    },
+    /// テスト用。接続ごとに相手 (サーバーの処理) を新しく動かす。
+    #[cfg(test)]
+    Local(std::sync::Arc<dyn Fn(tokio::io::DuplexStream) + Send + Sync>),
+}
+
 impl FilePeer {
+    pub(crate) fn new(endpoint: Endpoint, ticket: [u8; 32], extended: bool) -> Self {
+        Self {
+            route: Route::Tls { endpoint, ticket },
+            extended,
+        }
+    }
+
     /// フォルダーの作成と上書きに対応するか (サーバー 0.7.3 以降)。
     pub fn extended(&self) -> bool {
         self.extended
@@ -70,19 +89,31 @@ impl FilePeer {
     }
 
     async fn connect(&self) -> io::Result<Stream> {
+        let (endpoint, ticket) = match &self.route {
+            Route::Tls { endpoint, ticket } => (endpoint, ticket),
+            #[cfg(test)]
+            Route::Local(serve) => {
+                let (mut stream, server) = tokio::io::duplex(1 << 16);
+                serve(server);
+                if tokio::time::timeout(TIMEOUT, stream.read_u8()).await?? != 0 {
+                    return Err(io::Error::other("file transfer is unavailable"));
+                }
+                return Ok(Box::new(stream));
+            }
+        };
         // サーバーは同時に 1 本しか受けない。閉じたばかりの接続をサーバーが片付ける前だと
         // 断られるため、少し待ってつなぎ直す。
         let mut attempts = 0;
         loop {
-            let mut stream = self.endpoint.connect(FILE_ALPN).await?;
+            let mut stream = endpoint.connect(FILE_ALPN).await?;
             let accepted = tokio::time::timeout(TIMEOUT, async {
-                stream.write_all(&self.ticket).await?;
+                stream.write_all(ticket).await?;
                 stream.flush().await?;
                 Ok::<_, io::Error>(stream.read_u8().await? == 0)
             })
             .await??;
             if accepted {
-                return Ok(stream);
+                return Ok(Box::new(stream));
             }
             attempts += 1;
             if attempts >= 20 {
@@ -203,7 +234,8 @@ impl FileSession<'_> {
             })
             .await??;
             copy_exact(&mut file, &mut stream, size).await?;
-            tokio::time::timeout(TIMEOUT, check(&mut stream)).await?
+            // サーバーはディスクへ書き終えてから答えるため、大きいファイルほど待つ。
+            tokio::time::timeout(saving_time(size), check(&mut stream)).await?
         });
         self.finish(stream, result)
     }
@@ -221,6 +253,11 @@ impl FileSession<'_> {
         });
         self.finish(stream, result)
     }
+}
+
+/// 送り終えたファイルをサーバーが保存し終えるまで待つ時間。8 MiB ごとに 1 秒足す (上限 10 分)。
+fn saving_time(size: u64) -> Duration {
+    (TIMEOUT + Duration::from_secs(size >> 23)).min(Duration::from_secs(600))
 }
 
 fn needs_extended() -> io::Error {
@@ -321,7 +358,13 @@ impl Plan {
                 HashMap::new()
             }
         };
-        let mut entries = std::fs::read_dir(local)?.collect::<io::Result<Vec<_>>>()?;
+        let entries: io::Result<Vec<_>> =
+            std::fs::read_dir(local).and_then(|entries| entries.collect());
+        let Ok(mut entries) = entries else {
+            // 読めないフォルダーは飛ばして、ほかを送る。
+            self.blocked.push(local.display().to_string());
+            return Ok(());
+        };
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
             let path = entry.path();
@@ -395,8 +438,22 @@ impl Plan {
             Some(true) => (),
             None => self.folders.push((remote.to_owned(), local.clone())),
         }
-        for entry in session.list(remote)? {
+        let entries = match session.list(remote) {
+            Ok(entries) => entries,
+            // 開けないフォルダー (権限やジャンクション) は飛ばして、ほかを受け取る。
+            Err(error) if error.kind() != io::ErrorKind::TimedOut => {
+                self.blocked.push(remote.to_owned());
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
             let path = remote_join(remote, &entry.name);
+            // 受信先のフォルダーの外を指す名前は受け取らない。
+            if !safe_name(&entry.name) {
+                self.blocked.push(path);
+                continue;
+            }
             let target = local.join(&entry.name);
             if entry.directory {
                 self.receive_folder(session, &path, target, depth + 1)?;
@@ -1071,6 +1128,13 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[test]
+    fn saving_time_grows_with_size() {
+        assert_eq!(saving_time(0), TIMEOUT);
+        assert_eq!(saving_time(1 << 30), TIMEOUT + Duration::from_secs(128));
+        assert_eq!(saving_time(u64::MAX), Duration::from_secs(600));
+    }
+
     /// 送信先に同じ名前のファイルがあれば上書きの候補に、フォルダーがあれば転送できないものにする。
     #[test]
     fn plan_marks_conflicts() {
@@ -1081,5 +1145,173 @@ mod tests {
         assert_eq!(plan.files.len(), 2);
         assert_eq!(plan.conflicts().count(), 1);
         assert_eq!(plan.blocked, ["c"]);
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("ruvnc-transfer-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn join(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+        fn remote(&self, name: &str) -> String {
+            self.join(name).display().to_string()
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 接続ごとに本物のサーバー処理 (`serve`) とつなぐ相手。
+    fn local_peer() -> FilePeer {
+        responder(|mut stream| async move {
+            let _ = serve(&mut stream).await;
+        })
+    }
+
+    fn responder<F, Fut>(serve: F) -> FilePeer
+    where
+        F: Fn(tokio::io::DuplexStream) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        FilePeer {
+            route: Route::Local(std::sync::Arc::new(move |stream| {
+                tokio::spawn(serve(stream));
+            })),
+            extended: true,
+        }
+    }
+
+    fn write(path: &Path, data: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, data).unwrap();
+    }
+
+    /// ファイルとフォルダーを送って受け取り直すと、中身と構成がそろう。
+    #[cfg(windows)]
+    #[test]
+    fn sends_and_receives_files_and_folders() {
+        let local = TempDir::new("local");
+        let server = TempDir::new("server");
+        let back = TempDir::new("back");
+        let big: Vec<u8> = (0..CHUNK * 3 + 17).map(|i| (i % 251) as u8).collect();
+        write(&local.join("empty.txt"), b"");
+        write(&local.join("big.bin"), &big);
+        write(&local.join("日本語 ファイル.txt"), "こんにちは".as_bytes());
+        write(&local.join(r"sub\inner\deep.txt"), b"deep");
+        std::fs::create_dir_all(local.join(r"sub\空のフォルダー")).unwrap();
+        let locals: Vec<PathBuf> = ["empty.txt", "big.bin", "日本語 ファイル.txt", "sub"]
+            .iter()
+            .map(|name| local.join(name))
+            .collect();
+
+        let peer = local_peer();
+        let plan = Plan::send(&mut peer.session().unwrap(), &server.remote(""), &locals).unwrap();
+        assert_eq!(plan.files.len(), 4);
+        assert_eq!(plan.conflicts().count(), 0);
+        assert!(plan.blocked.is_empty());
+        plan.run(&peer, false).unwrap();
+        assert_eq!(std::fs::read(server.join("big.bin")).unwrap(), big);
+        assert_eq!(
+            std::fs::read(server.join(r"sub\inner\deep.txt")).unwrap(),
+            b"deep"
+        );
+        assert!(server.join(r"sub\空のフォルダー").is_dir());
+
+        // 2 回目は全部が同名。スキップすれば変わらず、上書きすれば置き換わる。
+        write(&local.join(r"sub\inner\deep.txt"), b"changed");
+        let plan = Plan::send(&mut peer.session().unwrap(), &server.remote(""), &locals).unwrap();
+        assert_eq!(plan.conflicts().count(), 4);
+        assert!(plan.run(&peer, false).unwrap().contains("スキップ  4 件"));
+        assert_eq!(
+            std::fs::read(server.join(r"sub\inner\deep.txt")).unwrap(),
+            b"deep"
+        );
+        plan.run(&peer, true).unwrap();
+        assert_eq!(
+            std::fs::read(server.join(r"sub\inner\deep.txt")).unwrap(),
+            b"changed"
+        );
+
+        let remotes = [
+            (server.remote("sub"), true),
+            (server.remote("big.bin"), false),
+            (server.remote("日本語 ファイル.txt"), false),
+        ];
+        let plan = Plan::receive(&mut peer.session().unwrap(), &remotes, &back.0).unwrap();
+        plan.run(&peer, false).unwrap();
+        assert_eq!(std::fs::read(back.join("big.bin")).unwrap(), big);
+        assert_eq!(
+            std::fs::read(back.join(r"sub\inner\deep.txt")).unwrap(),
+            b"changed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(back.join("日本語 ファイル.txt")).unwrap(),
+            "こんにちは"
+        );
+        assert!(back.join(r"sub\空のフォルダー").is_dir());
+
+        // 名前を付けて保存は、既にあるファイルを置き換える。
+        let target = back.join("renamed.bin");
+        write(&target, b"old");
+        Plan::receive_as(server.remote("big.bin"), target.clone())
+            .run(&peer, true)
+            .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), big);
+        // 一時ファイルは残らない。
+        for dir in [&server.0, &back.0] {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let name = entry.unwrap().file_name();
+                assert!(!name.to_string_lossy().starts_with(".ruvnc-transfer-"));
+            }
+        }
+    }
+
+    /// サーバーの一覧に危ない名前があっても、受信先のフォルダーの外には書かない。
+    /// 開けないフォルダーは飛ばして、ほかを受け取る。
+    #[test]
+    fn receive_ignores_unsafe_names_and_unreadable_folders() {
+        let back = TempDir::new("unsafe");
+        let peer = responder(|mut stream| async move {
+            stream.write_u8(0).await.unwrap();
+            while let Ok(kind) = stream.read_u8().await {
+                let path = read_string(&mut stream).await.unwrap();
+                assert_eq!(kind, LIST);
+                if path.ends_with("locked") {
+                    report::<()>(&mut stream, Err(io::Error::other("access denied")))
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                let names = [
+                    ("..", true),
+                    (r"..\escape.txt", false),
+                    (r"C:\absolute.txt", false),
+                    ("../up.txt", false),
+                    ("locked", true),
+                    ("ok.txt", false),
+                ];
+                stream.write_u8(0).await.unwrap();
+                stream.write_u32(names.len() as u32).await.unwrap();
+                for (name, directory) in names {
+                    write_string(&mut stream, name).await.unwrap();
+                    stream.write_u8(u8::from(directory)).await.unwrap();
+                    stream.write_u64(1).await.unwrap();
+                }
+                stream.flush().await.unwrap();
+            }
+        });
+        let remotes = [(r"C:\shared\folder".to_owned(), true)];
+        let plan = Plan::receive(&mut peer.session().unwrap(), &remotes, &back.0).unwrap();
+        let files: Vec<_> = plan.files.iter().map(|file| file.local.clone()).collect();
+        assert_eq!(files, [back.join("folder").join("ok.txt")]);
+        assert_eq!(plan.blocked.len(), 5);
     }
 }

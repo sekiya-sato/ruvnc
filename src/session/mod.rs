@@ -342,10 +342,12 @@ pub fn connect_screen(
         endpoint: audio,
         ticket,
     });
-    let transfer = (file_ticket != EMPTY_TICKET).then(|| crate::transfer::FilePeer {
-        endpoint: transfer,
-        ticket: file_ticket,
-        extended: crate::transfer::supports_extended(server_version.as_deref()),
+    let transfer = (file_ticket != EMPTY_TICKET).then(|| {
+        crate::transfer::FilePeer::new(
+            transfer,
+            file_ticket,
+            crate::transfer::supports_extended(server_version.as_deref()),
+        )
     });
     let update = (update_ticket != EMPTY_TICKET).then(|| crate::update::UpdatePeer {
         endpoint: update,
