@@ -39,11 +39,11 @@ fn run() -> AppResult {
                 .first()
                 .is_some_and(|arg| matches!(arg.as_str(), "-h" | "--help"))
             {
-                None
+                config::Config::default()
             } else {
-                config::Config::load()?.client
+                config::Config::load()?
             };
-            client::run(args, config)
+            client::run(args, config.client, &config.ignored)
         }
         #[cfg(windows)]
         Some("server") => {
@@ -54,7 +54,9 @@ fn run() -> AppResult {
                 }) {
                     config::ServerConfig::default()
                 } else {
-                    config::Config::load()?.server.unwrap_or_default()
+                    let config = config::Config::load()?;
+                    config::Config::log_ignored(&config.ignored);
+                    config.server.unwrap_or_default()
                 };
             server::run(args, config)
         }
@@ -154,8 +156,9 @@ fn run() -> AppResult {
 fn run_configured(args: std::vec::IntoIter<String>) -> AppResult {
     let config = config::Config::load()?;
     if let Some(client) = config.client {
-        client::run(args, Some(client))
+        client::run(args, Some(client), &config.ignored)
     } else if let Some(settings) = config.server {
+        config::Config::log_ignored(&config.ignored);
         #[cfg(windows)]
         return server::run(args, settings);
         #[cfg(not(windows))]

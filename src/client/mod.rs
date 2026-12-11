@@ -12,12 +12,13 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::config::{ClientConfig, ClientSection};
+use crate::config::{ClientConfig, ClientSection, Config};
 use ruvnc::rfb::{Client, ClientOptions};
 
 pub fn run(
     args: impl Iterator<Item = String>,
     config: Option<ClientSection>,
+    ignored: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut args = args.peekable();
     let target_override = if args
@@ -126,6 +127,7 @@ pub fn run(
             env!("RUVNC_BUILD_TIME")
         );
     }
+    Config::log_ignored(ignored);
     let (host, port) = target_address(&target)?;
     let wake_wait = config.wake_wait.unwrap_or(wake::DEFAULT_WAIT);
     if !(1..=wake::MAX_WAIT).contains(&wake_wait) {

@@ -1,23 +1,34 @@
 use ruvnc::session::TlsFiles;
 use serde::Deserialize;
 use std::{
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
 };
 
+/// 定義されていない項目。読み込みでは無視し、項目名だけをログに残す。
+pub(crate) type Unknown = BTreeMap<String, serde::de::IgnoredAny>;
+
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Config {
     pub client: Option<ClientSection>,
     pub server: Option<ServerConfig>,
+    #[serde(flatten)]
+    pub(crate) unknown: Unknown,
+    /// 無視した項目の場所 (`client.connections[0].foo` など)。
+    #[serde(skip)]
+    pub ignored: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct TlsConfig {
     pub ca: Option<PathBuf>,
     pub cert: Option<PathBuf>,
     pub key: Option<PathBuf>,
+    #[serde(flatten)]
+    pub(crate) unknown: Unknown,
 }
 
 impl From<TlsConfig> for TlsFiles {
@@ -38,16 +49,17 @@ pub enum ClientSection {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ClientConnections {
     /// 全接続先で共通に使うクライアント証明書と CA。接続先ごとの `tls` の項目が優先される。
     #[serde(default)]
     pub tls: TlsConfig,
     pub connections: Vec<ClientConfig>,
+    #[serde(flatten)]
+    pub(crate) unknown: Unknown,
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ClientConfig {
     pub name: Option<String>,
     pub target: Option<String>,
@@ -77,6 +89,8 @@ pub struct ClientConfig {
     pub wake_command: Vec<String>,
     /// 起動を待つ秒数。省略時は 90。
     pub wake_wait: Option<u64>,
+    #[serde(flatten)]
+    pub(crate) unknown: Unknown,
 }
 
 #[cfg(not(windows))]
@@ -84,7 +98,7 @@ type ServerConfig = serde::de::IgnoredAny;
 
 #[cfg(windows)]
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ServerConfig {
     pub listen: Option<std::net::IpAddr>,
     pub port: Option<u16>,
@@ -105,6 +119,8 @@ pub struct ServerConfig {
     pub update_key: Option<PathBuf>,
     /// 省略時は `--service` で登録するときだけ有効 (UltraVNC と同じく SYSTEM でワーカーを動かす)。
     pub uac: Option<bool>,
+    #[serde(flatten)]
+    pub(crate) unknown: Unknown,
 }
 
 impl Config {
@@ -125,7 +141,7 @@ impl Config {
             }
         };
         let json = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
-        let mut config: Self = serde_json::from_slice(json).map_err(|error| {
+        let mut config = Self::parse(json).map_err(|error| {
             // A JSON parser error can quote an invalid value; do not log settings such as passwords.
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -166,6 +182,49 @@ impl Config {
         }
         Ok(config)
     }
+
+    /// JSON を読み、定義されていない項目の場所を `ignored` に集める。
+    fn parse(json: &[u8]) -> serde_json::Result<Self> {
+        let mut config: Self = serde_json::from_slice(json)?;
+        let mut ignored = Vec::new();
+        note(&mut ignored, "", &config.unknown);
+        match &config.client {
+            Some(ClientSection::Single(client)) => client.note(&mut ignored, "client."),
+            Some(ClientSection::Multiple(clients)) => {
+                note(&mut ignored, "client.", &clients.unknown);
+                note(&mut ignored, "client.tls.", &clients.tls.unknown);
+                for (index, client) in clients.connections.iter().enumerate() {
+                    client.note(&mut ignored, &format!("client.connections[{index}]."));
+                }
+            }
+            None => (),
+        }
+        #[cfg(windows)]
+        if let Some(server) = &config.server {
+            note(&mut ignored, "server.", &server.unknown);
+            note(&mut ignored, "server.tls.", &server.tls.unknown);
+        }
+        config.ignored = ignored;
+        Ok(config)
+    }
+
+    /// 無視した項目をログに残す。値はパスワードの可能性があるため書かない。
+    pub fn log_ignored(ignored: &[String]) {
+        for name in ignored {
+            ruvnc::log_info!("ruvnc.json: ignored unknown setting {name}");
+        }
+    }
+}
+
+impl ClientConfig {
+    fn note(&self, ignored: &mut Vec<String>, prefix: &str) {
+        note(ignored, prefix, &self.unknown);
+        note(ignored, &format!("{prefix}tls."), &self.tls.unknown);
+    }
+}
+
+fn note(ignored: &mut Vec<String>, prefix: &str, unknown: &Unknown) {
+    ignored.extend(unknown.keys().map(|key| format!("{prefix}{key}")));
 }
 
 impl TlsConfig {
@@ -230,6 +289,43 @@ mod tests {
     }
 
     #[test]
+    fn unknown_settings_are_ignored_and_reported() {
+        let json = r#"{
+            "comment": "memo",
+            "client": {
+                "tls": { "ca": "ca.pem", "pin": "x" },
+                "future": 1,
+                "connections": [
+                    { "target": "127.0.0.1::15901", "quality": 5, "new_option": { "a": [1, 2] } },
+                    { "target": "127.0.0.1::15902", "tls": { "cert": "c.pem", "extra": true } }
+                ]
+            }
+        }"#;
+        let config = Config::parse(json.as_bytes()).unwrap();
+        assert_eq!(
+            config.ignored,
+            [
+                "comment",
+                "client.future",
+                "client.tls.pin",
+                "client.connections[0].new_option",
+                "client.connections[1].tls.extra",
+            ]
+        );
+        let Some(ClientSection::Multiple(clients)) = config.client else {
+            panic!("expected connections");
+        };
+        assert_eq!(clients.connections[0].quality, Some(5));
+        assert_eq!(clients.tls.ca.as_deref(), Some(Path::new("ca.pem")));
+
+        let single = Config::parse(br#"{ "client": { "target": "a", "later": 1 } }"#).unwrap();
+        assert_eq!(single.ignored, ["client.later"]);
+        assert!(matches!(single.client, Some(ClientSection::Single(_))));
+        // A known setting with the wrong type still stops loading.
+        assert!(Config::parse(br#"{ "client": { "target": "a", "quality": "high" } }"#).is_err());
+    }
+
+    #[test]
     fn client_reads_log_and_quality_settings() {
         let json = r#"{ "client": {
             "target": "127.0.0.1::15901",
@@ -239,7 +335,8 @@ mod tests {
             "stats": true,
             "log_file": "ruvnc-client.log"
         } }"#;
-        let config: Config = serde_json::from_str(json).unwrap();
+        let config = Config::parse(json.as_bytes()).unwrap();
+        assert!(config.ignored.is_empty());
         let Some(ClientSection::Single(client)) = config.client else {
             panic!("expected one client");
         };
