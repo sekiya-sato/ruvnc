@@ -343,6 +343,8 @@ struct UpdateSession<'a, W: Write> {
     cursor_sent: Option<Arc<CursorShape>>,
     build_time_sent: bool,
     encoder: Encoder,
+    /// The encoded rectangles of the update being sent.
+    frame: Vec<u8>,
     mirror: Mirror,
     #[cfg(windows)]
     video: Option<crate::platform::windows::video::ScreenEncoder>,
@@ -381,6 +383,7 @@ impl<'a, W: Write> UpdateSession<'a, W> {
             cursor_sent: None,
             build_time_sent: false,
             encoder: Encoder::default(),
+            frame: Vec::new(),
             mirror: Mirror::default(),
             #[cfg(windows)]
             video: None,
@@ -545,7 +548,7 @@ impl<'a, W: Write> UpdateSession<'a, W> {
             // already shows.
             dirty
                 .iter()
-                .flat_map(|rect| rect.tiles(256, 64))
+                .flat_map(|rect| rect.even_tiles(256, 64))
                 .filter(|tile| self.mirror.differs(*tile, stride, pixels))
                 .collect()
         } else if self.encodings.pixels == TIGHT {
@@ -553,7 +556,10 @@ impl<'a, W: Write> UpdateSession<'a, W> {
             // (16,384 pixels or more). On a busy 1920x1080 desktop this sent 6% less than
             // 1024x256 tiles at the default quality. The largest framebuffer stays near
             // 2,000 tiles.
-            dirty.iter().flat_map(|rect| rect.tiles(256, 64)).collect()
+            dirty
+                .iter()
+                .flat_map(|rect| rect.even_tiles(256, 64))
+                .collect()
         } else {
             dirty
         };
@@ -564,6 +570,19 @@ impl<'a, W: Write> UpdateSession<'a, W> {
         let count = rectangles.len() + moves.len() + usize::from(cursor.is_some());
         if count > usize::from(MAX_RECTANGLES) {
             return Err(invalid("too many capture rectangles"));
+        }
+        // Encode the whole update before its first byte goes out. The viewer estimates the
+        // link from the time it waits for update data; encoding time in between would read
+        // as a slow link and lower the JPEG quality for no reason.
+        let options = EncodeOptions {
+            encoding: self.encodings.pixels,
+            quality: self.encodings.quality,
+            format: self.format,
+        };
+        self.frame.clear();
+        for &rect in &rectangles {
+            self.encoder
+                .rectangle(&mut self.frame, options, rect, stride, pixels)?;
         }
         let send_build_time = self.encodings.build_time
             && !self.build_time_sent
@@ -583,15 +602,7 @@ impl<'a, W: Write> UpdateSession<'a, W> {
             self.writer.write_all(&entry.source_x.to_be_bytes())?;
             self.writer.write_all(&entry.source_y.to_be_bytes())?;
         }
-        let options = EncodeOptions {
-            encoding: self.encodings.pixels,
-            quality: self.encodings.quality,
-            format: self.format,
-        };
-        for &rect in &rectangles {
-            self.encoder
-                .rectangle(&mut self.writer, options, rect, stride, pixels)?;
-        }
+        self.writer.write_all(&self.frame)?;
         self.writer.flush()?;
         self.mirror.record(&rectangles, stride, pixels, covers_all);
         if changed || self.force {

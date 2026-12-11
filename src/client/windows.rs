@@ -5,6 +5,9 @@ use ruvnc::rfb::Client;
 
 use super::frames::{Frame, FrameStream};
 
+/// A turn of the viewer loop this long means a menu or dialog held it.
+const STALLED_TURN: std::time::Duration = std::time::Duration::from_millis(250);
+
 pub(super) struct ReconnectTarget(PathBuf);
 
 impl ReconnectTarget {
@@ -137,7 +140,10 @@ pub(super) fn window(
     let mut sample = Instant::now();
     let mut previous_bytes = traffic.bytes().1;
     let mut sample_draws = 0u64;
+    let mut sample_sequence = 0_u64;
+    let mut last_turn = Instant::now();
     let mut fps = 0.0;
+    let mut updates = 0.0;
     let mut speed = 0.0;
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let (mut start, mut presented, mut last_sequence) = (Instant::now(), 0_u64, 0_u64);
@@ -258,13 +264,23 @@ pub(super) fn window(
             }
             let (sent, received) = traffic.bytes();
             let elapsed = sample.elapsed().as_secs_f64();
-            if elapsed >= 1.0 {
+            // A menu or dialog holds this loop while frames keep arriving: that time would
+            // count as frames not drawn, so the sample starts over instead.
+            if last_turn.elapsed() > STALLED_TURN {
+                sample = Instant::now();
+                sample_draws = 0;
+                sample_sequence = current.sequence;
+                previous_bytes = received;
+            } else if elapsed >= 1.0 {
                 fps = sample_draws as f64 / elapsed;
+                updates = current.sequence.saturating_sub(sample_sequence) as f64 / elapsed;
                 speed = received.saturating_sub(previous_bytes) as f64 * 0.008 / elapsed;
                 sample = Instant::now();
                 sample_draws = 0;
+                sample_sequence = current.sequence;
                 previous_bytes = received;
             }
+            last_turn = Instant::now();
             if connection_error.is_none()
                 && let Err(error) = controls.flush(&remote)
             {
@@ -303,7 +319,7 @@ pub(super) fn window(
                         .quality
                         .map_or_else(|| "可逆".to_owned(), |quality| quality.to_string());
                     let status = format!(
-                        "サーバー  {host}\nポート  {port}\n接続状態  接続中\n解像度  {} × {}\nエンコード  {}\nJPEG 画質  {quality}\n受信速度  {speed:.1} kbit/s\n回線の推定  {link}\n表示  {fps:.1} FPS\n\nRFB 送信  {sent} B\nRFB 受信  {received} B\n\n{versions}",
+                        "サーバー  {host}\nポート  {port}\n接続状態  接続中\n解像度  {} × {}\nエンコード  {}\nJPEG 画質  {quality}\n受信速度  {speed:.1} kbit/s\n回線の推定  {link}\n受信  {updates:.1} 更新/s\n表示  {fps:.1} FPS\n\nRFB 送信  {sent} B\nRFB 受信  {received} B\n\n{versions}",
                         current.width, current.height, current.encoding
                     );
                     controls.show_info("ruVNC Status", &status);
@@ -371,11 +387,17 @@ pub(super) fn window(
             if stats && start.elapsed().as_secs_f64() >= 2.0 {
                 let elapsed = start.elapsed().as_secs_f64();
                 ruvnc::log_info!(
-                    "RFB {}; {:.1} updates/s, {:.1} draws/s, {:.0} kbit/s; Raw/CopyRect/ZRLE/Tight/Cursor/Size totals: {:?}",
+                    "RFB {}; {:.1} updates/s, {:.1} draws/s, {:.0} kbit/s, link {}, JPEG {}; Raw/CopyRect/ZRLE/Tight/Cursor/Size totals: {:?}",
                     current.encoding,
                     (current.sequence - last_sequence) as f64 / elapsed,
                     presented as f64 / elapsed,
                     received.saturating_sub(stats_bytes) as f64 * 0.008 / elapsed,
+                    current
+                        .link_kbps
+                        .map_or_else(|| "-".to_owned(), |kbps| format!("{kbps:.0} kbit/s")),
+                    current
+                        .quality
+                        .map_or_else(|| "lossless".to_owned(), |quality| quality.to_string()),
                     current.encodings,
                 );
                 stats_bytes = received;

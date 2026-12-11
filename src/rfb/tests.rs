@@ -219,12 +219,12 @@ fn lossless_encodings_round_trip_with_multiple_updates() {
         }
     }
 
-    // 130x67 is two 256x64 tiles. Tight always tiles; the others send the first full
-    // update as one rectangle and tile the later ones to skip unchanged areas.
+    // 130x67 is one tile: the 3 rows past 64 join it instead of forming a strip. Each of
+    // the three updates therefore sends one rectangle.
     for (encoding, counter, rectangles) in [
-        (Encoding::Raw, 0, 5),
-        (Encoding::Zrle, 2, 5),
-        (Encoding::Tight, 3, 6),
+        (Encoding::Raw, 0, 3),
+        (Encoding::Zrle, 2, 3),
+        (Encoding::Tight, 3, 3),
     ] {
         let (server, client) = local_pair();
         let worker = thread::spawn(move || {
@@ -248,6 +248,7 @@ fn lossless_encodings_round_trip_with_multiple_updates() {
                 encoding,
                 quality: None,
                 adaptive_quality: false,
+                ..ClientOptions::default()
             },
         )
         .unwrap();
@@ -373,6 +374,64 @@ fn cursor_copyrect_and_resize_are_synchronized() {
 }
 
 #[test]
+fn even_tiles_leave_no_narrow_strip() {
+    let rect = |x, y, width, height| Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    // An 854x480 video: plain 256x64 tiles leave an 86-pixel strip that misses JPEG.
+    let video = rect(10, 20, 854, 480);
+    let tiles: Vec<_> = video.even_tiles(256, 64).collect();
+    assert_eq!(tiles.len(), 3 * 7);
+    assert_eq!(
+        tiles.iter().map(|tile| tile.area()).sum::<usize>(),
+        video.area()
+    );
+    for tile in &tiles {
+        assert!((256..512).contains(&tile.width) && (64..128).contains(&tile.height));
+        assert!(tile.x >= 10 && tile.x + tile.width <= 864);
+        assert!(tile.y >= 20 && tile.y + tile.height <= 500);
+    }
+    let small: Vec<_> = rect(0, 0, 100, 30)
+        .even_tiles(256, 64)
+        .map(|tile| (tile.x, tile.y, tile.width, tile.height))
+        .collect();
+    assert_eq!(small, [(0, 0, 100, 30)]);
+    assert_eq!(rect(0, 0, 0, 30).even_tiles(256, 64).count(), 0);
+}
+
+#[test]
+fn small_photo_tiles_use_jpeg() {
+    use super::codec::{EncodeOptions, Encoder, TIGHT};
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 86,
+        height: 64,
+    };
+    let source: Vec<u32> = (0..rect.area() as u32)
+        .map(|i| i.wrapping_mul(2_654_435_761) & 0xff_ffff)
+        .collect();
+    let mut wire = Vec::new();
+    Encoder::default()
+        .rectangle(
+            &mut wire,
+            EncodeOptions {
+                encoding: TIGHT,
+                quality: Some(70),
+                format: PixelFormat::RGB,
+            },
+            rect,
+            86,
+            &source,
+        )
+        .unwrap();
+    assert_eq!(wire[12], 0x90);
+}
+
+#[test]
 fn tight_jpeg_has_matching_dimensions_and_colors() {
     use super::codec::{Decoder, EncodeOptions, Encoder, TIGHT};
     let rect = Rect {
@@ -482,6 +541,7 @@ fn unchanged_tiles_are_not_resent() {
             encoding: Encoding::Tight,
             quality: None,
             adaptive_quality: false,
+            ..ClientOptions::default()
         },
     )
     .unwrap();

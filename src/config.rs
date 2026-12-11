@@ -54,6 +54,10 @@ pub struct ClientConfig {
     pub password: Option<String>,
     pub encoding: Option<String>,
     pub quality: Option<u8>,
+    /// 回線に合わせて JPEG 画質を下げる。省略時は `quality` を書かないときだけ有効。
+    pub adaptive_quality: Option<bool>,
+    /// 回線に合わせて下げるときの下限 (0–9)。省略時は 1。
+    pub min_quality: Option<u8>,
     pub lossless: bool,
     pub audio: bool,
     pub audio_port: Option<u16>,
@@ -61,6 +65,8 @@ pub struct ClientConfig {
     /// クリップボード共有の初期状態。省略時は有効。メニューで切り替えられる。
     pub clipboard: Option<bool>,
     pub stats: bool,
+    /// ログの追記先。相対パスは実行ファイルのフォルダーから。
+    pub log_file: Option<PathBuf>,
     pub tls: TlsConfig,
     pub update_signature: Option<PathBuf>,
     /// 接続前に Wake-on-LAN のマジックパケットを送る接続先の MAC アドレス。
@@ -144,7 +150,10 @@ impl Config {
         };
         for client in profiles {
             client.tls.resolve_paths(directory);
-            if let Some(path) = &mut client.update_signature {
+            for path in [&mut client.update_signature, &mut client.log_file]
+                .into_iter()
+                .flatten()
+            {
                 resolve(directory, path);
             }
         }
@@ -218,5 +227,29 @@ mod tests {
         assert_eq!(a.tls.ca.as_deref(), Some(Path::new("ca.pem")));
         assert_eq!(b.tls.cert.as_deref(), Some(Path::new("other.pem")));
         assert_eq!(b.tls.key.as_deref(), Some(Path::new("client-key.pem")));
+    }
+
+    #[test]
+    fn client_reads_log_and_quality_settings() {
+        let json = r#"{ "client": {
+            "target": "127.0.0.1::15901",
+            "quality": 6,
+            "adaptive_quality": true,
+            "min_quality": 3,
+            "stats": true,
+            "log_file": "ruvnc-client.log"
+        } }"#;
+        let config: Config = serde_json::from_str(json).unwrap();
+        let Some(ClientSection::Single(client)) = config.client else {
+            panic!("expected one client");
+        };
+        assert_eq!(client.quality, Some(6));
+        assert_eq!(client.adaptive_quality, Some(true));
+        assert_eq!(client.min_quality, Some(3));
+        assert!(client.stats);
+        assert_eq!(
+            client.log_file.as_deref(),
+            Some(Path::new("ruvnc-client.log"))
+        );
     }
 }

@@ -1,8 +1,8 @@
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod frames;
-mod wake;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod portable;
+mod wake;
 #[cfg(windows)]
 mod windows;
 
@@ -30,7 +30,7 @@ pub fn run(
     };
     if matches!(target_override.as_deref(), Some("-h" | "--help")) {
         println!(
-            "ruvnc client [host[:display] | host::port] [--encoding auto|raw|zrle|tight|gpu] [--quality 0-9 | --lossless] [--stats|--no-stats] [--password PASSWORD] [--view-only|--no-view-only] [--clipboard|--no-clipboard] [--snapshot FILE.ppm]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--audio [--audio-port PORT] | --no-audio] [--update-signature FILE | --update-server]\nWake-on-LAN: --wake MAC | --no-wake"
+            "ruvnc client [host[:display] | host::port] [--encoding auto|raw|zrle|tight|gpu] [--quality 0-9 | --lossless] [--adaptive-quality|--no-adaptive-quality] [--min-quality 0-9] [--stats|--no-stats] [--log-file FILE] [--password PASSWORD] [--view-only|--no-view-only] [--clipboard|--no-clipboard] [--snapshot FILE.ppm]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--audio [--audio-port PORT] | --no-audio] [--update-signature FILE | --update-server]\nWake-on-LAN: --wake MAC | --no-wake"
         );
         return Ok(());
     }
@@ -56,12 +56,14 @@ pub fn run(
         } else {
             config.quality.or(ClientOptions::default().quality)
         },
-        adaptive_quality: !config.lossless && config.quality.is_none(),
+        adaptive_quality: !config.lossless
+            && config.adaptive_quality.unwrap_or(config.quality.is_none()),
+        min_quality: config
+            .min_quality
+            .unwrap_or(ClientOptions::default().min_quality),
     };
-    if options.quality.is_some_and(|value| value > 9) {
-        return Err("quality must be 0–9".into());
-    }
     let mut stats = config.stats;
+    let mut log_file = config.log_file;
     let mut password = config.password;
     let mut tls = ruvnc::session::TlsFiles::from(config.tls);
     let mut audio = config.audio;
@@ -78,6 +80,12 @@ pub fn run(
                 options.adaptive_quality = false;
             }
             "--lossless" => options.quality = None,
+            "--adaptive-quality" => options.adaptive_quality = true,
+            "--no-adaptive-quality" => options.adaptive_quality = false,
+            "--min-quality" => {
+                options.min_quality = args.next().ok_or("missing minimum JPEG quality")?.parse()?
+            }
+            "--log-file" => log_file = Some(args.next().ok_or("missing log file")?.into()),
             "--stats" => stats = true,
             "--no-stats" => stats = false,
             "--password" => password = Some(args.next().ok_or("missing VNC password")?),
@@ -106,6 +114,17 @@ pub fn run(
             }
             other => return Err(format!("unknown argument: {other}").into()),
         }
+    }
+    if options.quality.is_some_and(|value| value > 9) || options.min_quality > 9 {
+        return Err("quality and min_quality must be 0–9".into());
+    }
+    if let Some(path) = &log_file {
+        ruvnc::log::set_file(path)?;
+        ruvnc::log_info!(
+            "ruVNC client {} {}: connecting to {target}",
+            env!("CARGO_PKG_VERSION"),
+            env!("RUVNC_BUILD_TIME")
+        );
     }
     let (host, port) = target_address(&target)?;
     let wake_wait = config.wake_wait.unwrap_or(wake::DEFAULT_WAIT);
@@ -170,9 +189,9 @@ pub fn run(
     );
     client.update(false)?;
     let (width, height) = (client.width, client.height);
-    println!("Connected: {width}x{height} RFB framebuffer | {versions}");
+    ruvnc::log_info!("Connected: {width}x{height} RFB framebuffer | {versions}");
     if stats {
-        eprintln!(
+        ruvnc::log_info!(
             "Initial Raw/CopyRect/ZRLE/Tight/Cursor/Size counts: {:?}",
             client.encoding_counts()
         );

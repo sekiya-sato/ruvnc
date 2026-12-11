@@ -14,6 +14,11 @@ fn main() -> AppResult {
     #[cfg(windows)]
     ruvnc::platform::windows::console::attach_parent();
     let result = run();
+    if let Err(error) = &result
+        && ruvnc::log::to_file()
+    {
+        ruvnc::log_error!("{error}");
+    }
     #[cfg(windows)]
     if let Err(error) = &result
         && !ruvnc::platform::windows::console::has_output()

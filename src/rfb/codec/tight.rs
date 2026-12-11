@@ -209,7 +209,8 @@ impl Encoder {
                 format.write_tight_pixel(value, &mut self.plain);
             }
         }
-        if let Some(quality) = quality.filter(|_| format.tight_rgb24() && rect.area() >= 16_384)
+        if let Some(quality) =
+            quality.filter(|_| format.tight_rgb24() && rect.area() >= JPEG_MIN_AREA)
             && photo_like(&self.plain)
         {
             self.compressed.clear();
@@ -235,6 +236,10 @@ impl Encoder {
         out.write_all(&self.compressed)
     }
 }
+
+/// Smaller areas stay lossless. A 64x64 area of video costs several kilobytes through zlib
+/// but well under one as JPEG, headers included.
+const JPEG_MIN_AREA: usize = 4_096;
 
 fn photo_like(rgb: &[u8]) -> bool {
     let samples = rgb.as_chunks::<3>().0;

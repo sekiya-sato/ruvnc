@@ -75,7 +75,7 @@ EXE と同じフォルダーに UTF-8 の `ruvnc.json` を置くと、`client` �
 }
 ```
 
-`target` は `host`、`host:display`、`host::port` の形式で、既定は `127.0.0.1` です。`encoding` は `auto`、`raw`、`zrle`、`tight`、`quality` は 0～9 の整数で既定は 6、`lossless` は真偽値です。同時指定時は `lossless: true` が優先されます。`quality` を指定しない場合は、UltraVNC の自動モードと同様に受信速度から回線を推定し、20 Mbit/s 未満では JPEG 画質を下げます (8 Mbit/s 以上は 5、3 Mbit/s 以上は 3、それ未満は 1)。推定が 50 Mbit/s 未満の回線では、音声用に回線の約 25% を空けるよう画面の更新間隔を空けます。推定値と現在の画質はメニューの状態表示で確認できます。`audio`、`view_only`、`stats` は真偽値で既定は `false` です。`clipboard` は真偽値で既定は `true` (クリップボード共有を有効にして接続) です。`audio_port` は番号で、音声有効時の既定は画面と同じポートです。`update_signature` は EXE の更新署名ファイルのパスです。`wake_mac`、`wake_broadcast`、`wake_command`、`wake_wait` は [Wake-on-LAN](#wake-on-lan-で起こしてから接続する-wake_macwake_command) の設定です。
+`target` は `host`、`host:display`、`host::port` の形式で、既定は `127.0.0.1` です。`encoding` は `auto`、`raw`、`zrle`、`tight`、`quality` は 0～9 の整数で既定は 6、`lossless` は真偽値です。同時指定時は `lossless: true` が優先されます。`quality` を指定しない場合は、UltraVNC の自動モードと同様に受信速度から回線を推定し、20 Mbit/s 未満では JPEG 画質を下げます (8 Mbit/s 以上は 5、3 Mbit/s 以上は 3、それ未満は 1)。推定が 50 Mbit/s 未満の回線では、音声用に回線の約 25% を空けるよう画面の更新間隔を空けます。`quality` を指定したうえで回線に合わせて下げたい場合は `adaptive_quality: true` とします (`quality` が上限)。`adaptive_quality: false` で自動調整を止めます。`min_quality` は自動調整で下げる下限 (0～9、既定 1) です。推定値と現在の画質はメニューの状態表示で確認できます。状態表示の「受信」はサーバーから届いた更新の数、「表示」は実際に描いた回数で、メニューやダイアログを開いていた時間は計測から除きます。`audio`、`view_only`、`stats` は真偽値で既定は `false` です。`stats` を有効にすると、2 秒ごとに更新数・描画数・受信速度・回線の推定・JPEG 画質をログに書きます。`log_file` はログの追記先のパスです。ダブルクリックやショートカットで起動したクライアントはコンソールを持たず、ログが残らないため、音声の途切れ (`Audio: buffer ran dry`) や画質の変化 (`Screen: link about …`) を調べるときに指定します。`clipboard` は真偽値で既定は `true` (クリップボード共有を有効にして接続) です。`audio_port` は番号で、音声有効時の既定は画面と同じポートです。`update_signature` は EXE の更新署名ファイルのパスです。`wake_mac`、`wake_broadcast`、`wake_command`、`wake_wait` は [Wake-on-LAN](#wake-on-lan-で起こしてから接続する-wake_macwake_command) の設定です。
 
 ### 接続先を複数登録する例
 
@@ -191,7 +191,7 @@ Windows 版のサーバーとクライアントがともに 0.7.6 以降の場�
 
 サーバーとクライアントがともに 0.7.9 以降の場合は、サーバーで再生中の曲名・アーティスト名・ジャケット画像を、クライアントの Windows のメディア表示（音量表示やロック画面など）に表示します。ブラウザーで再生している YouTube などでは、動画のタイトル・チャンネル名・サムネイルが表示されます。曲が変わったときだけ送信し、256 KiB を超える画像は送信しません。曲の情報を公開していない再生アプリでは「ruVNC」と表示します。
 
-`client` で主に使うオプションは `--view-only`、`--encoding auto|raw|zrle|tight`、`--lossless`、`--stats`、`--no-clipboard`、`--wake MAC` です。ポート指定は `host::port`、VNC のディスプレイ番号指定は `host:display` です。
+`client` で主に使うオプションは `--view-only`、`--encoding auto|raw|zrle|tight`、`--lossless`、`--adaptive-quality`、`--no-adaptive-quality`、`--min-quality N`、`--stats`、`--log-file FILE`、`--no-clipboard`、`--wake MAC` です。ポート指定は `host::port`、VNC のディスプレイ番号指定は `host:display` です。
 
 ### クリップボード共有
 
@@ -322,6 +322,46 @@ Windows サービスとして登録したサーバーは、既定で SYSTEM 権�
 - 電源オフ (シャットダウン) から起こす場合は、BIOS/UEFI で Wake on LAN を有効にし、Windows の「高速スタートアップ」をオフにします。
 - Wi-Fi 接続やモダンスタンバイの PC では、機種によって起動できません。有線 LAN を推奨します。
 - 起動後に接続を受け付けるには、サーバーを Windows サービスとして登録しておきます。
+
+### インターネット経由 (SSH のポート転送) で使う
+
+SSH のポート転送では、画面・音声・ファイル転送の TCP 接続がすべて SSH の 1 本の接続に入ります。大きな画面更新の後ろで音声が待たされ、音が途切れることがあるため、音声用にもう 1 本トンネルを張り、`audio_port` でそちらへ向けます。どちらのトンネルも転送先はサーバーの同じポートです。
+
+```powershell
+ssh -N -L 15901:192.0.2.10:5901 user@gateway.example
+```
+
+```powershell
+ssh -N -L 15902:192.0.2.10:5901 user@gateway.example
+```
+
+```json
+{
+  "client": {
+    "connections": [
+      {
+        "name": "自宅 PC (SSH 転送)",
+        "target": "127.0.0.1::15901",
+        "audio": true,
+        "audio_port": 15902,
+        "min_quality": 3,
+        "stats": true,
+        "log_file": "ruvnc-client.log",
+        "tls": {
+          "ca": "ca.pem",
+          "cert": "client.pem",
+          "key": "client-key.pem"
+        }
+      }
+    ]
+  }
+}
+```
+
+- `ssh` に `-C` (圧縮) は付けないでください。JPEG や H.264 はそれ以上小さくならず、遅延が増えるだけです。
+- 動画が中心なら、サーバーに `gpu_kbps` (例: 3000) を設定し、クライアントで `"encoding": "gpu"` を指定すると、H.264 で送るため同じ帯域でも滑らかになります。対応条件は [GPU 画面転送](#gpu-画面転送) を参照してください。
+- 画質が粗い場合は `min_quality` を上げます。下げ幅が小さくなる分、回線が細いと更新の間隔が空きます。
+- 状態表示やログの「回線の推定」は、画面の更新を受信するのにかかった時間から求めます。サーバーは更新をすべて圧縮してから送るため、圧縮にかかった時間は推定に入りません。サーバーは動画の端も小さな領域に分けずに JPEG で送ります。どちらもサーバーが 0.7.10 より新しい場合です。
 
 ### Ctrl+Alt+Del を送る (`--allow-sas`)
 

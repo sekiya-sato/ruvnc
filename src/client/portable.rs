@@ -43,7 +43,7 @@ pub(super) fn window(
             }
             if stats && sample.elapsed().as_secs_f64() >= 2.0 {
                 let fps = (frame.sequence - last_sequence) as f64 / sample.elapsed().as_secs_f64();
-                eprintln!(
+                ruvnc::log_info!(
                     "RFB {fps:.1} updates/s; Raw/CopyRect/ZRLE/Tight/Cursor/Size totals: {:?}",
                     frame.encodings
                 );

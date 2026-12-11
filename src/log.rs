@@ -1,4 +1,4 @@
-//! サーバーのログ出力。各行の先頭に現地時刻 (ミリ秒まで) を付ける。
+//! ログ出力。各行の先頭に現地時刻 (ミリ秒まで) を付ける。
 //!
 //! サービスではワーカーの標準出力・標準エラーが `service.log` に、UAC 補助プロセスでは
 //! `uac.log` に書かれるため、ここで付けた時刻がそのままログに残る。
@@ -40,19 +40,57 @@ pub fn timestamp() -> String {
     )
 }
 
-/// 時刻付きで標準出力に書く。
+/// `set_file` で指定したログファイル。未指定なら標準出力・標準エラーに書く。
+static FILE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+/// 以後のログを `path` に追記する。GUI として起動したクライアントは標準エラーを持たないため。
+pub fn set_file(path: &std::path::Path) -> std::io::Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| {
+            std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+        })?;
+    *FILE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(file);
+    Ok(())
+}
+
+/// ログをファイルに書いている。
+pub fn to_file() -> bool {
+    FILE.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some()
+}
+
+/// ログを 1 行書く。ファイルへの書き込みに失敗しても処理は止めない。
+#[doc(hidden)]
+pub fn write(error: bool, message: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let line = format!("{} {message}", timestamp());
+    let mut file = FILE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match file.as_mut() {
+        Some(file) => {
+            let _ = writeln!(file, "{}{line}", if error { "ERROR " } else { "" });
+        }
+        None if error => eprintln!("{line}"),
+        None => println!("{line}"),
+    }
+}
+
+/// 時刻付きで標準出力 (またはログファイル) に書く。
 #[macro_export]
 macro_rules! log_info {
     ($($arg:tt)*) => {
-        println!("{} {}", $crate::log::timestamp(), format_args!($($arg)*))
+        $crate::log::write(false, format_args!($($arg)*))
     };
 }
 
-/// 時刻付きで標準エラーに書く。
+/// 時刻付きで標準エラー (またはログファイル) に書く。
 #[macro_export]
 macro_rules! log_error {
     ($($arg:tt)*) => {
-        eprintln!("{} {}", $crate::log::timestamp(), format_args!($($arg)*))
+        $crate::log::write(true, format_args!($($arg)*))
     };
 }
 

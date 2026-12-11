@@ -104,6 +104,35 @@ impl Rect {
                 })
             })
     }
+    /// Tiles of about `w` x `h` that share out the remainder instead of leaving a narrow
+    /// strip at the right or bottom edge: a strip of video would miss the JPEG threshold and
+    /// go out losslessly. Each tile stays under 2w x 2h.
+    fn even_tiles(self, w: u16, h: u16) -> impl Iterator<Item = Self> {
+        let split = |length: u16, size: u16| {
+            let count = u32::from((length / size).max(1));
+            move |index: u32| {
+                let at = |i: u32| (u32::from(length) * i / count) as u16;
+                (at(index), at(index + 1) - at(index))
+            }
+        };
+        let (columns, rows) = (
+            u32::from((self.width / w).max(1)),
+            u32::from((self.height / h).max(1)) * u32::from(self.area() > 0),
+        );
+        let (column, row) = (split(self.width, w), split(self.height, h));
+        (0..rows).flat_map(move |r| {
+            let (dy, height) = row(r);
+            (0..columns).map(move |c| {
+                let (dx, width) = column(c);
+                Self {
+                    x: self.x + dx,
+                    y: self.y + dy,
+                    width,
+                    height,
+                }
+            })
+        })
+    }
     pub(super) fn rows(self, stride: usize, pixels: &[u32]) -> impl Iterator<Item = &[u32]> {
         let start = usize::from(self.y) * stride;
         let end = start + usize::from(self.height) * stride;

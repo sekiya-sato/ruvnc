@@ -46,8 +46,10 @@ impl std::str::FromStr for Encoding {
 pub struct ClientOptions {
     pub encoding: Encoding,
     pub quality: Option<u8>,
-    /// Lower the JPEG quality on slow links (the quality was not chosen explicitly).
+    /// Lower the JPEG quality on slow links, never above `quality`.
     pub adaptive_quality: bool,
+    /// The adaptive JPEG quality never drops below this level.
+    pub min_quality: u8,
 }
 
 impl Default for ClientOptions {
@@ -56,6 +58,7 @@ impl Default for ClientOptions {
             encoding: Encoding::Auto,
             quality: Some(6),
             adaptive_quality: false,
+            min_quality: 1,
         }
     }
 }
@@ -106,16 +109,17 @@ impl LinkSpeed {
     }
 }
 
-/// JPEG quality level for the measured link, never above the configured one. The bands
-/// follow the UltraVNC viewer's automatic mode, which also steps down below 10 Mbit/s.
-fn quality_for(kbps: f64, configured: u8) -> u8 {
+/// JPEG quality level for the measured link, never above the configured one nor below the
+/// floor. The bands follow the UltraVNC viewer's automatic mode, which also steps down below
+/// 10 Mbit/s.
+fn quality_for(kbps: f64, configured: u8, floor: u8) -> u8 {
     let limit = match kbps {
         k if k >= 20_000.0 => 9,
         k if k >= 8_000.0 => 5,
         k if k >= 3_000.0 => 3,
         _ => 1,
     };
-    configured.min(limit)
+    limit.max(floor).min(configured)
 }
 
 pub struct Client {
@@ -136,6 +140,7 @@ pub struct Client {
     configured_quality: Option<u8>,
     quality: Option<u8>,
     adaptive_quality: bool,
+    min_quality: u8,
     quality_changed: Option<Instant>,
     link: LinkSpeed,
     /// The next request waits until then, so screen updates leave part of the link free.
@@ -312,6 +317,7 @@ impl Client {
             configured_quality: options.quality,
             quality: options.quality,
             adaptive_quality: options.adaptive_quality && tight && options.quality.is_some(),
+            min_quality: options.min_quality,
             quality_changed: None,
             link: LinkSpeed::default(),
             not_before: None,
@@ -552,7 +558,7 @@ impl Client {
         let (Some(configured), Some(current)) = (self.configured_quality, self.quality) else {
             return Ok(());
         };
-        let wanted = quality_for(kbps, configured);
+        let wanted = quality_for(kbps, configured, self.min_quality);
         if wanted == current
             || self.link.samples < 3
             || self
@@ -859,11 +865,13 @@ mod pacing_tests {
 
     #[test]
     fn quality_follows_the_link_but_never_exceeds_the_setting() {
-        assert_eq!(quality_for(100_000.0, 6), 6);
-        assert_eq!(quality_for(10_000.0, 6), 5);
-        assert_eq!(quality_for(10_000.0, 2), 2);
-        assert_eq!(quality_for(4_000.0, 6), 3);
-        assert_eq!(quality_for(500.0, 6), 1);
+        assert_eq!(quality_for(100_000.0, 6, 1), 6);
+        assert_eq!(quality_for(10_000.0, 6, 1), 5);
+        assert_eq!(quality_for(10_000.0, 2, 1), 2);
+        assert_eq!(quality_for(4_000.0, 6, 1), 3);
+        assert_eq!(quality_for(500.0, 6, 1), 1);
+        assert_eq!(quality_for(500.0, 6, 4), 4);
+        assert_eq!(quality_for(500.0, 3, 4), 3);
     }
 
     #[test]
