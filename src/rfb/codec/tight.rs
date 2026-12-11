@@ -241,19 +241,47 @@ impl Encoder {
 /// but well under one as JPEG, headers included.
 const JPEG_MIN_AREA: usize = 4_096;
 
+/// More distinct colors than this send the rectangle as JPEG, like the UltraVNC server
+/// (palMaxColorsWithJPEG at its default Tight level). Fewer colors (text, flat UI) stay
+/// lossless, where zlib also compresses them well.
+const JPEG_MIN_COLORS: usize = 24;
+
+/// Whether the rectangle has more than JPEG_MIN_COLORS exact colors. Sampling or coarse
+/// color buckets miss soft video such as pastel animation: its tiles then went out lossless
+/// at several times the JPEG size.
 fn photo_like(rgb: &[u8]) -> bool {
-    let samples = rgb.as_chunks::<3>().0;
-    let step = (samples.len() / 96).max(1);
-    let mut seen = [false; 512];
-    let mut different = 0;
-    for sample in samples.iter().step_by(step).take(96) {
-        let index = usize::from(sample[0] >> 5) << 6
-            | usize::from(sample[1] >> 5) << 3
-            | usize::from(sample[2] >> 5);
-        if !seen[index] {
-            seen[index] = true;
-            different += 1;
+    let mut colors = [[0; 3]; JPEG_MIN_COLORS];
+    let mut count = 0;
+    for sample in rgb.as_chunks::<3>().0 {
+        if !colors[..count].contains(sample) {
+            if count == JPEG_MIN_COLORS {
+                return true;
+            }
+            colors[count] = *sample;
+            count += 1;
         }
     }
-    different >= 20
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soft_video_counts_as_photo_and_flat_areas_do_not() {
+        // A pastel gradient stays inside a few coarse color buckets but has many colors.
+        let pastel: Vec<u8> = (0..4096_u32)
+            .flat_map(|i| [240, 200 + (i % 40) as u8, 220 + (i / 512) as u8])
+            .collect();
+        assert!(photo_like(&pastel));
+        let few: Vec<u8> = (0..4096_u32)
+            .flat_map(|i| [(i % JPEG_MIN_COLORS as u32) as u8, 0, 0])
+            .collect();
+        assert!(!photo_like(&few));
+        let more: Vec<u8> = (0..4096_u32)
+            .flat_map(|i| [(i % (JPEG_MIN_COLORS as u32 + 1)) as u8, 0, 0])
+            .collect();
+        assert!(photo_like(&more));
+    }
 }
