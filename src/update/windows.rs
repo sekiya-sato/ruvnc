@@ -5,6 +5,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::{Child, Command},
+    sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -18,6 +19,39 @@ const PASSWORD: &str = "RUVNC_RESTART_PASSWORD";
 const EXE: &str = "ruvnc.exe";
 const PREFIX: &str = "ruvnc-update-";
 const START_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Update handoff values taken out of the process environment at startup.
+struct Handoff {
+    directory: Option<PathBuf>,
+    password: Mutex<Option<String>>,
+}
+
+static HANDOFF: OnceLock<Handoff> = OnceLock::new();
+
+/// Moves the update handoff variables out of the environment so that they never
+/// outlive startup or reach child processes. Call before any other thread starts.
+pub(super) fn take_environment() {
+    let directory = std::env::var_os(DIRECTORY).map(PathBuf::from);
+    let password = std::env::var(PASSWORD).ok();
+    // SAFETY: called first in main, while the process is still single-threaded.
+    unsafe {
+        std::env::remove_var(DIRECTORY);
+        std::env::remove_var(PASSWORD);
+    }
+    let _ = HANDOFF.set(Handoff {
+        directory,
+        password: Mutex::new(password),
+    });
+}
+
+fn handoff_directory() -> Option<&'static Path> {
+    HANDOFF.get()?.directory.as_deref()
+}
+
+/// The password handed to the helper; it passes it on to the server it starts.
+fn handoff_password() -> Option<String> {
+    HANDOFF.get()?.password.lock().ok()?.clone()
+}
 
 pub(super) fn stage(exe: &[u8], password: Option<&str>) -> io::Result<()> {
     let running = std::env::current_exe()?;
@@ -210,11 +244,15 @@ fn move_image(source: &Path, destination: &Path) -> io::Result<()> {
 }
 
 fn launch(exe: &Path, args: &[OsString], directory: &Path) -> io::Result<Child> {
-    Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .arg("server")
         .args(args)
-        .env(DIRECTORY, directory)
-        .spawn()
+        .env(DIRECTORY, directory);
+    if let Some(password) = handoff_password() {
+        command.env(PASSWORD, password);
+    }
+    command.spawn()
 }
 
 fn stop(child: &mut Child) {
@@ -238,13 +276,15 @@ fn wait_ready(ready: &Path, child: &mut Child) -> io::Result<()> {
     }
 }
 
+/// Hands over the previous server's password once, only to a server started by the update helper.
 pub(super) fn restart_password() -> Option<String> {
-    std::env::var_os(DIRECTORY)?;
-    std::env::var(PASSWORD).ok()
+    let handoff = HANDOFF.get()?;
+    handoff.directory.as_ref()?;
+    handoff.password.lock().ok()?.take()
 }
 
 pub(super) fn mark_ready() -> io::Result<()> {
-    if let Some(directory) = std::env::var_os(DIRECTORY).map(PathBuf::from) {
+    if let Some(directory) = handoff_directory().map(Path::to_path_buf) {
         let expected = std::env::current_exe()?;
         if directory.parent() != expected.parent()
             || !directory

@@ -11,6 +11,8 @@ use std::{ffi::OsString, path::Path};
 type AppResult = Result<(), Box<dyn std::error::Error>>;
 
 fn main() -> AppResult {
+    // 更新時の一時的な環境変数を、他のスレッドより先に片付ける。
+    update::take_environment();
     #[cfg(windows)]
     ruvnc::platform::windows::console::attach_parent();
     let result = run();

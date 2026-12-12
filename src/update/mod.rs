@@ -262,6 +262,12 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+/// Removes the update handoff variables from the environment. Call first in main.
+pub fn take_environment() {
+    #[cfg(windows)]
+    windows::take_environment();
+}
+
 pub fn restart_password() -> Option<String> {
     #[cfg(windows)]
     return windows::restart_password();
