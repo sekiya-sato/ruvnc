@@ -21,7 +21,7 @@ for (let n = 1; n <= 12; n++) KEYSYMS[`F${n}`] = 0xffbe + n - 1;
 const MODIFIERS = { ctrl: 0xffe3, alt: 0xffe9, shift: 0xffe1 };
 const BUTTON_KEYS = {
   win: 0xffeb, esc: 0xff1b, tab: 0xff09, left: 0xff51, up: 0xff52, right: 0xff53,
-  down: 0xff54, del: 0xffff,
+  down: 0xff54, bs: 0xff08, del: 0xffff,
 };
 
 const view = { width: 0, height: 0, scale: 1, x: 0, y: 0 };
