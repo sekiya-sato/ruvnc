@@ -1,7 +1,9 @@
+use std::collections::VecDeque;
 use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use ruvnc::platform::windows::video::{GpuFrame, ScreenDecoder};
@@ -60,8 +62,10 @@ impl Frame {
     }
 }
 
+/// 受け取った画面を、表示する時刻まで置いておく。遅延 0 なら最新の 1 枚だけを残す。
+/// 音声に合わせて表示を遅らせるときは、受信時刻付きで並べ、遅延を過ぎたものから表示する。
 pub(super) struct FrameStream {
-    pending: Arc<Mutex<Option<io::Result<Frame>>>>,
+    pending: Arc<Mutex<DelayQueue<Frame>>>,
     socket: TcpStream,
     worker: Option<JoinHandle<()>>,
     #[cfg(windows)]
@@ -71,8 +75,8 @@ pub(super) struct FrameStream {
 impl FrameStream {
     pub(super) fn start(mut client: Client) -> io::Result<Self> {
         // Decoding always advances to preserve CopyRect and zlib state. Only presentation can
-        // skip superseded frames. Keeping a single slot avoids blocking the network on the UI.
-        let pending = Arc::new(Mutex::new(None::<io::Result<Frame>>));
+        // skip superseded frames or wait for its delay, so the network never waits on the UI.
+        let pending = Arc::new(Mutex::new(DelayQueue::default()));
         let producer = pending.clone();
         let socket = client.socket().try_clone()?;
         #[cfg(windows)]
@@ -88,25 +92,21 @@ impl FrameStream {
                 let result = read_windows_frames(&mut client, &producer, &fallback);
                 #[cfg(windows)]
                 if let Err(error) = result {
-                    *producer.lock().unwrap() = Some(Err(error));
+                    producer.lock().unwrap().fail(error);
                 }
                 #[cfg(not(windows))]
                 loop {
                     match client.update(true) {
                         Ok(image) => {
                             sequence += 1;
-                            let mut next = producer.lock().unwrap();
-                            let mut pixels = next
-                                .take()
-                                .and_then(Result::ok)
-                                .and_then(|frame| Arc::try_unwrap(frame.pixels).ok())
-                                .unwrap_or_default();
-                            pixels.clear();
+                            let mut queue = producer.lock().unwrap();
+                            let mut pixels = queue.spare_pixels();
                             pixels.extend_from_slice(image);
-                            *next = Some(Ok(Frame::snapshot(&client, pixels, sequence)));
+                            let frame = Frame::snapshot(&client, pixels, sequence);
+                            queue.push(frame, Instant::now());
                         }
                         Err(error) => {
-                            *producer.lock().unwrap() = Some(Err(error));
+                            producer.lock().unwrap().fail(error);
                             break;
                         }
                     }
@@ -121,8 +121,21 @@ impl FrameStream {
         })
     }
 
+    /// 表示する画面。遅延なしで、届いた最新の 1 枚。
+    #[cfg_attr(windows, allow(dead_code))]
     pub(super) fn next(&self) -> Option<io::Result<Frame>> {
-        self.pending.lock().unwrap().take()
+        self.next_delayed(Duration::ZERO)
+    }
+
+    /// `delay` より前に届いた画面のうち最新の 1 枚。それより古いものは捨てる。
+    pub(super) fn next_delayed(&self, delay: Duration) -> Option<io::Result<Frame>> {
+        self.pending.lock().unwrap().take(delay, Instant::now())
+    }
+
+    /// 置いてある画面を、遅延を待たずに表示させる (再表示のとき)。
+    #[cfg(windows)]
+    pub(super) fn skip_delay(&self) {
+        self.pending.lock().unwrap().skip_delay();
     }
 
     #[cfg(windows)]
@@ -131,10 +144,159 @@ impl FrameStream {
     }
 }
 
+/// 遅延のために置いておく画面の上限 (バイト)。1080p の画素で約 32 枚、600 ms で 50 FPS 分。
+/// 超えるときは、間隔の詰まった画面から間引く。
+const MAX_QUEUED_BYTES: usize = 256 << 20;
+/// 置いておく画面の枚数の上限。
+const MAX_QUEUED_FRAMES: usize = 120;
+/// 使い回す画素のバッファの数。
+const SPARE_BUFFERS: usize = 2;
+
+/// 遅延キューに置く画面。
+trait Queued {
+    fn dimensions(&self) -> (u16, u16);
+    /// 置いておくのにかかるメモリー (バイト)。
+    fn cost(&self) -> usize;
+    /// 使い終わった画素のバッファ。ほかで使っていれば `None`。
+    fn into_pixels(self) -> Option<Vec<u32>>;
+}
+
+impl Queued for Frame {
+    fn dimensions(&self) -> (u16, u16) {
+        (self.width, self.height)
+    }
+
+    fn cost(&self) -> usize {
+        #[cfg(windows)]
+        if self.video.is_some() {
+            // GPU の NV12 テクスチャ。
+            return usize::from(self.width) * usize::from(self.height) * 3 / 2;
+        }
+        self.pixels.len() * 4
+    }
+
+    fn into_pixels(self) -> Option<Vec<u32>> {
+        Arc::try_unwrap(self.pixels).ok()
+    }
+}
+
+struct Entry<T> {
+    received: Instant,
+    /// 遅延を待たずに表示する (解像度が変わった画面と、再表示のとき)。
+    immediate: bool,
+    frame: T,
+}
+
+struct DelayQueue<T> {
+    entries: VecDeque<Entry<T>>,
+    error: Option<io::Error>,
+    /// 表示側が最後に求めた遅延。
+    delay: Duration,
+    spare: Vec<Vec<u32>>,
+    /// 最後に届いた画面の大きさ。
+    size: Option<(u16, u16)>,
+}
+
+impl<T> Default for DelayQueue<T> {
+    fn default() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            error: None,
+            delay: Duration::ZERO,
+            spare: Vec::new(),
+            size: None,
+        }
+    }
+}
+
+impl<T: Queued> DelayQueue<T> {
+    fn spare_pixels(&mut self) -> Vec<u32> {
+        let mut pixels = self.spare.pop().unwrap_or_default();
+        pixels.clear();
+        pixels
+    }
+
+    fn recycle(&mut self, frame: T) {
+        if self.spare.len() < SPARE_BUFFERS
+            && let Some(pixels) = frame.into_pixels()
+        {
+            self.spare.push(pixels);
+        }
+    }
+
+    fn fail(&mut self, error: io::Error) {
+        self.error = Some(error);
+    }
+
+    fn push(&mut self, frame: T, now: Instant) {
+        let size = frame.dimensions();
+        // 解像度や画面の配置が変わったら、古い大きさの画面は表示せず、新しい画面をすぐ出す。
+        // 入力の座標を新しい画面に合わせるため。
+        let resized = self.size.is_some_and(|previous| previous != size);
+        self.size = Some(size);
+        if resized || self.delay.is_zero() {
+            while let Some(old) = self.entries.pop_front() {
+                self.recycle(old.frame);
+            }
+        }
+        self.entries.push_back(Entry {
+            received: now,
+            immediate: resized,
+            frame,
+        });
+        self.thin_out();
+    }
+
+    /// 上限を超えたら、捨てても前後の間隔が最も短く済む画面を捨てる。次に出す最古の画面と
+    /// 最新の画面は残す。
+    fn thin_out(&mut self) {
+        let mut total: usize = self.entries.iter().map(|entry| entry.frame.cost()).sum();
+        while self.entries.len() > 2
+            && (total > MAX_QUEUED_BYTES || self.entries.len() > MAX_QUEUED_FRAMES)
+        {
+            let index = (1..self.entries.len() - 1)
+                .min_by_key(|&index| {
+                    self.entries[index + 1]
+                        .received
+                        .duration_since(self.entries[index - 1].received)
+                })
+                .unwrap_or(1);
+            let removed = self.entries.remove(index).unwrap();
+            if removed.immediate {
+                self.entries[index].immediate = true;
+            }
+            total -= removed.frame.cost();
+            self.recycle(removed.frame);
+        }
+    }
+
+    fn take(&mut self, delay: Duration, now: Instant) -> Option<io::Result<T>> {
+        self.delay = delay;
+        if let Some(error) = self.error.take() {
+            return Some(Err(error));
+        }
+        let due = self
+            .entries
+            .iter()
+            .rposition(|entry| entry.immediate || entry.received + delay <= now)?;
+        for _ in 0..due {
+            let old = self.entries.pop_front().unwrap();
+            self.recycle(old.frame);
+        }
+        self.entries.pop_front().map(|entry| Ok(entry.frame))
+    }
+
+    fn skip_delay(&mut self) {
+        for entry in &mut self.entries {
+            entry.immediate = true;
+        }
+    }
+}
+
 #[cfg(windows)]
 fn read_windows_frames(
     client: &mut Client,
-    producer: &Mutex<Option<io::Result<Frame>>>,
+    producer: &Mutex<DelayQueue<Frame>>,
     fallback: &AtomicBool,
 ) -> io::Result<()> {
     let mut decoder = if client.gpu_requested() {
@@ -176,19 +338,14 @@ fn read_windows_frames(
             frame = None;
         }
         sequence += 1;
-        let mut next = producer.lock().unwrap();
-        let mut pixels = next
-            .take()
-            .and_then(Result::ok)
-            .and_then(|frame| Arc::try_unwrap(frame.pixels).ok())
-            .unwrap_or_default();
-        pixels.clear();
+        let mut queue = producer.lock().unwrap();
+        let mut pixels = queue.spare_pixels();
         if frame.is_none() {
             pixels.extend_from_slice(client.pixels());
         }
         let mut update = Frame::snapshot(client, pixels, sequence);
         update.video = frame.clone();
-        *next = Some(Ok(update));
+        queue.push(update, Instant::now());
     }
 }
 
@@ -198,5 +355,125 @@ impl Drop for FrameStream {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq)]
+    struct Fake {
+        id: u32,
+        size: (u16, u16),
+        bytes: usize,
+    }
+
+    impl Queued for Fake {
+        fn dimensions(&self) -> (u16, u16) {
+            self.size
+        }
+        fn cost(&self) -> usize {
+            self.bytes
+        }
+        fn into_pixels(self) -> Option<Vec<u32>> {
+            None
+        }
+    }
+
+    fn fake(id: u32) -> Fake {
+        Fake {
+            id,
+            size: (1920, 1080),
+            bytes: 8 << 20,
+        }
+    }
+
+    fn take_id(queue: &mut DelayQueue<Fake>, delay: u64, now: Instant) -> Option<u32> {
+        queue
+            .take(Duration::from_millis(delay), now)
+            .map(|frame| frame.unwrap().id)
+    }
+
+    #[test]
+    fn without_delay_only_the_latest_frame_is_kept() {
+        let start = Instant::now();
+        let mut queue = DelayQueue::default();
+        for id in 0..5 {
+            queue.push(fake(id), start);
+        }
+        assert_eq!(queue.entries.len(), 1);
+        assert_eq!(take_id(&mut queue, 0, start), Some(4));
+        assert_eq!(take_id(&mut queue, 0, start), None);
+    }
+
+    #[test]
+    fn delayed_frames_wait_and_older_ones_are_skipped() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut queue = DelayQueue::default();
+        queue.take(ms(200), start);
+        for id in 0..10 {
+            queue.push(fake(id), start + ms(u64::from(id) * 33));
+        }
+        assert_eq!(take_id(&mut queue, 200, start + ms(150)), None);
+        // 0 ms と 33 ms に届いた画面のうち、新しい方を出す。
+        assert_eq!(take_id(&mut queue, 200, start + ms(233)), Some(1));
+        assert_eq!(take_id(&mut queue, 200, start + ms(240)), None);
+        assert_eq!(take_id(&mut queue, 200, start + ms(500)), Some(9));
+        assert!(queue.entries.is_empty());
+    }
+
+    #[test]
+    fn a_new_size_is_shown_at_once() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut queue = DelayQueue::default();
+        queue.take(ms(400), start);
+        queue.push(fake(0), start);
+        queue.push(fake(1), start + ms(10));
+        let mut resized = fake(2);
+        resized.size = (2560, 1440);
+        queue.push(resized, start + ms(20));
+        assert_eq!(queue.entries.len(), 1);
+        assert_eq!(take_id(&mut queue, 400, start + ms(20)), Some(2));
+    }
+
+    #[test]
+    fn skip_delay_shows_the_newest_frame() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut queue = DelayQueue::default();
+        queue.take(ms(600), start);
+        for id in 0..3 {
+            queue.push(fake(id), start + ms(u64::from(id) * 20));
+        }
+        queue.skip_delay();
+        assert_eq!(take_id(&mut queue, 600, start + ms(50)), Some(2));
+    }
+
+    #[test]
+    fn memory_limit_thins_the_closest_frames_and_keeps_the_newest() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut queue = DelayQueue::default();
+        queue.take(ms(1000), start);
+        for id in 0..60 {
+            queue.push(fake(id), start + ms(u64::from(id) * 16));
+        }
+        let total: usize = queue.entries.iter().map(|entry| entry.frame.cost()).sum();
+        assert!(total <= MAX_QUEUED_BYTES);
+        assert_eq!(queue.entries.back().unwrap().frame.id, 59);
+        assert_eq!(queue.entries.front().unwrap().frame.id, 0);
+    }
+
+    #[test]
+    fn errors_are_reported_without_waiting() {
+        let start = Instant::now();
+        let mut queue = DelayQueue::<Fake>::default();
+        queue.take(Duration::from_millis(400), start);
+        queue.push(fake(0), start);
+        queue.fail(io::Error::other("closed"));
+        assert!(matches!(queue.take(Duration::from_millis(400), start), Some(Err(_))));
     }
 }

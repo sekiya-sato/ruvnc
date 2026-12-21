@@ -1,18 +1,20 @@
 #[cfg(windows)]
 mod media;
 mod metadata;
+mod sync;
 #[cfg(windows)]
 mod windows;
 
 use metadata::Metadata;
 #[cfg(windows)]
 pub use media::{MediaControls, run_user_worker as run_media_worker};
+pub use sync::{AutoDelay, DELAY_CHOICES, DelayChoice, MAX_DELAY_MS, VideoDelay};
 
 use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
 };
 use tokio::{
@@ -248,6 +250,8 @@ pub(crate) async fn transmit(
 
 pub struct Playback {
     shutdown: watch::Sender<bool>,
+    /// 受け取った音声が鳴るまでの遅れ (ms)。鳴らしていなければ 0。
+    latency: Arc<AtomicU32>,
     worker: Option<std::thread::JoinHandle<()>>,
     #[cfg(windows)]
     media: watch::Receiver<Option<media::RemoteSession>>,
@@ -258,13 +262,15 @@ impl Playback {
         let (shutdown, mut stop) = watch::channel(false);
         #[cfg(windows)]
         let (publish_media, media) = watch::channel(None);
+        let latency = Arc::new(AtomicU32::new(0));
+        let measured = latency.clone();
         let worker = std::thread::Builder::new().name("ruvnc-play-audio".into()).spawn(move || {
             match crate::session::runtime() {
                 Ok(runtime) => runtime.block_on(async {
                     loop {
                         tokio::select! {
                             _ = stop.wait_for(|value| *value) => break,
-                            result = receive(&peer, controls, #[cfg(windows)] &publish_media) => if let Err(error) = result { crate::log_error!("Audio playback: {error}"); },
+                            result = receive(&peer, controls, &measured, #[cfg(windows)] &publish_media) => if let Err(error) = result { crate::log_error!("Audio playback: {error}"); },
                         }
                         tokio::select! {
                             _ = stop.wait_for(|value| *value) => break,
@@ -277,10 +283,16 @@ impl Playback {
         })?;
         Ok(Self {
             shutdown,
+            latency,
             worker: Some(worker),
             #[cfg(windows)]
             media,
         })
+    }
+
+    /// 受け取った音声が鳴るまでの遅れ (ms)。ジッターバッファと再生デバイスにためた量。
+    pub fn latency_ms(&self) -> u32 {
+        self.latency.load(Ordering::Relaxed)
     }
 
     #[cfg(windows)]
@@ -304,6 +316,7 @@ impl Drop for Playback {
 async fn receive(
     peer: &AudioPeer,
     controls: bool,
+    latency: &Arc<AtomicU32>,
     #[cfg(windows)] media_state: &watch::Sender<Option<media::RemoteSession>>,
 ) -> io::Result<()> {
     let (mut stream, controls, tagged) = peer.connect(cfg!(windows) && controls).await?;
@@ -347,11 +360,14 @@ async fn receive(
             std::time::Instant::now(),
         )));
         let render_queue = queue.clone();
+        let render_latency = latency.clone();
         let (done, mut finished) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
             .name("ruvnc-render-audio".into())
             .spawn(move || {
-                let _ = done.send(windows::render(flag, render_queue));
+                let result = windows::render(flag, render_queue, &render_latency);
+                render_latency.store(0, Ordering::Relaxed);
+                let _ = done.send(result);
             })?;
         let mut decoder = rusty_opus::OpusDecoder::new(48_000, 2).map_err(io::Error::other)?;
         let mut samples = [0.0; SAMPLES];
@@ -403,7 +419,7 @@ async fn receive(
     }
     #[cfg(not(windows))]
     {
-        let _ = (controls, tagged);
+        let _ = (controls, tagged, latency);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "WASAPI requires Windows",
@@ -444,6 +460,16 @@ impl JitterBuffer {
     pub(crate) fn reset(&mut self) {
         self.samples.clear();
         self.playing = false;
+    }
+
+    /// Audio waiting here, in milliseconds. While buffering, the amount playback waits for.
+    pub(crate) fn delay_ms(&self) -> u32 {
+        let samples = if self.playing {
+            self.samples.len()
+        } else {
+            self.target * SAMPLES
+        };
+        (samples / (SAMPLES / 20)) as u32
     }
 
     /// Fills `out` with interleaved samples, or silence while buffering.
@@ -663,6 +689,21 @@ mod tests {
             buffer.push(&[0.0; SAMPLES]);
         }
         assert_eq!(buffer.samples.len(), (START_TARGET + HEADROOM) * SAMPLES);
+    }
+
+    #[test]
+    fn delay_reports_the_target_while_buffering_then_what_is_queued() {
+        let start = Instant::now();
+        let mut buffer = JitterBuffer::new(start);
+        assert_eq!(buffer.delay_ms(), 100);
+        for _ in 0..6 {
+            buffer.push(&[0.1; SAMPLES]);
+        }
+        let mut out = [0.0; SAMPLES];
+        buffer.pull(&mut out, start);
+        assert_eq!(buffer.delay_ms(), 100);
+        buffer.pull(&mut out, start);
+        assert_eq!(buffer.delay_ms(), 80);
     }
 
     #[test]

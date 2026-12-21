@@ -54,6 +54,34 @@ fn upscale_nearest(source: &[u32], width: usize, factor: usize, out: &mut Vec<u3
     }
 }
 
+/// 今の表示の遅延。音声がなければ、またはファイル転送モードの間は遅らせない。
+fn presentation_delay(
+    setting: Option<&ruvnc::audio::VideoDelay>,
+    audio: Option<&ruvnc::audio::Playback>,
+    file_mode: bool,
+    auto: &mut ruvnc::audio::AutoDelay,
+    elapsed: std::time::Duration,
+) -> std::time::Duration {
+    use ruvnc::audio::DelayChoice;
+
+    let (Some(setting), Some(audio)) = (setting, audio) else {
+        return std::time::Duration::ZERO;
+    };
+    let ms = match setting.choice() {
+        DelayChoice::Auto if !file_mode => auto.follow(audio.latency_ms(), elapsed),
+        DelayChoice::Fixed(ms) if !file_mode => {
+            auto.reset();
+            ms
+        }
+        _ => {
+            auto.reset();
+            0
+        }
+    };
+    setting.set_effective_ms(ms);
+    std::time::Duration::from_millis(u64::from(ms))
+}
+
 pub(super) struct ReconnectTarget(PathBuf);
 
 impl ReconnectTarget {
@@ -91,6 +119,8 @@ pub(super) struct ViewerSession<'a> {
     pub(super) transfer_warn: u64,
     pub(super) view_only: bool,
     pub(super) audio_playback: Option<&'a ruvnc::audio::Playback>,
+    /// 音声に合わせて映像の表示を遅らせる初期値。音声を受けるときだけ使う。
+    pub(super) video_delay: ruvnc::audio::DelayChoice,
     pub(super) clipboard: bool,
     pub(super) stats: bool,
     pub(super) update_peer: Option<ruvnc::update::UpdatePeer>,
@@ -111,6 +141,7 @@ pub(super) fn window(
         transfer_warn,
         view_only,
         audio_playback,
+        video_delay,
         clipboard,
         stats,
         update_peer,
@@ -163,6 +194,8 @@ pub(super) fn window(
     let remote = client.input_sender();
     let sharing = ClipboardSharing::start(&mut client, clipboard, view_only);
     let transfer = transfer.filter(|_| !view_only).map(Arc::new);
+    let video_delay =
+        audio_playback.map(|_| Arc::new(ruvnc::audio::VideoDelay::new(video_delay)));
     let mut controls = Controls::install(
         &window,
         current.width,
@@ -171,6 +204,7 @@ pub(super) fn window(
         MenuItems {
             updates: update_peer.is_some(),
             file_mode: transfer.is_some(),
+            video_delay: video_delay.clone(),
         },
         sharing.as_ref().map(|sharing| sharing.enabled.clone()),
         current.virtual_desktops.clone(),
@@ -214,6 +248,8 @@ pub(super) fn window(
     let mut speed = 0.0;
     let mut prescale = 1_usize;
     let mut spare_buffer = Vec::new();
+    let mut auto_delay = ruvnc::audio::AutoDelay::default();
+    let mut delay_checked = Instant::now();
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let (mut start, mut presented, mut last_sequence) = (Instant::now(), 0_u64, 0_u64);
         let mut stats_bytes = traffic.bytes().1;
@@ -229,7 +265,14 @@ pub(super) fn window(
                 ruvnc::log_error!("Remote media controls: {error}");
                 media_controls = None;
             }
-            let next = match frames.next() {
+            let delay = presentation_delay(
+                video_delay.as_deref(),
+                audio_playback,
+                controls.file_mode(),
+                &mut auto_delay,
+                std::mem::replace(&mut delay_checked, Instant::now()).elapsed(),
+            );
+            let next = match frames.next_delayed(delay) {
                 Some(Ok(image)) => Some(image),
                 Some(Err(error)) if updating.is_some() => {
                     connection_error = Some(error);
@@ -388,6 +431,7 @@ pub(super) fn window(
                         }
                         connection_error = Some(error);
                     }
+                    frames.skip_delay();
                     repaint = true;
                     controls.repaint();
                 }
@@ -409,8 +453,15 @@ pub(super) fn window(
                     let paced = current
                         .paced_rate
                         .map_or_else(|| "制限なし".to_owned(), |rate| format!("{rate:.1} 回/s"));
+                    let audio = audio_playback.map_or_else(String::new, |audio| {
+                        format!(
+                            "\n音声の遅れ  {} ms\n映像遅延  {} ms",
+                            audio.latency_ms(),
+                            delay.as_millis()
+                        )
+                    });
                     let status = format!(
-                        "サーバー  {host}\nポート  {port}\n接続状態  接続中\n解像度  {} × {}\nエンコード  {}\nJPEG 画質  {quality}\n受信速度  {speed:.1} kbit/s\n回線の推定  {link}\n更新の上限  {paced}\n受信  {updates:.1} 更新/s\n表示  {fps:.1} FPS\n\nRFB 送信  {sent} B\nRFB 受信  {received} B\n\n{versions}",
+                        "サーバー  {host}\nポート  {port}\n接続状態  接続中\n解像度  {} × {}\nエンコード  {}\nJPEG 画質  {quality}\n受信速度  {speed:.1} kbit/s\n回線の推定  {link}\n更新の上限  {paced}\n受信  {updates:.1} 更新/s\n表示  {fps:.1} FPS{audio}\n\nRFB 送信  {sent} B\nRFB 受信  {received} B\n\n{versions}",
                         current.width, current.height, current.encoding
                     );
                     controls.show_info("ruVNC Status", &status);

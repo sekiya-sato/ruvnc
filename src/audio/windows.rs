@@ -206,7 +206,11 @@ pub(super) fn capture(
     Ok(())
 }
 
-pub(super) fn render(stop: Arc<AtomicBool>, queue: Queue) -> io::Result<()> {
+pub(super) fn render(
+    stop: Arc<AtomicBool>,
+    queue: Queue,
+    latency: &std::sync::atomic::AtomicU32,
+) -> io::Result<()> {
     let _com = Com::start()?;
     let mut endpoint = Endpoint::open(Direction::Render)?;
     let render = endpoint
@@ -230,7 +234,14 @@ pub(super) fn render(stop: Arc<AtomicBool>, queue: Queue) -> io::Result<()> {
         let frames = available.min(FRAMES.saturating_sub(queued));
         if frames > 0 {
             samples.resize(frames * 2, 0.0);
-            queue.lock().unwrap().pull(&mut samples, Instant::now());
+            let buffered = {
+                let mut queue = queue.lock().unwrap();
+                queue.pull(&mut samples, Instant::now());
+                queue.delay_ms()
+            };
+            // 再生デバイスに積んだ分 (48 kHz) も、これから鳴る遅れに含める。
+            let device = ((queued + frames) * 1000 / 48_000) as u32;
+            latency.store(buffered + device, Ordering::Relaxed);
             bytes.clear();
             for sample in &samples {
                 bytes.extend_from_slice(&sample.to_le_bytes());

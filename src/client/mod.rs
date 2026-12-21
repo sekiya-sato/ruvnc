@@ -33,7 +33,7 @@ pub fn run(
     };
     if matches!(target_override.as_deref(), Some("-h" | "--help")) {
         println!(
-            "ruvnc client [host[:display] | host::port] [--encoding auto|raw|zrle|tight|gpu] [--quality 0-9 | --lossless] [--adaptive-quality|--no-adaptive-quality] [--min-quality 0-9] [--stats|--no-stats] [--log-file FILE] [--password PASSWORD] [--view-only|--no-view-only] [--clipboard|--no-clipboard] [--snapshot FILE.ppm]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--audio [--audio-port PORT] | --no-audio] [--update-signature FILE | --update-server]\nWake-on-LAN: --wake MAC | --no-wake"
+            "ruvnc client [host[:display] | host::port] [--encoding auto|raw|zrle|tight|gpu] [--quality 0-9 | --lossless] [--adaptive-quality|--no-adaptive-quality] [--min-quality 0-9] [--stats|--no-stats] [--log-file FILE] [--password PASSWORD] [--view-only|--no-view-only] [--clipboard|--no-clipboard] [--snapshot FILE.ppm]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--audio [--audio-port PORT] [--video-delay off|auto|MS] | --no-audio] [--update-signature FILE | --update-server]\nWake-on-LAN: --wake MAC | --no-wake"
         );
         return Ok(());
     }
@@ -74,6 +74,12 @@ pub fn run(
     let mut tls = ruvnc::session::TlsFiles::from(config.tls);
     let mut audio = config.audio;
     let mut audio_port = config.audio_port;
+    let mut video_delay = config
+        .video_delay
+        .as_ref()
+        .map(|value| value.choice())
+        .transpose()?
+        .unwrap_or_default();
     let mut signature = config.update_signature;
     let mut update_now = false;
     let mut wake_mac = config.wake_mac;
@@ -109,6 +115,9 @@ pub fn run(
                 audio_port = None;
             }
             "--audio-port" => audio_port = Some(args.next().ok_or("missing audio port")?.parse()?),
+            "--video-delay" => {
+                video_delay = args.next().ok_or("missing video delay")?.parse()?
+            }
             "--update-signature" => {
                 signature = Some(args.next().ok_or("missing release signature")?.into())
             }
@@ -256,6 +265,7 @@ pub fn run(
                 transfer_warn,
                 view_only,
                 audio_playback: audio_playback.as_ref(),
+                video_delay,
                 clipboard,
                 stats,
                 update_peer,
@@ -265,12 +275,20 @@ pub fn run(
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let _ = (clipboard, audio_peer, transfer, versions);
+        let _ = (clipboard, audio_peer, transfer, versions, video_delay);
         portable::window(client, &title, view_only, stats)
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        let _ = (title, versions, view_only, clipboard, audio_peer, transfer);
+        let _ = (
+            title,
+            versions,
+            view_only,
+            clipboard,
+            audio_peer,
+            transfer,
+            video_delay,
+        );
         Err("the GUI is unavailable on this platform; use --snapshot".into())
     }
 }

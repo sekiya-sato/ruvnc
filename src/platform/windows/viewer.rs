@@ -30,6 +30,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
+use crate::audio::{DELAY_CHOICES, DelayChoice, VideoDelay};
 use crate::rfb::{Input, InputSender, VirtualDesktops};
 
 use super::input::{
@@ -48,8 +49,13 @@ const CLIPBOARD_COMMAND: usize = 105;
 const REFRESH_COMMAND: usize = 106;
 const VIRTUAL_DESKTOP_COMMAND: usize = 107;
 const FILE_MODE_COMMAND: usize = 108;
+const VIDEO_DELAY_COMMAND: usize = 109;
 /// 仮想デスクトップの一覧から選ぶ項目の ID (先頭)。
 const DESKTOP_ITEMS: usize = 300;
+/// 映像遅延のポップアップの項目。固定の量は `DELAY_FIXED + ms`。
+const DELAY_OFF: usize = 400;
+const DELAY_AUTO: usize = 401;
+const DELAY_FIXED: usize = 1000;
 const PREVIOUS_DESKTOP: usize = 290;
 const NEXT_DESKTOP: usize = 291;
 const TASK_VIEW: usize = 292;
@@ -212,6 +218,8 @@ struct State {
     desktops: Option<Arc<VirtualDesktops>>,
     /// ファイル転送モードのオン/オフ。None ならメニューに出さない。
     file_mode: Option<bool>,
+    /// 音声に合わせる映像遅延。None (音声なし) ならメニューに出さない。
+    video_delay: Option<Arc<VideoDelay>>,
     /// Ctrl+C と Ctrl+V を押したままか。キーリピートで何度も転送しないため。
     copy_held: bool,
     paste_held: bool,
@@ -533,6 +541,8 @@ pub struct MenuItems {
     pub updates: bool,
     /// ファイル転送モード。
     pub file_mode: bool,
+    /// 音声に合わせる映像遅延。音声を受けるときだけ渡す。
+    pub video_delay: Option<Arc<VideoDelay>>,
 }
 
 impl Controls {
@@ -545,7 +555,11 @@ impl Controls {
         clipboard: Option<Arc<AtomicBool>>,
         desktops: Option<Arc<VirtualDesktops>>,
     ) -> io::Result<Self> {
-        let MenuItems { updates, file_mode } = items;
+        let MenuItems {
+            updates,
+            file_mode,
+            video_delay,
+        } = items;
         let hwnd = HWND(window.get_window_handle());
         let mut state = Box::new(State {
             width,
@@ -567,6 +581,7 @@ impl Controls {
             clipboard,
             desktops,
             file_mode: file_mode.then_some(false),
+            video_delay,
             copy_held: false,
             paste_held: false,
             fonts: None,
@@ -586,6 +601,9 @@ impl Controls {
             }
             if state.file_mode.is_some() {
                 items.push(FILE_MODE_COMMAND);
+            }
+            if state.video_delay.is_some() {
+                items.push(VIDEO_DELAY_COMMAND);
             }
             if updates {
                 items.push(UPDATE_COMMAND);
@@ -1093,6 +1111,11 @@ impl State {
                 toggle(self.clipboard.as_ref()?.load(Ordering::Relaxed)),
             ),
             FILE_MODE_COMMAND => ('\u{E8C8}', None, toggle(self.file_mode?)),
+            VIDEO_DELAY_COMMAND => (
+                '\u{E916}',
+                None,
+                toggle(self.video_delay.as_ref()?.choice() != DelayChoice::Off),
+            ),
             UPDATE_COMMAND => ('\u{E777}', None, Look::Normal),
             STATUS_COMMAND => ('\u{E9D9}', None, Look::Normal),
             FILE_COMMAND => ('\u{E8B7}', None, Look::Normal),
@@ -1129,6 +1152,16 @@ impl State {
                 "ファイル転送モード {} (Ctrl+C / Ctrl+V でファイルを接続先とやり取り)",
                 on_off(self.file_mode?)
             ),
+            VIDEO_DELAY_COMMAND => {
+                let delay = self.video_delay.as_ref()?;
+                match delay.choice() {
+                    DelayChoice::Off => "映像遅延 Off (音声に合わせて映像を遅らせる)".to_owned(),
+                    DelayChoice::Auto => {
+                        format!("映像遅延 自動 (いま約 {} ms)", delay.effective_ms())
+                    }
+                    DelayChoice::Fixed(ms) => format!("映像遅延 {ms} ms"),
+                }
+            }
             UPDATE_COMMAND => "サーバ更新 (このクライアントの版をサーバーへ送る)".to_owned(),
             STATUS_COMMAND => "接続状態 (Status)".to_owned(),
             FILE_COMMAND => "ファイル転送 (File)".to_owned(),
@@ -1259,6 +1292,80 @@ impl State {
             }
             _ => (),
         }
+    }
+
+    /// 映像遅延の選択肢を、メニューバーの項目の下に出す。
+    fn choose_video_delay(&mut self, hwnd: HWND) {
+        let Some(delay) = self.video_delay.clone() else {
+            return;
+        };
+        let Some(rect) = menu_item_rect(hwnd, VIDEO_DELAY_COMMAND) else {
+            return;
+        };
+        let Ok(popup) = (unsafe { CreatePopupMenu() }) else {
+            return;
+        };
+        let choice = delay.choice();
+        let wide = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let mut fixed = DELAY_CHOICES.to_vec();
+        // 設定で選択肢にない量を指定していれば、それも並べる。
+        if let DelayChoice::Fixed(ms) = choice
+            && !fixed.contains(&ms)
+        {
+            fixed.push(ms);
+            fixed.sort_unstable();
+        }
+        let auto_label = if choice == DelayChoice::Auto {
+            format!("自動 (いま約 {} ms)", delay.effective_ms())
+        } else {
+            "自動 (音声のバッファに合わせる)".to_owned()
+        };
+        let mut items = vec![
+            (DELAY_OFF, "オフ".to_owned(), choice == DelayChoice::Off),
+            (DELAY_AUTO, auto_label, choice == DelayChoice::Auto),
+        ];
+        items.extend(fixed.into_iter().map(|ms| {
+            (
+                DELAY_FIXED + ms as usize,
+                format!("{ms} ms"),
+                choice == DelayChoice::Fixed(ms),
+            )
+        }));
+        let selected = (|| -> windows::core::Result<u32> {
+            for (index, (id, text, checked)) in items.iter().enumerate() {
+                let flags = if *checked {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                let text = wide(text);
+                unsafe { AppendMenuW(popup, flags, *id, PCWSTR(text.as_ptr()))? };
+                if index == 1 {
+                    unsafe { AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null())? };
+                }
+            }
+            Ok(unsafe {
+                TrackPopupMenu(
+                    popup,
+                    TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY,
+                    rect.left,
+                    rect.bottom,
+                    None,
+                    hwnd,
+                    None,
+                )
+            }
+            .0 as u32)
+        })();
+        let _ = unsafe { DestroyMenu(popup) };
+        let next = match selected.map(|id| id as usize) {
+            Ok(DELAY_OFF) => DelayChoice::Off,
+            Ok(DELAY_AUTO) => DelayChoice::Auto,
+            Ok(id) if id > DELAY_FIXED => DelayChoice::Fixed((id - DELAY_FIXED) as u32),
+            _ => return,
+        };
+        delay.set_choice(next);
+        let _ = unsafe { DrawMenuBar(hwnd) };
     }
 
     fn release(&mut self) {
@@ -1409,6 +1516,10 @@ unsafe extern "system" fn callback(
         }
         if wparam.0 & 0xffff == VIRTUAL_DESKTOP_COMMAND {
             state.choose_desktop(hwnd);
+            return LRESULT(0);
+        }
+        if wparam.0 & 0xffff == VIDEO_DELAY_COMMAND {
+            state.choose_video_delay(hwnd);
             return LRESULT(0);
         }
         if let Some(command) = match wparam.0 & 0xffff {

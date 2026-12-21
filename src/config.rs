@@ -73,6 +73,8 @@ pub struct ClientConfig {
     pub lossless: bool,
     pub audio: bool,
     pub audio_port: Option<u16>,
+    /// 音声に合わせて映像の表示を遅らせる。"off"、"auto"、または 0–1000 (ms)。省略時はオフ。
+    pub video_delay: Option<VideoDelaySetting>,
     pub view_only: bool,
     /// クリップボード共有の初期状態。省略時は有効。メニューで切り替えられる。
     pub clipboard: Option<bool>,
@@ -93,6 +95,23 @@ pub struct ClientConfig {
     pub transfer_warn_mb: Option<u64>,
     #[serde(flatten)]
     pub(crate) unknown: Unknown,
+}
+
+/// `video_delay` は文字列 ("off" / "auto") でも数値 (ms) でも書ける。
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum VideoDelaySetting {
+    Milliseconds(u32),
+    Text(String),
+}
+
+impl VideoDelaySetting {
+    pub fn choice(&self) -> Result<ruvnc::audio::DelayChoice, String> {
+        match self {
+            Self::Milliseconds(ms) => ms.to_string().parse(),
+            Self::Text(text) => text.parse(),
+        }
+    }
 }
 
 #[cfg(not(windows))]
