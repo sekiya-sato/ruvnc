@@ -4,3 +4,4 @@ ruvnc-update-*/
 /tmp/
 /graphify-out/
 /web/dist/
+/.codegraph/
