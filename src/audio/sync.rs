@@ -6,8 +6,8 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-/// ツールバーで選べる固定の遅延 (ms)。
-pub const DELAY_CHOICES: [u32; 5] = [100, 200, 300, 400, 600];
+/// ツールバーで選べる固定の遅延 (ms)。100〜500 ms を 50 ms 刻みで。
+pub const DELAY_CHOICES: [u32; 9] = [100, 150, 200, 250, 300, 350, 400, 450, 500];
 /// 設定で指定できる固定の遅延の上限 (ms)。
 pub const MAX_DELAY_MS: u32 = 1000;
 /// 自動で合わせるときの上限 (ms)。音声のバッファの上限 (400 ms + 余裕) と再生デバイスの分。

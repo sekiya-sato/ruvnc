@@ -37,6 +37,7 @@ use super::input::{
     ALT, CONTROL, DELETE, ESCAPE, INJECTION_MARKER, TAB, WIN, is_ime_key, viewer_keysym,
 };
 use super::menu_bar::{self, Fonts, Look, Tooltip};
+use super::modeless::{DialogTask, PopupItem, popup_menu};
 
 const SUBCLASS_ID: usize = 1;
 const HOOKED_KEY: u32 = WM_APP + 1;
@@ -56,6 +57,8 @@ const DESKTOP_ITEMS: usize = 300;
 const DELAY_OFF: usize = 400;
 const DELAY_AUTO: usize = 401;
 const DELAY_FIXED: usize = 1000;
+/// ポップアップメニューで選ばれた項目 (wparam に ID) を、ビューアーのスレッドで受け取る。
+const POPUP_CHOSEN: u32 = WM_APP + 0x52;
 const PREVIOUS_DESKTOP: usize = 290;
 const NEXT_DESKTOP: usize = 291;
 const TASK_VIEW: usize = 292;
@@ -192,6 +195,8 @@ pub struct Controls {
     /// 外す前の IME。閉じるときに戻す。
     ime: HIMC,
     state: Box<State>,
+    /// 開いている知らせ (別のスレッドのメッセージボックス)。
+    notices: Vec<DialogTask<()>>,
 }
 
 struct State {
@@ -220,6 +225,8 @@ struct State {
     file_mode: Option<bool>,
     /// 音声に合わせる映像遅延。None (音声なし) ならメニューに出さない。
     video_delay: Option<Arc<VideoDelay>>,
+    /// 開いているポップアップメニュー。
+    popup: Option<DialogTask<()>>,
     /// Ctrl+C と Ctrl+V を押したままか。キーリピートで何度も転送しないため。
     copy_held: bool,
     paste_held: bool,
@@ -582,6 +589,7 @@ impl Controls {
             desktops,
             file_mode: file_mode.then_some(false),
             video_delay,
+            popup: None,
             copy_held: false,
             paste_held: false,
             fonts: None,
@@ -674,6 +682,7 @@ impl Controls {
             hook,
             ime,
             state,
+            notices: Vec::new(),
         })
     }
 
@@ -809,35 +818,41 @@ impl Controls {
         }
     }
 
-    pub fn show_info(&self, title: &str, message: &str) {
+    /// 知らせを出す。閉じるのを待たず、その間も画面の表示を続ける。
+    pub fn show_info(&mut self, title: &str, message: &str) {
         let title: Vec<_> = title.encode_utf16().chain(Some(0)).collect();
         let message: Vec<_> = message.encode_utf16().chain(Some(0)).collect();
-        unsafe {
+        self.notices.retain(|notice| !notice.is_finished());
+        let shown = DialogTask::spawn(self.hwnd, move |owner| unsafe {
             MessageBoxW(
-                Some(self.hwnd),
+                Some(owner),
                 PCWSTR(message.as_ptr()),
                 PCWSTR(title.as_ptr()),
                 MB_OK | MB_ICONINFORMATION,
             );
+        });
+        match shown {
+            Ok(notice) => self.notices.push(notice),
+            Err(error) => crate::log_error!("Viewer dialog: {error}"),
         }
     }
 
-    pub fn choose_transfer(
+    /// ダイアログを別のスレッドで出す。結果は [`DialogTask::join`] で受け取る。
+    /// ダイアログはビューアーを所有者にして、開いている間ビューアーを無効にすること。
+    pub fn dialog<T: Send + 'static>(
         &self,
-        peer: &crate::transfer::FilePeer,
-        warning: super::SizeWarning,
-    ) -> io::Result<Option<super::Transfer>> {
-        super::file_dialog::choose(self.hwnd, peer, warning)
+        show: impl FnOnce(HWND) -> T + Send + 'static,
+    ) -> io::Result<DialogTask<T>> {
+        DialogTask::spawn(self.hwnd, show)
     }
 
-    /// ファイル転送モードのコピーと貼り付けを始めてよいか確かめる。
-    pub fn confirm_clipboard(
+    /// 転送するファイルを選ぶ。
+    pub fn choose_transfer(
         &self,
-        plan: &crate::transfer::Plan,
-        free: u64,
+        peer: Arc<crate::transfer::FilePeer>,
         warning: super::SizeWarning,
-    ) -> io::Result<bool> {
-        super::file_dialog::confirm_clipboard(self.hwnd, plan, free, warning)
+    ) -> io::Result<DialogTask<io::Result<Option<super::Transfer>>>> {
+        self.dialog(move |owner| super::file_dialog::choose(owner, &peer, warning))
     }
 
     /// ファイル転送モードがオンか。
@@ -857,17 +872,17 @@ impl Controls {
         self.state.send_chord(&[CONTROL, u32::from(b'v')]);
     }
 
-    pub fn confirm_update(&self) -> bool {
-        unsafe {
+    pub fn confirm_update(&self) -> io::Result<DialogTask<bool>> {
+        self.dialog(|owner| unsafe {
             MessageBoxW(
-                Some(self.hwnd),
+                Some(owner),
                 w!(
                     "署名付きのクライアントでサーバーを更新します。接続は一時切断されます。続けますか？"
                 ),
                 w!("サーバ更新"),
                 MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
             ) == IDYES
-        }
+        })
     }
 
     pub fn show_update_result(&self, result: &io::Result<()>) {
@@ -911,6 +926,9 @@ impl Controls {
 
 impl Drop for Controls {
     fn drop(&mut self) {
+        // 開いたままの知らせとメニューを、ビューアーより先に閉じる。
+        self.notices.clear();
+        self.state.popup = None;
         self.hook = None;
         *hook_state() = None;
         unsafe {
@@ -1229,69 +1247,32 @@ impl State {
 
     /// 仮想デスクトップの一覧とキー操作を、メニューバーの項目の下に出す。
     fn choose_desktop(&mut self, hwnd: HWND) {
-        let Some(rect) = menu_item_rect(hwnd, VIRTUAL_DESKTOP_COMMAND) else {
-            return;
-        };
-        let Ok(popup) = (unsafe { CreatePopupMenu() }) else {
-            return;
-        };
         let current = self.desktops.as_ref().and_then(|list| list.current);
-        let wide = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-        let selected = (|| -> windows::core::Result<u32> {
-            if let Some(list) = self.desktops.clone() {
-                for (index, name) in list.names.iter().enumerate() {
-                    let flags = if current == Some(index) {
-                        MF_STRING | MF_CHECKED
-                    } else if current.is_some() {
-                        MF_STRING
-                    } else {
-                        MF_STRING | MF_GRAYED
-                    };
-                    let text = wide(&format!("{}  {name}", index + 1));
-                    unsafe {
-                        AppendMenuW(popup, flags, DESKTOP_ITEMS + index, PCWSTR(text.as_ptr()))?
-                    };
-                }
-                unsafe { AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null())? };
+        let mut items = Vec::new();
+        if let Some(list) = self.desktops.as_deref() {
+            for (index, name) in list.names.iter().enumerate() {
+                items.push(PopupItem::Item {
+                    id: DESKTOP_ITEMS + index,
+                    text: format!("{}  {name}", index + 1),
+                    checked: current == Some(index),
+                    enabled: current.is_some(),
+                });
             }
-            for (id, text) in [
-                (PREVIOUS_DESKTOP, "前のデスクトップ\tCtrl+Win+←"),
-                (NEXT_DESKTOP, "次のデスクトップ\tCtrl+Win+→"),
-                (TASK_VIEW, "タスク ビュー\tWin+Tab"),
-            ] {
-                let text = wide(text);
-                unsafe { AppendMenuW(popup, MF_STRING, id, PCWSTR(text.as_ptr()))? };
-            }
-            Ok(unsafe {
-                TrackPopupMenu(
-                    popup,
-                    TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY,
-                    rect.left,
-                    rect.bottom,
-                    None,
-                    hwnd,
-                    None,
-                )
-            }
-            .0 as u32)
-        })();
-        let _ = unsafe { DestroyMenu(popup) };
-        let Ok(selected) = selected.map(|id| id as usize) else {
-            return;
-        };
-        match selected {
-            PREVIOUS_DESKTOP => self.send_chord(&[CONTROL, WIN, LEFT]),
-            NEXT_DESKTOP => self.send_chord(&[CONTROL, WIN, RIGHT]),
-            TASK_VIEW => self.send_chord(&[WIN, TAB]),
-            id if id >= DESKTOP_ITEMS => {
-                if let Some(from) = current {
-                    self.release();
-                    self.pending
-                        .extend(desktop_switch_keys(from, id - DESKTOP_ITEMS));
-                }
-            }
-            _ => (),
+            items.push(PopupItem::Separator);
         }
+        for (id, text) in [
+            (PREVIOUS_DESKTOP, "前のデスクトップ\tCtrl+Win+←"),
+            (NEXT_DESKTOP, "次のデスクトップ\tCtrl+Win+→"),
+            (TASK_VIEW, "タスク ビュー\tWin+Tab"),
+        ] {
+            items.push(PopupItem::Item {
+                id,
+                text: text.to_owned(),
+                checked: false,
+                enabled: true,
+            });
+        }
+        self.open_popup(hwnd, VIRTUAL_DESKTOP_COMMAND, items);
     }
 
     /// 映像遅延の選択肢を、メニューバーの項目の下に出す。
@@ -1299,14 +1280,7 @@ impl State {
         let Some(delay) = self.video_delay.clone() else {
             return;
         };
-        let Some(rect) = menu_item_rect(hwnd, VIDEO_DELAY_COMMAND) else {
-            return;
-        };
-        let Ok(popup) = (unsafe { CreatePopupMenu() }) else {
-            return;
-        };
         let choice = delay.choice();
-        let wide = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
         let mut fixed = DELAY_CHOICES.to_vec();
         // 設定で選択肢にない量を指定していれば、それも並べる。
         if let DelayChoice::Fixed(ms) = choice
@@ -1320,52 +1294,75 @@ impl State {
         } else {
             "自動 (音声のバッファに合わせる)".to_owned()
         };
+        let item = |id, text, checked| PopupItem::Item {
+            id,
+            text,
+            checked,
+            enabled: true,
+        };
         let mut items = vec![
-            (DELAY_OFF, "オフ".to_owned(), choice == DelayChoice::Off),
-            (DELAY_AUTO, auto_label, choice == DelayChoice::Auto),
+            item(DELAY_OFF, "オフ".to_owned(), choice == DelayChoice::Off),
+            item(DELAY_AUTO, auto_label, choice == DelayChoice::Auto),
+            PopupItem::Separator,
         ];
         items.extend(fixed.into_iter().map(|ms| {
-            (
+            item(
                 DELAY_FIXED + ms as usize,
                 format!("{ms} ms"),
                 choice == DelayChoice::Fixed(ms),
             )
         }));
-        let selected = (|| -> windows::core::Result<u32> {
-            for (index, (id, text, checked)) in items.iter().enumerate() {
-                let flags = if *checked {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING
-                };
-                let text = wide(text);
-                unsafe { AppendMenuW(popup, flags, *id, PCWSTR(text.as_ptr()))? };
-                if index == 1 {
-                    unsafe { AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null())? };
+        self.open_popup(hwnd, VIDEO_DELAY_COMMAND, items);
+    }
+
+    /// メニューバーの項目 `anchor` の下にメニューを出す。表示ループを止めないよう別の
+    /// スレッドで出し、選ばれた項目は [`POPUP_CHOSEN`] で受け取る。
+    fn open_popup(&mut self, hwnd: HWND, anchor: usize, items: Vec<PopupItem>) {
+        if self.popup.as_ref().is_some_and(|popup| !popup.is_finished()) {
+            return;
+        }
+        let Some(rect) = menu_item_rect(hwnd, anchor) else {
+            return;
+        };
+        let at = POINT {
+            x: rect.left,
+            y: rect.bottom,
+        };
+        self.popup = popup_menu(hwnd, at, items, POPUP_CHOSEN)
+            .inspect_err(|error| crate::log_error!("Viewer menu: {error}"))
+            .ok();
+    }
+
+    /// ポップアップメニューで選ばれた項目を行う。
+    fn popup_chosen(&mut self, hwnd: HWND, id: usize) {
+        match id {
+            PREVIOUS_DESKTOP => self.send_chord(&[CONTROL, WIN, LEFT]),
+            NEXT_DESKTOP => self.send_chord(&[CONTROL, WIN, RIGHT]),
+            TASK_VIEW => self.send_chord(&[WIN, TAB]),
+            DELAY_OFF | DELAY_AUTO => self.set_video_delay(hwnd, match id {
+                DELAY_OFF => DelayChoice::Off,
+                _ => DelayChoice::Auto,
+            }),
+            id if id > DELAY_FIXED => {
+                self.set_video_delay(hwnd, DelayChoice::Fixed((id - DELAY_FIXED) as u32))
+            }
+            id if id >= DESKTOP_ITEMS => {
+                let current = self.desktops.as_ref().and_then(|list| list.current);
+                if let Some(from) = current {
+                    self.release();
+                    self.pending
+                        .extend(desktop_switch_keys(from, id - DESKTOP_ITEMS));
                 }
             }
-            Ok(unsafe {
-                TrackPopupMenu(
-                    popup,
-                    TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY,
-                    rect.left,
-                    rect.bottom,
-                    None,
-                    hwnd,
-                    None,
-                )
-            }
-            .0 as u32)
-        })();
-        let _ = unsafe { DestroyMenu(popup) };
-        let next = match selected.map(|id| id as usize) {
-            Ok(DELAY_OFF) => DelayChoice::Off,
-            Ok(DELAY_AUTO) => DelayChoice::Auto,
-            Ok(id) if id > DELAY_FIXED => DelayChoice::Fixed((id - DELAY_FIXED) as u32),
-            _ => return,
-        };
-        delay.set_choice(next);
-        let _ = unsafe { DrawMenuBar(hwnd) };
+            _ => (),
+        }
+    }
+
+    fn set_video_delay(&mut self, hwnd: HWND, choice: DelayChoice) {
+        if let Some(delay) = &self.video_delay {
+            delay.set_choice(choice);
+            let _ = unsafe { DrawMenuBar(hwnd) };
+        }
     }
 
     fn release(&mut self) {
@@ -1460,6 +1457,10 @@ unsafe extern "system" fn callback(
             } else {
                 state.hide_tip(hwnd);
             }
+        }
+        POPUP_CHOSEN => {
+            state.popup_chosen(hwnd, wparam.0);
+            return LRESULT(0);
         }
         WM_TIMER if wparam.0 == TIP_TIMER => {
             if let Some(id) = state.tip_pending {
