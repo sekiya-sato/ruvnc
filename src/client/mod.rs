@@ -33,7 +33,7 @@ pub fn run(
     };
     if matches!(target_override.as_deref(), Some("-h" | "--help")) {
         println!(
-            "ruvnc client [host[:display] | host::port] [--encoding auto|raw|zrle|tight|gpu] [--quality 0-9 | --lossless] [--adaptive-quality|--no-adaptive-quality] [--min-quality 0-9] [--stats|--no-stats] [--log-file FILE] [--password PASSWORD] [--view-only|--no-view-only] [--clipboard|--no-clipboard] [--snapshot FILE.ppm]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--audio [--audio-port PORT] [--video-delay off|auto|MS] | --no-audio] [--update-signature FILE | --update-server]\nWake-on-LAN: --wake MAC | --no-wake"
+            "ruvnc client [host[:display] | host::port] [--encoding auto|raw|zrle|tight|gpu] [--quality 0-9 | --lossless] [--adaptive-quality|--no-adaptive-quality] [--min-quality 0-9] [--stats|--no-stats] [--log-file FILE] [--password PASSWORD] [--view-only|--no-view-only] [--clipboard|--no-clipboard] [--snapshot FILE.ppm]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--audio [--audio-port PORT] [--video-delay off|auto|auto-bt-small|auto-bt-medium|auto-bt-large|MS] | --no-audio] [--update-signature FILE | --update-server]\nWake-on-LAN: --wake MAC | --no-wake"
         );
         return Ok(());
     }

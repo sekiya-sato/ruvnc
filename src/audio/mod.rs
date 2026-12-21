@@ -8,7 +8,7 @@ mod windows;
 use metadata::Metadata;
 #[cfg(windows)]
 pub use media::{MediaControls, run_user_worker as run_media_worker};
-pub use sync::{AutoDelay, DELAY_CHOICES, DelayChoice, MAX_DELAY_MS, VideoDelay};
+pub use sync::{AutoDelay, Bluetooth, DELAY_CHOICES, DelayChoice, MAX_DELAY_MS, VideoDelay};
 
 use std::{
     io,

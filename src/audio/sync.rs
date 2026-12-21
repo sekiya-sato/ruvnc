@@ -21,24 +21,73 @@ const AUTO_RATE_MS: f64 = 50.0;
 /// ならした値との差がこれ未満なら、遅延を動かさない (ms)。
 const AUTO_DEADBAND_MS: f64 = 15.0;
 
+/// 自動に足す Bluetooth イヤホンの遅れ。Windows はイヤホンの中の遅れをアプリに知らせない
+/// ので、ruVNC が測れるのは手元の再生デバイスまで。その先の分を見込みで足す。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Bluetooth {
+    /// 有線や PC のスピーカー。足さない。
+    #[default]
+    None,
+    /// LE Audio (LC3) など。
+    Small,
+    /// AAC/SBC でイヤホンの「遅延の抑制」など。
+    Medium,
+    /// AAC/SBC でイヤホンの「音途切れの抑制」など、バッファの大きい設定。
+    Large,
+}
+
+impl Bluetooth {
+    pub const ALL: [Self; 4] = [Self::None, Self::Small, Self::Medium, Self::Large];
+
+    /// 足す遅れ (ms)。
+    pub fn offset_ms(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Small => 50,
+            Self::Medium => 150,
+            Self::Large => 350,
+        }
+    }
+
+    /// ツールバーに出す名前。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "自動",
+            Self::Small => "自動 (BT 遅延小)",
+            Self::Medium => "自動 (BT 遅延中)",
+            Self::Large => "自動 (BT 遅延大)",
+        }
+    }
+
+    fn index(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Small => 1,
+            Self::Medium => 2,
+            Self::Large => 3,
+        }
+    }
+}
+
 /// 映像遅延の選び方。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DelayChoice {
     #[default]
     Off,
-    /// 音声のバッファ量に合わせる。
-    Auto,
+    /// 音声のバッファ量に合わせ、Bluetooth イヤホンの分を足す。
+    Auto(Bluetooth),
     /// 決まった量 (ms) だけ遅らせる。
     Fixed(u32),
 }
 
 impl DelayChoice {
-    const AUTO: u32 = u32::MAX;
+    /// 自動の符号。この値に [`Bluetooth`] の番号を足す。固定の量 (1000 以下) と重ならない。
+    const AUTO: u32 = u32::MAX - 3;
 
     fn encode(self) -> u32 {
         match self {
             Self::Off => 0,
-            Self::Auto => Self::AUTO,
+            Self::Auto(bluetooth) => Self::AUTO + bluetooth.index(),
             Self::Fixed(ms) => ms.min(MAX_DELAY_MS),
         }
     }
@@ -46,7 +95,9 @@ impl DelayChoice {
     fn decode(value: u32) -> Self {
         match value {
             0 => Self::Off,
-            Self::AUTO => Self::Auto,
+            value if value >= Self::AUTO => {
+                Self::Auto(Bluetooth::ALL[(value - Self::AUTO) as usize])
+            }
             ms => Self::Fixed(ms),
         }
     }
@@ -55,16 +106,19 @@ impl DelayChoice {
 impl std::str::FromStr for DelayChoice {
     type Err = String;
 
-    /// `off`、`auto`、または 0〜1000 の ms。
+    /// `off`、`auto`、`auto-bt-small`、`auto-bt-medium`、`auto-bt-large`、または 0〜1000 の ms。
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         match text.trim().to_ascii_lowercase().as_str() {
             "off" => Ok(Self::Off),
-            "auto" => Ok(Self::Auto),
+            "auto" => Ok(Self::Auto(Bluetooth::None)),
+            "auto-bt-small" => Ok(Self::Auto(Bluetooth::Small)),
+            "auto-bt-medium" => Ok(Self::Auto(Bluetooth::Medium)),
+            "auto-bt-large" => Ok(Self::Auto(Bluetooth::Large)),
             number => match number.trim_end_matches("ms").trim().parse::<u32>() {
                 Ok(0) => Ok(Self::Off),
                 Ok(ms) if ms <= MAX_DELAY_MS => Ok(Self::Fixed(ms)),
                 _ => Err(format!(
-                    "video_delay must be off, auto, or 0–{MAX_DELAY_MS} ms: {text}"
+                    "video_delay must be off, auto, auto-bt-small, auto-bt-medium, auto-bt-large, or 0–{MAX_DELAY_MS} ms: {text}"
                 )),
             },
         }
@@ -117,6 +171,15 @@ impl AutoDelay {
     /// `elapsed` だけ経ったときの遅延 (ms) を返す。`audio_ms` は音声の遅れの測定値で、
     /// 音声が鳴っていなければ 0。
     pub fn follow(&mut self, audio_ms: u32, elapsed: Duration) -> u32 {
+        self.follow_audio(audio_ms, elapsed)
+    }
+
+    /// 自動の遅延に Bluetooth イヤホンの分を足す (上限 [`MAX_DELAY_MS`])。
+    pub fn follow_with(&mut self, audio_ms: u32, bluetooth: Bluetooth, elapsed: Duration) -> u32 {
+        (self.follow_audio(audio_ms, elapsed) + bluetooth.offset_ms()).min(MAX_DELAY_MS)
+    }
+
+    fn follow_audio(&mut self, audio_ms: u32, elapsed: Duration) -> u32 {
         let measured = f64::from(audio_ms).min(AUTO_LIMIT_MS);
         let seconds = elapsed.as_secs_f64();
         let smoothed = match self.smoothed {
@@ -151,8 +214,12 @@ mod tests {
 
     #[test]
     fn choices_round_trip_through_the_shared_state() {
-        let delay = VideoDelay::new(DelayChoice::Auto);
-        assert_eq!(delay.choice(), DelayChoice::Auto);
+        let delay = VideoDelay::new(DelayChoice::Auto(Bluetooth::None));
+        assert_eq!(delay.choice(), DelayChoice::Auto(Bluetooth::None));
+        for bluetooth in Bluetooth::ALL {
+            delay.set_choice(DelayChoice::Auto(bluetooth));
+            assert_eq!(delay.choice(), DelayChoice::Auto(bluetooth));
+        }
         delay.set_choice(DelayChoice::Fixed(200));
         assert_eq!(delay.choice(), DelayChoice::Fixed(200));
         delay.set_choice(DelayChoice::Fixed(5000));
@@ -164,7 +231,19 @@ mod tests {
     #[test]
     fn settings_parse_off_auto_and_milliseconds() {
         assert_eq!("off".parse(), Ok(DelayChoice::Off));
-        assert_eq!("Auto".parse(), Ok(DelayChoice::Auto));
+        assert_eq!("Auto".parse(), Ok(DelayChoice::Auto(Bluetooth::None)));
+        assert_eq!(
+            "auto-bt-small".parse(),
+            Ok(DelayChoice::Auto(Bluetooth::Small))
+        );
+        assert_eq!(
+            "auto-bt-medium".parse(),
+            Ok(DelayChoice::Auto(Bluetooth::Medium))
+        );
+        assert_eq!(
+            "AUTO-BT-LARGE".parse(),
+            Ok(DelayChoice::Auto(Bluetooth::Large))
+        );
         assert_eq!("0".parse(), Ok(DelayChoice::Off));
         assert_eq!("250".parse(), Ok(DelayChoice::Fixed(250)));
         assert_eq!("400ms".parse(), Ok(DelayChoice::Fixed(400)));
@@ -204,6 +283,22 @@ mod tests {
             previous = auto.follow(300, tick);
         }
         assert!((285..=300).contains(&previous), "{previous}");
+    }
+
+    #[test]
+    fn bluetooth_adds_its_offset_within_the_limit() {
+        let mut auto = AutoDelay::default();
+        assert_eq!(
+            auto.follow_with(200, Bluetooth::Medium, Duration::ZERO),
+            350
+        );
+        assert_eq!(auto.follow_with(200, Bluetooth::None, Duration::ZERO), 200);
+        let mut auto = AutoDelay::default();
+        // 自動の値は 600 ms で頭打ち。足しても 1000 ms を超えない。
+        assert_eq!(
+            auto.follow_with(900, Bluetooth::Large, Duration::ZERO),
+            950
+        );
     }
 
     #[test]

@@ -68,7 +68,9 @@ fn presentation_delay(
         return std::time::Duration::ZERO;
     };
     let ms = match setting.choice() {
-        DelayChoice::Auto if !file_mode => auto.follow(audio.latency_ms(), elapsed),
+        DelayChoice::Auto(bluetooth) if !file_mode => {
+            auto.follow_with(audio.latency_ms(), bluetooth, elapsed)
+        }
         DelayChoice::Fixed(ms) if !file_mode => {
             auto.reset();
             ms

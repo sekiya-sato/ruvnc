@@ -30,7 +30,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::audio::{DELAY_CHOICES, DelayChoice, VideoDelay};
+use crate::audio::{Bluetooth, DELAY_CHOICES, DelayChoice, VideoDelay};
 use crate::rfb::{Input, InputSender, VirtualDesktops};
 
 use super::input::{
@@ -55,6 +55,7 @@ const VIDEO_DELAY_COMMAND: usize = 109;
 const DESKTOP_ITEMS: usize = 300;
 /// 映像遅延のポップアップの項目。固定の量は `DELAY_FIXED + ms`。
 const DELAY_OFF: usize = 400;
+/// 自動の項目。`DELAY_AUTO + Bluetooth の番号` (401〜404)。
 const DELAY_AUTO: usize = 401;
 const DELAY_FIXED: usize = 1000;
 /// ポップアップメニューで選ばれた項目 (wparam に ID) を、ビューアーのスレッドで受け取る。
@@ -1174,9 +1175,11 @@ impl State {
                 let delay = self.video_delay.as_ref()?;
                 match delay.choice() {
                     DelayChoice::Off => "映像遅延 Off (音声に合わせて映像を遅らせる)".to_owned(),
-                    DelayChoice::Auto => {
-                        format!("映像遅延 自動 (いま約 {} ms)", delay.effective_ms())
-                    }
+                    DelayChoice::Auto(bluetooth) => format!(
+                        "映像遅延 {} (いま約 {} ms)",
+                        bluetooth.label(),
+                        delay.effective_ms()
+                    ),
                     DelayChoice::Fixed(ms) => format!("映像遅延 {ms} ms"),
                 }
             }
@@ -1289,11 +1292,6 @@ impl State {
             fixed.push(ms);
             fixed.sort_unstable();
         }
-        let auto_label = if choice == DelayChoice::Auto {
-            format!("自動 (いま約 {} ms)", delay.effective_ms())
-        } else {
-            "自動 (音声のバッファに合わせる)".to_owned()
-        };
         let item = |id, text, checked| PopupItem::Item {
             id,
             text,
@@ -1302,9 +1300,23 @@ impl State {
         };
         let mut items = vec![
             item(DELAY_OFF, "オフ".to_owned(), choice == DelayChoice::Off),
-            item(DELAY_AUTO, auto_label, choice == DelayChoice::Auto),
-            PopupItem::Separator,
         ];
+        for (index, bluetooth) in Bluetooth::ALL.into_iter().enumerate() {
+            let selected = choice == DelayChoice::Auto(bluetooth);
+            let detail = if selected {
+                format!("いま約 {} ms", delay.effective_ms())
+            } else if bluetooth == Bluetooth::None {
+                "音声のバッファに合わせる".to_owned()
+            } else {
+                format!("+{} ms", bluetooth.offset_ms())
+            };
+            items.push(item(
+                DELAY_AUTO + index,
+                format!("{} ({detail})", bluetooth.label()),
+                selected,
+            ));
+        }
+        items.push(PopupItem::Separator);
         items.extend(fixed.into_iter().map(|ms| {
             item(
                 DELAY_FIXED + ms as usize,
@@ -1339,10 +1351,9 @@ impl State {
             PREVIOUS_DESKTOP => self.send_chord(&[CONTROL, WIN, LEFT]),
             NEXT_DESKTOP => self.send_chord(&[CONTROL, WIN, RIGHT]),
             TASK_VIEW => self.send_chord(&[WIN, TAB]),
-            DELAY_OFF | DELAY_AUTO => self.set_video_delay(hwnd, match id {
-                DELAY_OFF => DelayChoice::Off,
-                _ => DelayChoice::Auto,
-            }),
+            DELAY_OFF => self.set_video_delay(hwnd, DelayChoice::Off),
+            id if (DELAY_AUTO..DELAY_AUTO + Bluetooth::ALL.len()).contains(&id) => self
+                .set_video_delay(hwnd, DelayChoice::Auto(Bluetooth::ALL[id - DELAY_AUTO])),
             id if id > DELAY_FIXED => {
                 self.set_video_delay(hwnd, DelayChoice::Fixed((id - DELAY_FIXED) as u32))
             }
