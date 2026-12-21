@@ -5,10 +5,13 @@ mod sync;
 #[cfg(windows)]
 mod windows;
 
-use metadata::Metadata;
 #[cfg(windows)]
 pub use media::{MediaControls, run_user_worker as run_media_worker};
-pub use sync::{AutoDelay, Bluetooth, DELAY_CHOICES, DelayChoice, MAX_DELAY_MS, VideoDelay};
+use metadata::Metadata;
+pub use sync::{
+    AutoDelay, Bluetooth, DELAY_CHOICES, DelayChoice, MAX_DELAY_MS, MediaGate, MediaStatus,
+    VideoDelay,
+};
 
 use std::{
     io,
@@ -255,6 +258,9 @@ pub struct Playback {
     worker: Option<std::thread::JoinHandle<()>>,
     #[cfg(windows)]
     media: watch::Receiver<Option<media::RemoteSession>>,
+    /// 接続先が再生状態を送ってくる接続か。
+    #[cfg(windows)]
+    media_reported: Arc<AtomicBool>,
 }
 
 impl Playback {
@@ -264,13 +270,17 @@ impl Playback {
         let (publish_media, media) = watch::channel(None);
         let latency = Arc::new(AtomicU32::new(0));
         let measured = latency.clone();
+        #[cfg(windows)]
+        let media_reported = Arc::new(AtomicBool::new(false));
+        #[cfg(windows)]
+        let reporting = media_reported.clone();
         let worker = std::thread::Builder::new().name("ruvnc-play-audio".into()).spawn(move || {
             match crate::session::runtime() {
                 Ok(runtime) => runtime.block_on(async {
                     loop {
                         tokio::select! {
                             _ = stop.wait_for(|value| *value) => break,
-                            result = receive(&peer, controls, &measured, #[cfg(windows)] &publish_media) => if let Err(error) = result { crate::log_error!("Audio playback: {error}"); },
+                            result = receive(&peer, controls, &measured, #[cfg(windows)] (&publish_media, &reporting)) => if let Err(error) = result { crate::log_error!("Audio playback: {error}"); },
                         }
                         tokio::select! {
                             _ = stop.wait_for(|value| *value) => break,
@@ -287,7 +297,25 @@ impl Playback {
             worker: Some(worker),
             #[cfg(windows)]
             media,
+            #[cfg(windows)]
+            media_reported,
         })
+    }
+
+    /// 接続先のメディアの再生状態。
+    pub fn media_status(&self) -> MediaStatus {
+        #[cfg(windows)]
+        {
+            if self.media_reported.load(Ordering::Relaxed) {
+                let state = self
+                    .media
+                    .borrow()
+                    .as_ref()
+                    .map_or(media::CLOSED, |session| session.state);
+                return media::status(state);
+            }
+        }
+        MediaStatus::Unknown
     }
 
     /// 受け取った音声が鳴るまでの遅れ (ms)。ジッターバッファと再生デバイスにためた量。
@@ -317,7 +345,10 @@ async fn receive(
     peer: &AudioPeer,
     controls: bool,
     latency: &Arc<AtomicU32>,
-    #[cfg(windows)] media_state: &watch::Sender<Option<media::RemoteSession>>,
+    #[cfg(windows)] (media_state, media_reported): (
+        &watch::Sender<Option<media::RemoteSession>>,
+        &AtomicBool,
+    ),
 ) -> io::Result<()> {
     let (mut stream, controls, tagged) = peer.connect(cfg!(windows) && controls).await?;
     tokio::time::timeout(TIMEOUT, async {
@@ -334,13 +365,18 @@ async fn receive(
     .await??;
     #[cfg(windows)]
     {
-        struct ClearMedia<'a>(&'a watch::Sender<Option<media::RemoteSession>>);
+        struct ClearMedia<'a>(
+            &'a watch::Sender<Option<media::RemoteSession>>,
+            &'a AtomicBool,
+        );
         impl Drop for ClearMedia<'_> {
             fn drop(&mut self) {
+                self.1.store(false, Ordering::Relaxed);
                 self.0.send_replace(None);
             }
         }
-        let _clear_media = ClearMedia(media_state);
+        let _clear_media = ClearMedia(media_state, media_reported);
+        media_reported.store(controls, Ordering::Relaxed);
         let (mut reader, mut writer) = tokio::io::split(stream);
         let (commands, mut pending) = tokio::sync::mpsc::channel::<media::Command>(8);
         let send_controls = async {
@@ -636,7 +672,10 @@ mod tests {
         assert!(matches!(&frames[0], Frame::Audio(p, [3, 1]) if p.bytes == packet.bytes));
         assert!(matches!(&frames[1], Frame::Metadata(m) if *m == track));
         assert!(matches!(&frames[2], Frame::Audio(p, [4, 2]) if p.seq == 7));
-        assert_eq!(invalid.err().map(|e| e.kind()), Some(io::ErrorKind::InvalidData));
+        assert_eq!(
+            invalid.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
         Ok(())
     }
 

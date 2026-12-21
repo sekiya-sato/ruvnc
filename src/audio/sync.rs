@@ -3,7 +3,7 @@
 //! 音声はジッターバッファと再生デバイスにためてから鳴るため、受け取ってすぐ表示する映像より
 //! 遅れる。ビューアーは受け取った画面をすぐ復号し、表示だけをこの量だけ遅らせる。
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 /// ツールバーで選べる固定の遅延 (ms)。100〜800 ms を 50 ms 刻みで。
@@ -129,16 +129,38 @@ impl std::str::FromStr for DelayChoice {
 #[derive(Debug, Default)]
 pub struct VideoDelay {
     choice: AtomicU32,
+    /// 接続先でメディアを再生している間だけ遅らせる。
+    media_only: AtomicBool,
+    /// 「再生中のみ」で、再生していないため遅らせずにいる。
+    waiting: AtomicBool,
     /// いま実際に遅らせている量 (ms)。ツールバーの説明に出す。
     effective: AtomicU32,
 }
 
 impl VideoDelay {
-    pub fn new(choice: DelayChoice) -> Self {
+    pub fn new(choice: DelayChoice, media_only: bool) -> Self {
         Self {
             choice: AtomicU32::new(choice.encode()),
+            media_only: AtomicBool::new(media_only),
+            waiting: AtomicBool::new(false),
             effective: AtomicU32::new(0),
         }
+    }
+
+    pub fn media_only(&self) -> bool {
+        self.media_only.load(Ordering::Relaxed)
+    }
+
+    pub fn set_media_only(&self, enabled: bool) {
+        self.media_only.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed)
+    }
+
+    pub fn set_waiting(&self, waiting: bool) {
+        self.waiting.store(waiting, Ordering::Relaxed);
     }
 
     pub fn choice(&self) -> DelayChoice {
@@ -155,6 +177,38 @@ impl VideoDelay {
 
     pub fn set_effective_ms(&self, ms: u32) {
         self.effective.store(ms, Ordering::Relaxed);
+    }
+}
+
+/// 接続先のメディア (Windows のメディアセッション) の再生状態。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaStatus {
+    /// 接続先が再生状態を送らない (古い版や閲覧専用のサーバー)。
+    Unknown,
+    Playing,
+    /// 曲や動画の切り替え中。
+    Changing,
+    /// 一時停止・停止中、または再生アプリがない。
+    Idle,
+}
+
+/// 「再生中のみ」のときに遅らせてよいかを決める。
+#[derive(Debug, Default)]
+pub struct MediaGate {
+    playing: bool,
+}
+
+impl MediaGate {
+    /// 切り替え中は前の判断を保ち、遅延が付いたり外れたりしないようにする。
+    /// 再生状態が分からない接続先では、いつも遅らせる。
+    pub fn allows(&mut self, status: MediaStatus) -> bool {
+        match status {
+            MediaStatus::Unknown => return true,
+            MediaStatus::Playing => self.playing = true,
+            MediaStatus::Idle => self.playing = false,
+            MediaStatus::Changing => (),
+        }
+        self.playing
     }
 }
 
@@ -214,7 +268,7 @@ mod tests {
 
     #[test]
     fn choices_round_trip_through_the_shared_state() {
-        let delay = VideoDelay::new(DelayChoice::Auto(Bluetooth::None));
+        let delay = VideoDelay::new(DelayChoice::Auto(Bluetooth::None), false);
         assert_eq!(delay.choice(), DelayChoice::Auto(Bluetooth::None));
         for bluetooth in Bluetooth::ALL {
             delay.set_choice(DelayChoice::Auto(bluetooth));
@@ -295,10 +349,7 @@ mod tests {
         assert_eq!(auto.follow_with(200, Bluetooth::None, Duration::ZERO), 200);
         let mut auto = AutoDelay::default();
         // 自動の値は 600 ms で頭打ち。足しても 1000 ms を超えない。
-        assert_eq!(
-            auto.follow_with(900, Bluetooth::Large, Duration::ZERO),
-            950
-        );
+        assert_eq!(auto.follow_with(900, Bluetooth::Large, Duration::ZERO), 950);
     }
 
     #[test]
@@ -307,5 +358,24 @@ mod tests {
         auto.follow(400, Duration::ZERO);
         auto.reset();
         assert_eq!(auto.follow(120, Duration::ZERO), 120);
+    }
+
+    #[test]
+    fn media_gate_follows_playback_and_holds_while_changing() {
+        let mut gate = MediaGate::default();
+        assert!(!gate.allows(MediaStatus::Idle));
+        assert!(!gate.allows(MediaStatus::Changing));
+        assert!(gate.allows(MediaStatus::Playing));
+        assert!(gate.allows(MediaStatus::Changing));
+        assert!(!gate.allows(MediaStatus::Idle));
+        assert!(gate.allows(MediaStatus::Unknown));
+    }
+
+    #[test]
+    fn media_only_round_trips_through_the_shared_state() {
+        let delay = VideoDelay::new(DelayChoice::Fixed(200), true);
+        assert!(delay.media_only());
+        delay.set_media_only(false);
+        assert!(!delay.media_only());
     }
 }

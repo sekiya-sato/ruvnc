@@ -75,6 +75,8 @@ pub struct ClientConfig {
     pub audio_port: Option<u16>,
     /// 音声に合わせて映像の表示を遅らせる。"off"、"auto"、または 0–1000 (ms)。省略時はオフ。
     pub video_delay: Option<VideoDelaySetting>,
+    /// 接続先でメディアを再生している間だけ映像を遅らせる。省略時は `false`。
+    pub video_delay_media_only: bool,
     pub view_only: bool,
     /// クリップボード共有の初期状態。省略時は有効。メニューで切り替えられる。
     pub clipboard: Option<bool>,

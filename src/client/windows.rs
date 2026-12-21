@@ -54,12 +54,14 @@ fn upscale_nearest(source: &[u32], width: usize, factor: usize, out: &mut Vec<u3
     }
 }
 
-/// 今の表示の遅延。音声がなければ、またはファイル転送モードの間は遅らせない。
+/// 今の表示の遅延。音声がなければ、ファイル転送モードの間、また「再生中のみ」で接続先が
+/// メディアを再生していなければ遅らせない。
 fn presentation_delay(
     setting: Option<&ruvnc::audio::VideoDelay>,
     audio: Option<&ruvnc::audio::Playback>,
     file_mode: bool,
     auto: &mut ruvnc::audio::AutoDelay,
+    gate: &mut ruvnc::audio::MediaGate,
     elapsed: std::time::Duration,
 ) -> std::time::Duration {
     use ruvnc::audio::DelayChoice;
@@ -67,11 +69,15 @@ fn presentation_delay(
     let (Some(setting), Some(audio)) = (setting, audio) else {
         return std::time::Duration::ZERO;
     };
+    let playing = gate.allows(audio.media_status());
+    let waiting = setting.media_only() && !playing && setting.choice() != DelayChoice::Off;
+    setting.set_waiting(waiting);
+    let active = !file_mode && !waiting;
     let ms = match setting.choice() {
-        DelayChoice::Auto(bluetooth) if !file_mode => {
+        DelayChoice::Auto(bluetooth) if active => {
             auto.follow_with(audio.latency_ms(), bluetooth, elapsed)
         }
-        DelayChoice::Fixed(ms) if !file_mode => {
+        DelayChoice::Fixed(ms) if active => {
             auto.reset();
             ms
         }
@@ -88,7 +94,9 @@ fn presentation_delay(
 enum Dialog {
     /// 転送するファイルを選んでいる。
     Transfer(
-        ruvnc::platform::windows::DialogTask<io::Result<Option<ruvnc::platform::windows::Transfer>>>,
+        ruvnc::platform::windows::DialogTask<
+            io::Result<Option<ruvnc::platform::windows::Transfer>>,
+        >,
         std::sync::Arc<ruvnc::transfer::FilePeer>,
     ),
     /// ファイル転送モードのコピーや貼り付けを始めてよいか確かめている。
@@ -149,6 +157,8 @@ pub(super) struct ViewerSession<'a> {
     pub(super) audio_playback: Option<&'a ruvnc::audio::Playback>,
     /// 音声に合わせて映像の表示を遅らせる初期値。音声を受けるときだけ使う。
     pub(super) video_delay: ruvnc::audio::DelayChoice,
+    /// 接続先でメディアを再生している間だけ映像を遅らせる初期値。
+    pub(super) video_delay_media_only: bool,
     pub(super) clipboard: bool,
     pub(super) stats: bool,
     pub(super) update_peer: Option<ruvnc::update::UpdatePeer>,
@@ -170,6 +180,7 @@ pub(super) fn window(
         view_only,
         audio_playback,
         video_delay,
+        video_delay_media_only,
         clipboard,
         stats,
         update_peer,
@@ -222,8 +233,12 @@ pub(super) fn window(
     let remote = client.input_sender();
     let sharing = ClipboardSharing::start(&mut client, clipboard, view_only);
     let transfer = transfer.filter(|_| !view_only).map(Arc::new);
-    let video_delay =
-        audio_playback.map(|_| Arc::new(ruvnc::audio::VideoDelay::new(video_delay)));
+    let video_delay = audio_playback.map(|_| {
+        Arc::new(ruvnc::audio::VideoDelay::new(
+            video_delay,
+            video_delay_media_only,
+        ))
+    });
     let mut controls = Controls::install(
         &window,
         current.width,
@@ -278,6 +293,7 @@ pub(super) fn window(
     let mut prescale = 1_usize;
     let mut spare_buffer = Vec::new();
     let mut auto_delay = ruvnc::audio::AutoDelay::default();
+    let mut media_gate = ruvnc::audio::MediaGate::default();
     let mut delay_checked = Instant::now();
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let (mut start, mut presented, mut last_sequence) = (Instant::now(), 0_u64, 0_u64);
@@ -299,6 +315,7 @@ pub(super) fn window(
                 audio_playback,
                 controls.file_mode(),
                 &mut auto_delay,
+                &mut media_gate,
                 std::mem::replace(&mut delay_checked, Instant::now()).elapsed(),
             );
             let next = match frames.next_delayed(delay) {
@@ -657,9 +674,7 @@ pub(super) fn window(
                             }
                         }
                         (Ok(false), _) => (),
-                        (Err(error), _) => {
-                            controls.show_info("ruVNC File", &error.to_string())
-                        }
+                        (Err(error), _) => controls.show_info("ruVNC File", &error.to_string()),
                     },
                     Dialog::Update(task, peer) => {
                         if task.join()? {

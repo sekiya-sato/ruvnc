@@ -44,6 +44,15 @@ const STOPPED: u8 = 2;
 const PLAYING: u8 = 3;
 const PAUSED: u8 = 4;
 
+/// 受け取った状態を、映像遅延の判断に使う再生状態にする。
+pub(super) fn status(state: State) -> super::MediaStatus {
+    match state[0] {
+        PLAYING => super::MediaStatus::Playing,
+        CHANGING => super::MediaStatus::Changing,
+        _ => super::MediaStatus::Idle,
+    }
+}
+
 #[derive(Clone, Copy)]
 #[repr(u8)]
 pub(super) enum Command {
@@ -407,7 +416,9 @@ fn read_updates(mut reader: impl Read, done: &AtomicBool, publisher: &Publisher)
             Err(error)
                 if matches!(
                     error.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
                 ) =>
             {
                 continue;
@@ -803,7 +814,9 @@ mod tests {
     #[test]
     fn stopped_audio_drops_commands() {
         let (server, mut worker) = pair();
-        worker.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        worker
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
         let (commands, pending) = sync_channel(8);
         let (publisher, _published, _tracks) = publisher();
         let stop = AtomicBool::new(true);

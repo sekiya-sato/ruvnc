@@ -57,6 +57,8 @@ const DESKTOP_ITEMS: usize = 300;
 const DELAY_OFF: usize = 400;
 /// 自動の項目。`DELAY_AUTO + Bluetooth の番号` (401〜404)。
 const DELAY_AUTO: usize = 401;
+/// 「再生中のみ」の切り替え。
+const DELAY_MEDIA_ONLY: usize = 410;
 const DELAY_FIXED: usize = 1000;
 /// ポップアップメニューで選ばれた項目 (wparam に ID) を、ビューアーのスレッドで受け取る。
 const POPUP_CHOSEN: u32 = WM_APP + 0x52;
@@ -1173,14 +1175,21 @@ impl State {
             ),
             VIDEO_DELAY_COMMAND => {
                 let delay = self.video_delay.as_ref()?;
-                match delay.choice() {
-                    DelayChoice::Off => "映像遅延 Off (音声に合わせて映像を遅らせる)".to_owned(),
+                let text = match delay.choice() {
+                    DelayChoice::Off => {
+                        return Some("映像遅延 Off (音声に合わせて映像を遅らせる)".to_owned());
+                    }
                     DelayChoice::Auto(bluetooth) => format!(
                         "映像遅延 {} (いま約 {} ms)",
                         bluetooth.label(),
                         delay.effective_ms()
                     ),
                     DelayChoice::Fixed(ms) => format!("映像遅延 {ms} ms"),
+                };
+                match (delay.media_only(), delay.waiting()) {
+                    (false, _) => text,
+                    (true, false) => format!("{text}・再生中のみ"),
+                    (true, true) => format!("{text}・再生中のみ (再生していないため遅延なし)"),
                 }
             }
             UPDATE_COMMAND => "サーバ更新 (このクライアントの版をサーバーへ送る)".to_owned(),
@@ -1298,9 +1307,11 @@ impl State {
             checked,
             enabled: true,
         };
-        let mut items = vec![
-            item(DELAY_OFF, "オフ".to_owned(), choice == DelayChoice::Off),
-        ];
+        let mut items = vec![item(
+            DELAY_OFF,
+            "オフ".to_owned(),
+            choice == DelayChoice::Off,
+        )];
         for (index, bluetooth) in Bluetooth::ALL.into_iter().enumerate() {
             let selected = choice == DelayChoice::Auto(bluetooth);
             let detail = if selected {
@@ -1324,13 +1335,23 @@ impl State {
                 choice == DelayChoice::Fixed(ms),
             )
         }));
+        items.push(PopupItem::Separator);
+        items.push(item(
+            DELAY_MEDIA_ONLY,
+            "再生中のみ (接続先で動画や音楽を再生している間だけ遅らせる)".to_owned(),
+            delay.media_only(),
+        ));
         self.open_popup(hwnd, VIDEO_DELAY_COMMAND, items);
     }
 
     /// メニューバーの項目 `anchor` の下にメニューを出す。表示ループを止めないよう別の
     /// スレッドで出し、選ばれた項目は [`POPUP_CHOSEN`] で受け取る。
     fn open_popup(&mut self, hwnd: HWND, anchor: usize, items: Vec<PopupItem>) {
-        if self.popup.as_ref().is_some_and(|popup| !popup.is_finished()) {
+        if self
+            .popup
+            .as_ref()
+            .is_some_and(|popup| !popup.is_finished())
+        {
             return;
         }
         let Some(rect) = menu_item_rect(hwnd, anchor) else {
@@ -1352,8 +1373,14 @@ impl State {
             NEXT_DESKTOP => self.send_chord(&[CONTROL, WIN, RIGHT]),
             TASK_VIEW => self.send_chord(&[WIN, TAB]),
             DELAY_OFF => self.set_video_delay(hwnd, DelayChoice::Off),
-            id if (DELAY_AUTO..DELAY_AUTO + Bluetooth::ALL.len()).contains(&id) => self
-                .set_video_delay(hwnd, DelayChoice::Auto(Bluetooth::ALL[id - DELAY_AUTO])),
+            DELAY_MEDIA_ONLY => {
+                if let Some(delay) = &self.video_delay {
+                    delay.set_media_only(!delay.media_only());
+                }
+            }
+            id if (DELAY_AUTO..DELAY_AUTO + Bluetooth::ALL.len()).contains(&id) => {
+                self.set_video_delay(hwnd, DelayChoice::Auto(Bluetooth::ALL[id - DELAY_AUTO]))
+            }
             id if id > DELAY_FIXED => {
                 self.set_video_delay(hwnd, DelayChoice::Fixed((id - DELAY_FIXED) as u32))
             }

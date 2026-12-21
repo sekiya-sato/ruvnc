@@ -80,6 +80,7 @@ pub fn run(
         .map(|value| value.choice())
         .transpose()?
         .unwrap_or_default();
+    let mut video_delay_media_only = config.video_delay_media_only;
     let mut signature = config.update_signature;
     let mut update_now = false;
     let mut wake_mac = config.wake_mac;
@@ -115,9 +116,9 @@ pub fn run(
                 audio_port = None;
             }
             "--audio-port" => audio_port = Some(args.next().ok_or("missing audio port")?.parse()?),
-            "--video-delay" => {
-                video_delay = args.next().ok_or("missing video delay")?.parse()?
-            }
+            "--video-delay" => video_delay = args.next().ok_or("missing video delay")?.parse()?,
+            "--video-delay-media-only" => video_delay_media_only = true,
+            "--no-video-delay-media-only" => video_delay_media_only = false,
             "--update-signature" => {
                 signature = Some(args.next().ok_or("missing release signature")?.into())
             }
@@ -246,9 +247,11 @@ pub fn run(
         };
         let first = client.pixels().to_vec();
         let audio_playback = if audio {
+            // 閲覧のみでも再生状態は受け取る (映像遅延の「再生中のみ」で使う)。メディアの
+            // 操作は、閲覧のみならウィンドウに結び付けないので送らない。
             Some(ruvnc::audio::Playback::start(
                 audio_peer.ok_or("server audio is disabled")?,
-                !view_only,
+                true,
             )?)
         } else {
             None
@@ -266,6 +269,7 @@ pub fn run(
                 view_only,
                 audio_playback: audio_playback.as_ref(),
                 video_delay,
+                video_delay_media_only,
                 clipboard,
                 stats,
                 update_peer,
@@ -275,7 +279,14 @@ pub fn run(
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let _ = (clipboard, audio_peer, transfer, versions, video_delay);
+        let _ = (
+            clipboard,
+            audio_peer,
+            transfer,
+            versions,
+            video_delay,
+            video_delay_media_only,
+        );
         portable::window(client, &title, view_only, stats)
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -288,6 +299,7 @@ pub fn run(
             audio_peer,
             transfer,
             video_delay,
+            video_delay_media_only,
         );
         Err("the GUI is unavailable on this platform; use --snapshot".into())
     }
