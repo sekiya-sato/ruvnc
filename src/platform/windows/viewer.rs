@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::JoinHandle;
@@ -24,7 +25,10 @@ use windows::Win32::{
             TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE,
             VK_LWIN, VK_MENU, VK_RWIN, VK_SCROLL, VK_SNAPSHOT, VK_TAB,
         },
-        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        Shell::{
+            DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryPoint, HDROP,
+            RemoveWindowSubclass, SetWindowSubclass,
+        },
         WindowsAndMessaging::*,
     },
 };
@@ -83,6 +87,8 @@ pub enum Command {
     CopyFiles,
     /// ファイル転送モードで、手元のファイルを貼り付ける Ctrl+V を止めた。
     PasteFiles,
+    /// ファイル転送モードで、手元のファイルがビューアーに落とされた。接続先での位置を添える。
+    DropFiles(Vec<PathBuf>, (u16, u16)),
 }
 /// 接続先へ送るキー操作 (アイコン, 説明, キー)。メニューの ID は添字 + 1。
 const COMMANDS: &[(char, &str, &[u32])] = &[
@@ -866,13 +872,29 @@ impl Controls {
     pub fn set_file_mode(&mut self, on: bool) {
         if self.state.file_mode.is_some() {
             self.state.file_mode = Some(on);
-            let _ = unsafe { DrawMenuBar(self.hwnd) };
+            unsafe {
+                DragAcceptFiles(self.hwnd, on);
+                let _ = DrawMenuBar(self.hwnd);
+            }
         }
     }
 
     /// 接続先へ Ctrl+V を送る (サーバーのクリップボードにファイルを入れた後)。
     pub fn send_paste(&mut self) {
         self.state.send_chord(&[CONTROL, u32::from(b'v')]);
+    }
+
+    /// 接続先の `position` をクリックする (ファイルを落とした場所を選ぶ)。
+    pub fn click(&mut self, (x, y): (u16, u16)) {
+        self.state.release();
+        let position = (
+            x.min(self.state.width.saturating_sub(1)),
+            y.min(self.state.height.saturating_sub(1)),
+        );
+        self.state.last_position = position;
+        for buttons in [0, 1, 0] {
+            self.state.pointer(buttons);
+        }
     }
 
     pub fn confirm_update(&self) -> io::Result<DialogTask<bool>> {
@@ -1495,6 +1517,18 @@ unsafe extern "system" fn callback(
             } else {
                 state.hide_tip(hwnd);
             }
+        }
+        WM_DROPFILES => {
+            let drop = HDROP(wparam.0 as *mut _);
+            let mut position = POINT::default();
+            let inside = unsafe { DragQueryPoint(drop, &mut position) }.as_bool()
+                && state.move_pointer(hwnd, position, false);
+            let files = super::clipboard::dropped_files(drop);
+            unsafe { DragFinish(drop) };
+            if inside && state.file_mode == Some(true) && !files.is_empty() {
+                state.command = Some(Command::DropFiles(files, state.last_position));
+            }
+            return LRESULT(0);
         }
         POPUP_CHOSEN => {
             state.popup_chosen(hwnd, wparam.0);

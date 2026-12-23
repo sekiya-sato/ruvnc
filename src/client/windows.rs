@@ -276,6 +276,10 @@ pub(super) fn window(
     // 計画を立てている間も「準備中」と出すか。接続先でのコピーは、テキストのコピーでも
     // クリップボードを調べるため出さない。
     let mut preparing = false;
+    // ビューアーに落としたファイルを送っているとき、落とした場所 (接続先の座標)。
+    let mut drop_at = None::<(u16, u16)>;
+    // 落とした場所をクリックした後、Ctrl+V を送る時刻。
+    let mut paste_at = None::<Instant>;
     // 接続先のクリップボードの変更番号。前にコピーしたファイルを受け取り直さないため。
     let baseline = Arc::new(std::sync::atomic::AtomicU32::new(0));
     // タイトルにしばらく添える知らせ。
@@ -466,6 +470,10 @@ pub(super) fn window(
                 }
                 connection_error = Some(error);
             }
+            if paste_at.is_some_and(|at| Instant::now() >= at) {
+                paste_at = None;
+                controls.send_paste();
+            }
             match controls.take_command() {
                 Some(Command::Refresh) => {
                     // 差分ではなく画面全体をサーバーへ求め、手元のウィンドウもすべて描き直す。
@@ -574,15 +582,22 @@ pub(super) fn window(
                         }));
                     }
                 }
-                Some(Command::PasteFiles) => {
-                    let files = ruvnc::platform::windows::read_clipboard_files()
-                        .map(|(_, files)| files)
-                        .unwrap_or_default();
+                Some(command @ (Command::PasteFiles | Command::DropFiles(..))) => {
+                    let (files, position) = match command {
+                        Command::DropFiles(files, position) => (files, Some(position)),
+                        _ => (
+                            ruvnc::platform::windows::read_clipboard_files()
+                                .map(|(_, files)| files)
+                                .unwrap_or_default(),
+                            None,
+                        ),
+                    };
                     match transfer.clone() {
                         _ if files.is_empty() => controls.send_paste(),
                         Some(peer)
                             if updating.is_none() && transferring.is_none() && dialog.is_none() =>
                         {
+                            drop_at = position;
                             progress.store(0, Ordering::Relaxed);
                             progress_total = 0;
                             preparing = true;
@@ -592,7 +607,7 @@ pub(super) fn window(
                         }
                         _ => controls.show_info(
                             "ruVNC File",
-                            "前の転送が終わってから、もう一度貼り付けてください。",
+                            "前の転送が終わってから、もう一度お試しください。",
                         ),
                     }
                 }
@@ -639,7 +654,13 @@ pub(super) fn window(
                     }
                     Ok(Step::Sent(sequence)) => {
                         baseline.store(sequence, Ordering::Relaxed);
-                        controls.send_paste();
+                        match drop_at.take() {
+                            Some(position) => {
+                                controls.click(position);
+                                paste_at = Some(Instant::now() + DROP_PASTE_DELAY);
+                            }
+                            None => controls.send_paste(),
+                        }
                         notice = Some(("[接続先へ送りました]".to_owned(), Instant::now()));
                     }
                     Err(error) => {
@@ -757,6 +778,9 @@ pub(super) fn window(
     }
     result
 }
+
+/// 落とした場所をクリックしてから Ctrl+V を送るまでの間。接続先のウィンドウが前面に出るのを待つ。
+const DROP_PASTE_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// ビューアーのクリップボード共有。ローカルの変更をサーバーへ送り、サーバーのテキストを設定する。
 /// 共有をオフにしている間は送受信とも止める。閲覧専用では受信だけ行う。

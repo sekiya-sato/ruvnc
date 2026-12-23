@@ -40,6 +40,8 @@ const CLIPBOARD_SET: u8 = 12;
 const UPLOAD_QUEUED: u8 = 13;
 /// サーバーのクリップボードに新しいファイルが入るのを待って調べる。
 const CLIPBOARD_WAIT: u8 = 14;
+/// フォルダーの中のすべてのフォルダーの一覧をまとめて調べる。
+const LIST_TREE: u8 = 15;
 /// 更新日時を送受信できる。
 pub const CAP_TIMESTAMPS: u32 = 1;
 /// クリップボードのファイルを扱える。
@@ -48,6 +50,8 @@ pub const CAP_CLIPBOARD: u32 = 2;
 const CAP_QUEUED: u32 = 4;
 /// クリップボードの変化をサーバー側で待てる (`CLIPBOARD_WAIT`)。
 const CAP_CLIPBOARD_WAIT: u32 = 8;
+/// フォルダーの一覧をまとめて調べられる (`LIST_TREE`)。
+const CAP_TREE: u32 = 16;
 /// 応答を待たずに進めるファイルの数と大きさの上限。大きいファイルを保存し終えるまで次を始めない
 /// ようにして、保存を待つ間に通信が時間切れにならないようにする。
 const QUEUE_FILES: usize = 256;
@@ -108,6 +112,9 @@ pub(crate) fn supports_extended(version: Option<&str>) -> bool {
     let parts: Option<Vec<u32>> = version.split('.').map(|part| part.parse().ok()).collect();
     parts.is_some_and(|parts| parts.as_slice() >= EXTENDED_SINCE.as_slice())
 }
+
+/// フォルダーのパスごとの一覧。開けないフォルダーは None。
+type Listings = HashMap<String, Option<Vec<Entry>>>;
 
 /// ファイル転送の接続先。
 enum Route {
@@ -366,41 +373,81 @@ impl FileSession<'_> {
         let result = self.runtime.block_on(async {
             tokio::time::timeout(TIMEOUT, async {
                 check(&mut stream).await?;
-                let count = stream.read_u32().await? as usize;
-                if count > MAX_ENTRIES {
-                    return Err(invalid("too many entries"));
-                }
-                let mut entries = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let name = read_string(&mut stream).await?;
-                    if name.len() > 1024 {
-                        return Err(invalid("invalid directory entry name"));
-                    }
-                    let directory = stream.read_u8().await? != 0;
-                    let size = stream.read_u64().await?;
-                    entries.push(Entry {
-                        name,
-                        directory,
-                        size,
-                    });
-                }
-                Ok(entries)
+                read_entries(&mut stream).await
             })
             .await?
         });
         self.finish(stream, result)
     }
 
-    /// サーバーにフォルダーを作る。同じ名前のフォルダーがあればそのまま使う。
-    pub fn make_folder(&mut self, remote: &str) -> io::Result<()> {
-        if !self.peer.extended {
-            return Err(needs_extended());
+    /// `directory` とその中のフォルダーの一覧をまとめて調べる。対応しないサーバーでは空を返す。
+    /// 数が多すぎるときは途中までの一覧を返す。
+    fn list_tree(&mut self, directory: &str) -> io::Result<Listings> {
+        if self.capabilities()? & CAP_TREE == 0 {
+            return Ok(Listings::new());
         }
-        let mut stream = self.begin(MAKE_FOLDER, remote)?;
-        let result = self
-            .runtime
-            .block_on(async { tokio::time::timeout(TIMEOUT, check(&mut stream)).await? });
+        let mut stream = self.begin(LIST_TREE, directory)?;
+        let result = self.runtime.block_on(async {
+            let mut listings = Listings::new();
+            let mut total = 0;
+            // 大きいフォルダーは調べ終わったものから届く。
+            while let Some((path, entries)) = tokio::time::timeout(TIMEOUT, async {
+                if stream.read_u8().await? == 0 {
+                    return Ok::<_, io::Error>(None);
+                }
+                let path = read_string(&mut stream).await?;
+                let entries = match stream.read_u8().await? {
+                    0 => Some(read_entries(&mut stream).await?),
+                    _ => None,
+                };
+                Ok(Some((path, entries)))
+            })
+            .await??
+            {
+                total += 1 + entries.as_ref().map_or(0, Vec::len);
+                if total > MAX_FILES + MAX_ENTRIES {
+                    return Err(invalid("too many entries"));
+                }
+                listings.insert(path, entries);
+            }
+            Ok(listings)
+        });
         self.finish(stream, result)
+    }
+
+    /// サーバーにフォルダーを順に作る。同じ名前のフォルダーがあればそのまま使う。
+    /// 応答を待たずに続けて頼む。失敗したら、それまでに作った件数とエラーを返す。
+    fn make_folders(&mut self, folders: &[&str]) -> Result<(), (usize, io::Error)> {
+        if !self.peer.extended {
+            return Err((0, needs_extended()));
+        }
+        let stream = self.connection().map_err(|error| (0, error))?;
+        let (mut reader, writer) = tokio::io::split(stream);
+        let mut writer = BufWriter::new(writer);
+        let mut made = 0;
+        let result = self.runtime.block_on(async {
+            let receive = async {
+                for _ in folders {
+                    tokio::time::timeout(TIMEOUT, check(&mut reader)).await??;
+                    made += 1;
+                }
+                Ok(())
+            };
+            let send = async {
+                for folder in folders {
+                    tokio::time::timeout(TIMEOUT, async {
+                        writer.write_u8(MAKE_FOLDER).await?;
+                        write_string(&mut writer, folder).await
+                    })
+                    .await??;
+                }
+                tokio::time::timeout(TIMEOUT, writer.flush()).await?
+            };
+            tokio::try_join!(biased; receive, send)
+        });
+        result.map_err(|error| (made, error))?;
+        self.stream = Some((reader.unsplit(writer.into_inner()), Instant::now()));
+        Ok(())
     }
 
     /// ローカルのファイルをサーバーの `remote` へ送る。`replace` なら同名のファイルを置き換える。
@@ -1018,7 +1065,8 @@ impl Plan {
             };
             let local = directory.join(name);
             if item.folder {
-                plan.receive_folder(session, remote, local, 0)?;
+                let mut listings = session.list_tree(remote)?;
+                plan.receive_folder(session, &mut listings, remote, local, 0)?;
             } else {
                 let existing = local_kind(&local);
                 plan.add_file(remote.clone(), local, existing, item.size);
@@ -1038,6 +1086,7 @@ impl Plan {
     fn receive_folder(
         &mut self,
         session: &mut FileSession<'_>,
+        listings: &mut Listings,
         remote: &str,
         local: PathBuf,
         depth: usize,
@@ -1053,7 +1102,13 @@ impl Plan {
             Some(true) => (),
             None => self.folders.push((remote.to_owned(), local.clone())),
         }
-        let entries = match session.list(remote) {
+        let listed = match listings.remove(remote) {
+            Some(Some(entries)) => Ok(entries),
+            Some(None) => Err(io::ErrorKind::PermissionDenied.into()),
+            // まとめて調べられないサーバーか、多すぎて途中までの一覧になったとき。
+            None => session.list(remote),
+        };
+        let entries = match listed {
             Ok(entries) => entries,
             // 開けないフォルダー (権限やジャンクション) は飛ばして、ほかを受け取る。
             Err(error) if error.kind() != io::ErrorKind::TimedOut => {
@@ -1071,7 +1126,7 @@ impl Plan {
             }
             let target = local.join(&entry.name);
             if entry.directory {
-                self.receive_folder(session, &path, target, depth + 1)?;
+                self.receive_folder(session, listings, &path, target, depth + 1)?;
             } else {
                 let existing = local_kind(&target);
                 self.add_file(path, target, existing, entry.size);
@@ -1148,19 +1203,17 @@ impl Plan {
                 format!("{sent} 件を転送した後、{name} で失敗しました。\n{error}"),
             )
         };
-        for (remote, local) in &self.folders {
-            let result = if self.send {
-                session.make_folder(remote)
-            } else {
+        if self.send {
+            let folders: Vec<_> = self.folders.iter().map(|(remote, _)| &**remote).collect();
+            if !folders.is_empty()
+                && let Err((made, error)) = session.make_folders(&folders)
+            {
+                return Err(failed(0, folders.get(made).unwrap_or(&""), error));
+            }
+        } else {
+            for (_, local) in &self.folders {
                 std::fs::create_dir_all(local)
-            };
-            if let Err(error) = result {
-                let name = if self.send {
-                    remote.clone()
-                } else {
-                    local.display().to_string()
-                };
-                return Err(failed(0, &name, error));
+                    .map_err(|error| failed(0, &local.display().to_string(), error))?;
             }
         }
         let mut files = Vec::with_capacity(self.files.len());
@@ -1258,7 +1311,7 @@ async fn serve_one(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), kind: u8)
     .await??;
     match kind {
         CAPABILITIES => {
-            let mut capabilities = CAP_TIMESTAMPS | CAP_QUEUED;
+            let mut capabilities = CAP_TIMESTAMPS | CAP_QUEUED | CAP_TREE;
             if cfg!(windows) {
                 capabilities |= CAP_CLIPBOARD | CAP_CLIPBOARD_WAIT;
             }
@@ -1339,14 +1392,38 @@ async fn serve_one(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), kind: u8)
                 .map_err(io::Error::other)?;
             tokio::time::timeout(TIMEOUT, async {
                 if let Some(entries) = report(stream, entries).await? {
-                    stream.write_u32(entries.len() as u32).await?;
-                    for entry in entries {
-                        write_string(stream, &entry.name).await?;
-                        stream.write_u8(u8::from(entry.directory)).await?;
-                        stream.write_u64(entry.size).await?;
-                    }
+                    write_entries(stream, &entries).await?;
                 }
                 stream.flush().await
+            })
+            .await?
+        }
+        LIST_TREE => {
+            let (found, mut listings) = tokio::sync::mpsc::channel(16);
+            // 相手が切断すると受け取り側がなくなり、調べるのをやめる。
+            tokio::task::spawn_blocking(move || list_tree(path, &found));
+            let mut writer = BufWriter::with_capacity(CHUNK, stream);
+            while let Some((path, entries)) = listings.recv().await {
+                tokio::time::timeout(TIMEOUT, async {
+                    writer.write_u8(1).await?;
+                    write_string(&mut writer, &path).await?;
+                    match &entries {
+                        Some(entries) => {
+                            writer.write_u8(0).await?;
+                            write_entries(&mut writer, entries).await?;
+                        }
+                        None => writer.write_u8(1).await?,
+                    }
+                    if listings.is_empty() {
+                        writer.flush().await?;
+                    }
+                    Ok::<_, io::Error>(())
+                })
+                .await??;
+            }
+            tokio::time::timeout(TIMEOUT, async {
+                writer.write_u8(0).await?;
+                writer.flush().await
             })
             .await?
         }
@@ -1572,6 +1649,41 @@ async fn report<T>(
     Ok(value)
 }
 
+async fn read_entries(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<Entry>> {
+    let count = stream.read_u32().await? as usize;
+    if count > MAX_ENTRIES {
+        return Err(invalid("too many entries"));
+    }
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = read_string(stream).await?;
+        if name.len() > 1024 {
+            return Err(invalid("invalid directory entry name"));
+        }
+        let directory = stream.read_u8().await? != 0;
+        let size = stream.read_u64().await?;
+        entries.push(Entry {
+            name,
+            directory,
+            size,
+        });
+    }
+    Ok(entries)
+}
+
+async fn write_entries(
+    stream: &mut (impl AsyncWrite + Unpin),
+    entries: &[Entry],
+) -> io::Result<()> {
+    stream.write_u32(entries.len() as u32).await?;
+    for entry in entries {
+        write_string(stream, &entry.name).await?;
+        stream.write_u8(u8::from(entry.directory)).await?;
+        stream.write_u64(entry.size).await?;
+    }
+    Ok(())
+}
+
 async fn read_string(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<String> {
     let length = stream.read_u16().await? as usize;
     if length > MAX_PATH {
@@ -1652,6 +1764,25 @@ fn validate_path(path: &str, folder: bool) -> io::Result<&Path> {
     Err(invalid(
         "select a folder or file on an available server drive",
     ))
+}
+
+/// `root` とその中のフォルダーの一覧を、親から順に `found` へ送る。深さと数の上限で打ち切る。
+fn list_tree(root: String, found: &tokio::sync::mpsc::Sender<(String, Option<Vec<Entry>>)>) {
+    let mut folders = std::collections::VecDeque::from([(root, 0)]);
+    let mut total = 0;
+    while let Some((path, depth)) = folders.pop_front() {
+        let entries = list(&path).ok();
+        for entry in entries.iter().flatten().filter(|entry| entry.directory) {
+            let child = remote_join(&path, &entry.name);
+            if depth + 1 < MAX_DEPTH && child.len() <= MAX_PATH {
+                folders.push_back((child, depth + 1));
+            }
+        }
+        total += 1 + entries.as_ref().map_or(0, Vec::len);
+        if found.blocking_send((path, entries)).is_err() || total > MAX_FILES {
+            return;
+        }
+    }
 }
 
 fn list(path: &str) -> io::Result<Vec<Entry>> {
@@ -2080,7 +2211,7 @@ mod tests {
         let mut session = peer.session().unwrap();
         assert_eq!(
             session.capabilities().unwrap(),
-            CAP_TIMESTAMPS | CAP_CLIPBOARD | CAP_QUEUED | CAP_CLIPBOARD_WAIT
+            CAP_TIMESTAMPS | CAP_CLIPBOARD | CAP_QUEUED | CAP_CLIPBOARD_WAIT | CAP_TREE
         );
         let (stage, free) = session.clipboard_stage().unwrap();
         assert!(free > 0);
@@ -2258,11 +2389,16 @@ mod tests {
     #[test]
     fn receive_ignores_unsafe_names_and_unreadable_folders() {
         let back = TempDir::new("unsafe");
-        let peer = responder(|mut stream| async move {
+        let serve_names = |mut stream: tokio::io::DuplexStream| async move {
             stream.write_u8(0).await.unwrap();
             while let Ok(kind) = stream.read_u8().await {
                 let path = read_string(&mut stream).await.unwrap();
-                assert_eq!(kind, LIST);
+                if kind == LIST_TREE {
+                    stream.write_u8(1).await.unwrap();
+                    write_string(&mut stream, &path).await.unwrap();
+                } else {
+                    assert_eq!(kind, LIST);
+                }
                 if path.ends_with("locked") {
                     report::<()>(&mut stream, Err(io::Error::other("access denied")))
                         .await
@@ -2284,14 +2420,26 @@ mod tests {
                     stream.write_u8(u8::from(directory)).await.unwrap();
                     stream.write_u64(1).await.unwrap();
                 }
+                if kind == LIST_TREE {
+                    stream.write_u8(1).await.unwrap();
+                    write_string(&mut stream, &format!(r"{path}\locked"))
+                        .await
+                        .unwrap();
+                    stream.write_all(&[1, 0]).await.unwrap();
+                }
                 stream.flush().await.unwrap();
             }
-        });
-        let remotes = [item(r"C:\shared\folder".to_owned(), true)];
-        let plan = Plan::receive(&mut peer.session().unwrap(), &remotes, &back.0).unwrap();
-        let files: Vec<_> = plan.files.iter().map(|file| file.local.clone()).collect();
-        assert_eq!(files, [back.join("folder").join("ok.txt")]);
-        assert_eq!(plan.blocked.len(), 5);
+        };
+        // 1 つずつ調べるサーバーと、まとめて調べるサーバー。
+        for capabilities in [0, CAP_TREE] {
+            let peer = responder(serve_names);
+            peer.capabilities.set(capabilities).unwrap();
+            let remotes = [item(r"C:\shared\folder".to_owned(), true)];
+            let plan = Plan::receive(&mut peer.session().unwrap(), &remotes, &back.0).unwrap();
+            let files: Vec<_> = plan.files.iter().map(|file| file.local.clone()).collect();
+            assert_eq!(files, [back.join("folder").join("ok.txt")]);
+            assert_eq!(plan.blocked.len(), 5);
+        }
     }
 
     /// 接続した回数を数える相手。
@@ -2433,5 +2581,40 @@ mod tests {
         let plan = Plan::send(&mut peer.session().unwrap(), &server.remote(""), &locals).unwrap();
         plan.run(&peer, false).unwrap();
         assert_eq!(std::fs::read(server.join("b")).unwrap(), b"data");
+    }
+
+    /// まとめて調べた一覧でも、1 つずつ調べたときと同じ計画になる。
+    #[cfg(windows)]
+    #[test]
+    fn tree_listing_gives_the_same_plan() {
+        let server = TempDir::new("tree-server");
+        let back = TempDir::new("tree-back");
+        write(&server.join(r"top\a.txt"), b"a");
+        write(&server.join(r"top\深い\中\b.txt"), b"bb");
+        std::fs::create_dir_all(server.join(r"top\空")).unwrap();
+        let items = [item(server.remote("top"), true)];
+        let plan = |peer: &FilePeer| {
+            let mut session = peer.session().unwrap();
+            let plan = Plan::receive(&mut session, &items, &back.0).unwrap();
+            let files: Vec<_> = plan
+                .files
+                .iter()
+                .map(|file| (file.remote.clone(), file.local.clone(), file.size))
+                .collect();
+            (plan.folders, files, plan.blocked)
+        };
+        let peer = local_peer();
+        let listings = peer.session().unwrap().list_tree(&items[0].path).unwrap();
+        assert_eq!(listings.len(), 4);
+        let older = local_peer();
+        older.capabilities.set(CAP_TIMESTAMPS).unwrap();
+        let expected = plan(&older);
+        assert_eq!((expected.0.len(), expected.1.len()), (4, 2));
+        assert_eq!(plan(&peer), expected);
+
+        // 開けないフォルダーは転送できないものになる。
+        let missing = [item(server.remote("missing"), true)];
+        let plan = Plan::receive(&mut peer.session().unwrap(), &missing, &back.0).unwrap();
+        assert_eq!(plan.blocked, [missing[0].path.clone()]);
     }
 }

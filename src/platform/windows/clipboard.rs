@@ -358,7 +358,11 @@ pub fn read_clipboard_files() -> io::Result<(u32, Vec<PathBuf>)> {
     let Ok(handle) = (unsafe { GetClipboardData(CF_HDROP) }) else {
         return Ok((sequence, Vec::new()));
     };
-    let drop = HDROP(handle.0);
+    Ok((sequence, dropped_files(HDROP(handle.0))))
+}
+
+/// `CF_HDROP` が指すファイルやフォルダーのパス。
+pub(super) fn dropped_files(drop: HDROP) -> Vec<PathBuf> {
     let count = unsafe { DragQueryFileW(drop, u32::MAX, None) };
     let mut paths = Vec::with_capacity(count as usize);
     for index in 0..count {
@@ -367,7 +371,7 @@ pub fn read_clipboard_files() -> io::Result<(u32, Vec<PathBuf>)> {
         let copied = unsafe { DragQueryFileW(drop, index, Some(&mut buffer)) } as usize;
         paths.push(PathBuf::from(OsString::from_wide(&buffer[..copied])));
     }
-    Ok((sequence, paths))
+    paths
 }
 
 /// ファイルやフォルダーをクリップボードに入れる (エクスプローラーで「コピー」したのと同じ)。
