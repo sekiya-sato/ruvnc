@@ -6,6 +6,7 @@
 
 use std::io::{self, Read};
 use std::sync::Arc;
+use std::time::Duration;
 
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 
@@ -40,6 +41,8 @@ pub trait LocalClipboard: Send + Sync {
     fn text(&self) -> Option<String>;
     /// ローカルのテキストを置き換える。`from` 以外の接続には変更として知らせる。
     fn set_text(&self, from: u64, text: String);
+    /// 先に頼んだ `set_text` の反映を、`timeout` まで待つ。すぐ反映する実装なら何もしなくてよい。
+    fn wait_applied(&self, _timeout: Duration) {}
 }
 
 /// デスクトップが共有するクリップボード。`writable` が偽 (閲覧専用) なら受信したテキストは捨てる。

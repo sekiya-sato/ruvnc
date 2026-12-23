@@ -9,13 +9,12 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ruvnc::transfer::{self, FilePeer, Plan};
 
 /// 接続先で Ctrl+C を押してから、クリップボードにファイルが入るのを待つ時間。
 const CLIPBOARD_WAIT: Duration = Duration::from_secs(3);
-const CLIPBOARD_POLL: Duration = Duration::from_millis(150);
 
 /// 別のスレッドで行う転送の結果。画面のスレッドで受け取って続きを行う。
 pub(super) enum Step {
@@ -50,19 +49,12 @@ enum Stage {
 /// `baseline` は前に調べたときのクリップボードの変更番号。古いコピーを受け取り直さないために使う。
 pub(super) fn plan_copy(peer: &FilePeer, baseline: &AtomicU32) -> io::Result<Step> {
     let mut session = peer.session()?;
-    let start = Instant::now();
-    let items = loop {
-        let (sequence, items) = session.clipboard_files()?;
-        if sequence != baseline.load(Ordering::Relaxed) && !items.is_empty() {
-            baseline.store(sequence, Ordering::Relaxed);
-            break items;
-        }
-        if start.elapsed() >= CLIPBOARD_WAIT {
-            baseline.store(sequence, Ordering::Relaxed);
-            return Ok(Step::Nothing);
-        }
-        std::thread::sleep(CLIPBOARD_POLL);
-    };
+    let (sequence, items) =
+        session.wait_clipboard_files(baseline.load(Ordering::Relaxed), CLIPBOARD_WAIT)?;
+    baseline.store(sequence, Ordering::Relaxed);
+    if items.is_empty() {
+        return Ok(Step::Nothing);
+    }
     let stage = transfer::new_stage()?;
     let plan = Plan::receive(&mut session, &items, &stage)?;
     Ok(Step::Planned(Clip {

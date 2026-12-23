@@ -1,15 +1,17 @@
 use crate::session::{Endpoint, FILE_ALPN, TIMEOUT};
 use std::{
+    cell::RefCell,
     collections::HashMap,
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
+use tokio::sync::watch;
 
 const MAX_PATH: usize = 32_768;
 const MAX_ENTRIES: usize = 65_536;
@@ -33,10 +35,28 @@ const CLIPBOARD_FILES: u8 = 10;
 const CLIPBOARD_STAGE: u8 = 11;
 /// 一時フォルダーの中身をサーバーのクリップボードに入れる。
 const CLIPBOARD_SET: u8 = 12;
+/// ファイルを、1 件ごとの応答を待たずに続けて送る。サーバーは保存した順に 1 件ずつ答える。
+/// 失敗したら以降のデータは読み捨て、接続を終える。
+const UPLOAD_QUEUED: u8 = 13;
+/// サーバーのクリップボードに新しいファイルが入るのを待って調べる。
+const CLIPBOARD_WAIT: u8 = 14;
 /// 更新日時を送受信できる。
 pub const CAP_TIMESTAMPS: u32 = 1;
 /// クリップボードのファイルを扱える。
 pub const CAP_CLIPBOARD: u32 = 2;
+/// ファイルを応答を待たずに続けて送れる (`UPLOAD_QUEUED`)。
+const CAP_QUEUED: u32 = 4;
+/// クリップボードの変化をサーバー側で待てる (`CLIPBOARD_WAIT`)。
+const CAP_CLIPBOARD_WAIT: u32 = 8;
+/// 応答を待たずに進めるファイルの数と大きさの上限。大きいファイルを保存し終えるまで次を始めない
+/// ようにして、保存を待つ間に通信が時間切れにならないようにする。
+const QUEUE_FILES: usize = 256;
+const QUEUE_BYTES: u64 = 4 << 20;
+/// クリップボードの変化を調べる間隔。サーバー側と、待つ操作のない古いサーバーに問い合わせるとき。
+const WAIT_POLL: Duration = Duration::from_millis(10);
+const REMOTE_POLL: Duration = Duration::from_millis(150);
+/// サーバーが 1 回の操作でクリップボードの変化を待つ上限 (`TIMEOUT` より短くする)。
+const MAX_WAIT: Duration = Duration::from_secs(4);
 const UNKNOWN_OPERATION: &str = "unknown file operation";
 /// クリップボードへ渡すファイルを置く一時フォルダーの名前。
 const STAGE_DIRECTORY: &str = "ruVNC-clip";
@@ -66,6 +86,10 @@ pub struct FilePeer {
     pub(crate) extended: bool,
     /// サーバーが対応する機能 (`CAP_*`)。初めて必要になったときに問い合わせる。
     capabilities: OnceLock<u32>,
+    /// 前の操作で使い終えた接続。続く操作で使い回す。
+    idle: Mutex<Option<(Stream, Instant)>>,
+    /// 接続を使い回せるよう、すべての操作を同じランタイムで動かす。
+    runtime: OnceLock<tokio::runtime::Runtime>,
 }
 
 /// サーバーのクリップボードにあるファイルやフォルダー。
@@ -102,6 +126,8 @@ impl FilePeer {
             route: Route::Tls { endpoint, ticket },
             extended,
             capabilities: OnceLock::new(),
+            idle: Mutex::new(None),
+            runtime: OnceLock::new(),
         }
     }
 
@@ -111,10 +137,17 @@ impl FilePeer {
     }
 
     pub fn session(&self) -> io::Result<FileSession<'_>> {
+        let runtime = match self.runtime.get() {
+            Some(runtime) => runtime,
+            None => {
+                let created = crate::session::runtime()?;
+                self.runtime.get_or_init(|| created)
+            }
+        };
         Ok(FileSession {
             peer: self,
-            runtime: crate::session::runtime()?,
-            stream: None,
+            runtime,
+            stream: self.idle.lock().unwrap().take(),
             progress: None,
         })
     }
@@ -165,10 +198,21 @@ impl FilePeer {
 /// 続けて行うファイル操作。対応するサーバーでは 1 本の接続を使い回す。
 pub struct FileSession<'a> {
     peer: &'a FilePeer,
-    runtime: tokio::runtime::Runtime,
+    runtime: &'a tokio::runtime::Runtime,
     stream: Option<(Stream, Instant)>,
     /// 送受信したバイト数を足していく先。
     progress: Option<Arc<AtomicU64>>,
+}
+
+impl Drop for FileSession<'_> {
+    fn drop(&mut self) {
+        if self.peer.extended
+            && let Some(stream) = self.stream.take()
+            && let Ok(mut idle) = self.peer.idle.lock()
+        {
+            *idle = Some(stream);
+        }
+    }
 }
 
 impl FileSession<'_> {
@@ -216,26 +260,42 @@ impl FileSession<'_> {
     pub fn clipboard_files(&mut self) -> io::Result<(u32, Vec<RemoteItem>)> {
         self.require(CAP_CLIPBOARD)?;
         let mut stream = self.begin(CLIPBOARD_FILES, "")?;
-        let result = self.runtime.block_on(async {
-            tokio::time::timeout(TIMEOUT, async {
-                check(&mut stream).await?;
-                let sequence = stream.read_u32().await?;
-                let count = stream.read_u32().await? as usize;
-                if count > MAX_ENTRIES {
-                    return Err(invalid("too many entries"));
-                }
-                let mut items = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let path = read_string(&mut stream).await?;
-                    let folder = stream.read_u8().await? != 0;
-                    let size = stream.read_u64().await?;
-                    items.push(RemoteItem { path, folder, size });
-                }
-                Ok((sequence, items))
-            })
-            .await?
-        });
+        let result = self.runtime.block_on(read_clipboard_reply(&mut stream));
         self.finish(stream, result)
+    }
+
+    /// サーバーのクリップボードが `baseline` から変わり、ファイルが入るまで待つ。
+    /// `timeout` までに入らなければ、そのときの変更番号だけを返す。
+    pub fn wait_clipboard_files(
+        &mut self,
+        baseline: u32,
+        timeout: Duration,
+    ) -> io::Result<(u32, Vec<RemoteItem>)> {
+        let start = Instant::now();
+        if self.capabilities()? & CAP_CLIPBOARD_WAIT != 0 {
+            let timeout = timeout.min(MAX_WAIT);
+            let mut stream = self.begin(CLIPBOARD_WAIT, "")?;
+            let result = self.runtime.block_on(async {
+                tokio::time::timeout(TIMEOUT, async {
+                    stream.write_u32(baseline).await?;
+                    stream.write_u32(timeout.as_millis() as u32).await?;
+                    stream.flush().await
+                })
+                .await??;
+                read_clipboard_reply(&mut stream).await
+            });
+            return self.finish(stream, result);
+        }
+        loop {
+            let (sequence, items) = self.clipboard_files()?;
+            if sequence != baseline && !items.is_empty() {
+                return Ok((sequence, items));
+            }
+            if start.elapsed() >= timeout {
+                return Ok((sequence, Vec::new()));
+            }
+            std::thread::sleep(REMOTE_POLL);
+        }
     }
 
     /// サーバーに新しい一時フォルダーを作り、そのパスと空き容量を返す。
@@ -270,17 +330,8 @@ impl FileSession<'_> {
 
     /// 操作を始める。失敗した操作の接続は使い回さない (やり取りの途中かもしれないため)。
     fn begin(&mut self, kind: u8, path: &str) -> io::Result<Stream> {
-        let reuse = self
-            .stream
-            .take()
-            .filter(|(_, used)| self.peer.extended && used.elapsed() < REUSE)
-            .map(|(stream, _)| stream);
-        let peer = self.peer;
+        let mut stream = self.connection()?;
         self.runtime.block_on(async {
-            let mut stream = match reuse {
-                Some(stream) => stream,
-                None => peer.connect().await?,
-            };
             tokio::time::timeout(TIMEOUT, async {
                 stream.write_u8(kind).await?;
                 write_string(&mut stream, path).await?;
@@ -289,6 +340,18 @@ impl FileSession<'_> {
             .await??;
             Ok(stream)
         })
+    }
+
+    /// 使い回せる接続があればそれを、なければ新しい接続を返す。
+    fn connection(&mut self) -> io::Result<Stream> {
+        let reuse = self
+            .stream
+            .take()
+            .filter(|(_, used)| self.peer.extended && used.elapsed() < REUSE);
+        match reuse {
+            Some((stream, _)) => Ok(stream),
+            None => self.runtime.block_on(self.peer.connect()),
+        }
     }
 
     fn finish<T>(&mut self, stream: Stream, result: io::Result<T>) -> io::Result<T> {
@@ -346,14 +409,7 @@ impl FileSession<'_> {
             return Err(needs_extended());
         }
         let timed = self.capabilities()? & CAP_TIMESTAMPS != 0;
-        let (mut file, size, modified) = self.runtime.block_on(async {
-            let file = tokio::fs::File::open(local).await?;
-            let info = file.metadata().await?;
-            if !info.is_file() {
-                return Err(invalid("select a regular file"));
-            }
-            Ok((file, info.len(), info.modified().ok()))
-        })?;
+        let (mut file, size, modified) = self.runtime.block_on(open_file(local))?;
         let kind = match (replace, timed) {
             (false, false) => UPLOAD,
             (true, false) => UPLOAD_REPLACE,
@@ -384,24 +440,273 @@ impl FileSession<'_> {
         let timed = self.capabilities()? & CAP_TIMESTAMPS != 0;
         let mut stream = self.begin(if timed { DOWNLOAD_TIMED } else { DOWNLOAD }, remote)?;
         let progress = self.progress.clone();
-        let result = self.runtime.block_on(async {
-            let (size, modified) = tokio::time::timeout(TIMEOUT, async {
-                check(&mut stream).await?;
-                let size = stream.read_u64().await?;
-                let modified = if timed { stream.read_u64().await? } else { 0 };
-                Ok::<_, io::Error>((size, from_millis(modified)))
-            })
-            .await??;
-            let pending = Pending::create(local, replace).await?;
-            let target = Target {
-                path: local,
-                replace,
-                modified,
-            };
-            finish_save(&mut stream, size, pending, target, progress.as_deref()).await
-        });
+        let result = self.runtime.block_on(receive_file(
+            &mut stream,
+            timed,
+            local,
+            replace,
+            progress.as_deref(),
+        ));
         self.finish(stream, result)
     }
+
+    /// `files` を順に転送する。対応するサーバーとは、1 件ごとの応答を待たずに続けて進める。
+    /// 失敗したら、それまでに終えた件数とエラーを返す。
+    fn transfer(&mut self, files: &[&FileStep], send: bool) -> Result<(), (usize, io::Error)> {
+        let capabilities = self.capabilities().map_err(|error| (0, error))?;
+        let queued = if send {
+            capabilities & CAP_QUEUED != 0
+        } else {
+            self.peer.extended
+        };
+        if !queued || files.len() < 2 {
+            for (done, file) in files.iter().enumerate() {
+                if send {
+                    self.upload(&file.remote, &file.local, file.exists)
+                } else {
+                    self.download(&file.remote, &file.local, file.exists)
+                }
+                .map_err(|error| (done, error))?;
+            }
+            return Ok(());
+        }
+        let stream = self.connection().map_err(|error| (0, error))?;
+        let progress = self.progress.clone();
+        let progress = progress.as_deref();
+        let stream = self.runtime.block_on(async {
+            if send {
+                send_queued(stream, files, progress).await
+            } else {
+                let timed = capabilities & CAP_TIMESTAMPS != 0;
+                receive_queued(stream, files, timed, progress).await
+            }
+        })?;
+        self.stream = Some((stream, Instant::now()));
+        Ok(())
+    }
+}
+
+/// 応答を待たずに進めたファイルの記録。
+struct Queue {
+    /// 始めたファイルまでの大きさの合計。
+    ends: RefCell<Vec<u64>>,
+    /// 終えたファイルの数。
+    done: watch::Sender<usize>,
+}
+
+impl Queue {
+    fn new() -> Self {
+        Self {
+            ends: RefCell::default(),
+            done: watch::Sender::new(0),
+        }
+    }
+
+    fn started(&self) -> usize {
+        self.ends.borrow().len()
+    }
+
+    fn done(&self) -> usize {
+        *self.done.borrow()
+    }
+
+    fn start(&self, size: u64) {
+        let mut ends = self.ends.borrow_mut();
+        let total = ends.last().copied().unwrap_or(0);
+        ends.push(total.saturating_add(size));
+    }
+
+    fn finish_one(&self) {
+        self.done.send_modify(|done| *done += 1);
+    }
+
+    /// `done` 件を終えたとき、次のファイルを始めてよいか。
+    fn has_room(&self, done: usize) -> bool {
+        let ends = self.ends.borrow();
+        let total = |count: usize| count.checked_sub(1).map_or(0, |last| ends[last]);
+        ends.len() - done < QUEUE_FILES && total(ends.len()) - total(done) <= QUEUE_BYTES
+    }
+
+    async fn room(&self) {
+        let _ = self
+            .done
+            .subscribe()
+            .wait_for(|&done| self.has_room(done))
+            .await;
+    }
+
+    /// 始めたファイルをすべて終えるまで待つ。
+    async fn drained(&self) {
+        let started = self.started();
+        let _ = self
+            .done
+            .subscribe()
+            .wait_for(|&done| done >= started)
+            .await;
+    }
+}
+
+/// `UPLOAD_QUEUED` でファイルを続けて送り、並行して 1 件ずつの結果を受け取る。
+async fn send_queued(
+    stream: Stream,
+    files: &[&FileStep],
+    progress: Option<&AtomicU64>,
+) -> Result<Stream, (usize, io::Error)> {
+    let (mut reader, writer) = tokio::io::split(stream);
+    let mut writer = BufWriter::with_capacity(CHUNK, writer);
+    let queue = Queue::new();
+    // 中身まで送り終えたファイルの数。保存の待ち時間はそこから数える。
+    let sent = watch::Sender::new(0);
+    let receive = async {
+        let mut sent = sent.subscribe();
+        for index in 0..files.len() {
+            let late = async {
+                let _ = sent.wait_for(|&sent| sent > index).await;
+                let size = {
+                    let ends = queue.ends.borrow();
+                    ends[index] - index.checked_sub(1).map_or(0, |last| ends[last])
+                };
+                tokio::time::sleep(saving_time(size)).await;
+            };
+            tokio::select! {
+                biased;
+                status = check(&mut reader) => status?,
+                () = late => return Err(io::ErrorKind::TimedOut.into()),
+            }
+            queue.finish_one();
+        }
+        Ok(())
+    };
+    let send = async {
+        for file in files {
+            queue.room().await;
+            let (mut source, size, modified) = match open_file(&file.local).await {
+                Ok(opened) => opened,
+                Err(error) => {
+                    // 送り終えた分の結果を受け取ってから、このファイルの失敗として終える。
+                    queue.drained().await;
+                    return Err(error);
+                }
+            };
+            queue.start(size);
+            tokio::time::timeout(TIMEOUT, async {
+                writer.write_u8(UPLOAD_QUEUED).await?;
+                write_string(&mut writer, &file.remote).await?;
+                writer.write_u64(size).await?;
+                writer.write_u64(to_millis(modified)).await?;
+                writer.write_u8(u8::from(file.exists)).await
+            })
+            .await??;
+            copy_exact(&mut source, &mut writer, size, progress).await?;
+            sent.send_modify(|sent| *sent += 1);
+        }
+        Ok(())
+    };
+    // 送信も同時に失敗したときは、理由の分かるサーバーの答えを優先する。
+    let result = tokio::try_join!(biased; receive, send);
+    match result {
+        Ok(_) => Ok(reader.unsplit(writer.into_inner())),
+        Err(error) => Err((queue.done(), error)),
+    }
+}
+
+/// ファイルの要求を先に出しておき、届いた順に保存する。操作はこれまでと同じなので、
+/// 接続を使い回せるサーバー (0.7.3 以降) ならどれとでも使える。
+async fn receive_queued(
+    stream: Stream,
+    files: &[&FileStep],
+    timed: bool,
+    progress: Option<&AtomicU64>,
+) -> Result<Stream, (usize, io::Error)> {
+    let (mut reader, writer) = tokio::io::split(stream);
+    let mut writer = BufWriter::with_capacity(CHUNK, writer);
+    let queue = Queue::new();
+    let receive = async {
+        for file in files {
+            receive_file(&mut reader, timed, &file.local, file.exists, progress).await?;
+            queue.finish_one();
+        }
+        Ok(())
+    };
+    let send = async {
+        for file in files {
+            if !queue.has_room(queue.done()) {
+                tokio::time::timeout(TIMEOUT, writer.flush()).await??;
+                queue.room().await;
+            }
+            queue.start(file.size);
+            tokio::time::timeout(TIMEOUT, async {
+                writer
+                    .write_u8(if timed { DOWNLOAD_TIMED } else { DOWNLOAD })
+                    .await?;
+                write_string(&mut writer, &file.remote).await
+            })
+            .await??;
+        }
+        tokio::time::timeout(TIMEOUT, writer.flush()).await?
+    };
+    let result = tokio::try_join!(biased; receive, send);
+    match result {
+        Ok(_) => Ok(reader.unsplit(writer.into_inner())),
+        Err(error) => Err((queue.done(), error)),
+    }
+}
+
+/// 要求したファイルを受け取り、`local` へ保存する。
+async fn receive_file(
+    stream: &mut (impl AsyncRead + Unpin),
+    timed: bool,
+    local: &Path,
+    replace: bool,
+    progress: Option<&AtomicU64>,
+) -> io::Result<()> {
+    let (size, modified) = tokio::time::timeout(TIMEOUT, async {
+        check(stream).await?;
+        let size = stream.read_u64().await?;
+        let modified = if timed { stream.read_u64().await? } else { 0 };
+        Ok::<_, io::Error>((size, from_millis(modified)))
+    })
+    .await??;
+    let pending = Pending::create(local, replace).await?;
+    let target = Target {
+        path: local,
+        replace,
+        modified,
+    };
+    finish_save(stream, size, pending, target, progress).await
+}
+
+/// 送るファイルを開き、大きさと更新日時を調べる。
+async fn open_file(path: &Path) -> io::Result<(tokio::fs::File, u64, Option<SystemTime>)> {
+    let file = tokio::fs::File::open(path).await?;
+    let info = file.metadata().await?;
+    if !info.is_file() {
+        return Err(invalid("select a regular file"));
+    }
+    Ok((file, info.len(), info.modified().ok()))
+}
+
+/// サーバーのクリップボードの変更番号とファイルの一覧を読む。
+async fn read_clipboard_reply(
+    stream: &mut (impl AsyncRead + Unpin),
+) -> io::Result<(u32, Vec<RemoteItem>)> {
+    tokio::time::timeout(TIMEOUT, async {
+        check(stream).await?;
+        let sequence = stream.read_u32().await?;
+        let count = stream.read_u32().await? as usize;
+        if count > MAX_ENTRIES {
+            return Err(invalid("too many entries"));
+        }
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            let path = read_string(stream).await?;
+            let folder = stream.read_u8().await? != 0;
+            let size = stream.read_u64().await?;
+            items.push(RemoteItem { path, folder, size });
+        }
+        Ok((sequence, items))
+    })
+    .await?
 }
 
 /// 更新日時を UNIX 時刻のミリ秒で表す。分からなければ 0。
@@ -836,8 +1141,6 @@ impl Plan {
         }
         let mut session = peer.session()?;
         session.progress = progress.clone();
-        let mut sent = 0;
-        let mut replaced = 0;
         let mut skipped = 0;
         let failed = |sent: usize, name: &str, error: io::Error| {
             io::Error::new(
@@ -857,30 +1160,28 @@ impl Plan {
                 } else {
                     local.display().to_string()
                 };
-                return Err(failed(sent, &name, error));
+                return Err(failed(0, &name, error));
             }
         }
+        let mut files = Vec::with_capacity(self.files.len());
         for file in &self.files {
             if file.exists && !overwrite {
                 skipped += 1;
                 if let Some(progress) = &progress {
                     progress.fetch_add(file.size, Ordering::Relaxed);
                 }
-                continue;
-            }
-            let result = if self.send {
-                session.upload(&file.remote, &file.local, file.exists)
             } else {
-                session.download(&file.remote, &file.local, file.exists)
-            };
-            if let Err(error) = result {
-                return Err(failed(sent, &self.target_name(file), error));
-            }
-            sent += 1;
-            if file.exists {
-                replaced += 1;
+                files.push(file);
             }
         }
+        if let Err((sent, error)) = session.transfer(&files, self.send) {
+            let name = files
+                .get(sent)
+                .map_or_else(Default::default, |file| self.target_name(file));
+            return Err(failed(sent, &name, error));
+        }
+        let sent = files.len();
+        let replaced = files.iter().filter(|file| file.exists).count();
         let mut message = format!("{sent} 件のファイルを転送しました。");
         if !self.folders.is_empty() {
             message += &format!("\nフォルダーを {} 件作りました。", self.folders.len());
@@ -943,7 +1244,7 @@ pub(crate) async fn serve(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) ->
 }
 
 async fn serve_one(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), kind: u8) -> io::Result<()> {
-    let timed = matches!(kind, UPLOAD_TIMED | UPLOAD_REPLACE_TIMED);
+    let timed = matches!(kind, UPLOAD_TIMED | UPLOAD_REPLACE_TIMED | UPLOAD_QUEUED);
     let (path, size, modified) = tokio::time::timeout(TIMEOUT, async {
         let path = read_string(stream).await?;
         let size = if matches!(kind, UPLOAD | UPLOAD_REPLACE) || timed {
@@ -957,7 +1258,10 @@ async fn serve_one(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), kind: u8)
     .await??;
     match kind {
         CAPABILITIES => {
-            let capabilities = CAP_TIMESTAMPS | if cfg!(windows) { CAP_CLIPBOARD } else { 0 };
+            let mut capabilities = CAP_TIMESTAMPS | CAP_QUEUED;
+            if cfg!(windows) {
+                capabilities |= CAP_CLIPBOARD | CAP_CLIPBOARD_WAIT;
+            }
             tokio::time::timeout(TIMEOUT, async {
                 report(stream, Ok(())).await?;
                 stream.write_u32(capabilities).await?;
@@ -965,10 +1269,18 @@ async fn serve_one(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), kind: u8)
             })
             .await?
         }
-        CLIPBOARD_FILES => {
-            let files = tokio::task::spawn_blocking(clipboard_files)
-                .await
-                .map_err(io::Error::other)?;
+        CLIPBOARD_FILES | CLIPBOARD_WAIT => {
+            let files = if kind == CLIPBOARD_WAIT {
+                let (baseline, timeout) = tokio::time::timeout(TIMEOUT, async {
+                    Ok::<_, io::Error>((stream.read_u32().await?, stream.read_u32().await?))
+                })
+                .await??;
+                wait_clipboard_files(baseline, Duration::from_millis(timeout.into())).await
+            } else {
+                tokio::task::spawn_blocking(clipboard_files)
+                    .await
+                    .map_err(io::Error::other)?
+            };
             tokio::time::timeout(TIMEOUT, async {
                 if let Some((sequence, items)) = report(stream, files).await? {
                     stream.write_u32(sequence).await?;
@@ -1082,17 +1394,30 @@ async fn serve_one(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), kind: u8)
             tokio::time::timeout(TIMEOUT, report(stream, result)).await??;
             Ok(())
         }
-        DOWNLOAD | DOWNLOAD_TIMED => {
-            let file = async {
+        UPLOAD_QUEUED => {
+            let replace = tokio::time::timeout(TIMEOUT, stream.read_u8()).await?? != 0;
+            let result = async {
                 let path = validate_path(&path, false)?;
-                let file = tokio::fs::File::open(path).await?;
-                let info = file.metadata().await?;
-                if !info.is_file() {
-                    return Err(invalid("select a regular file"));
-                }
-                Ok((file, info.len(), info.modified().ok()))
+                let pending = Pending::create(path, replace).await?;
+                let target = Target {
+                    path,
+                    replace,
+                    modified,
+                };
+                finish_save(stream, size, pending, target, None).await
             }
             .await;
+            let saved = tokio::time::timeout(TIMEOUT, report(stream, result)).await??;
+            if saved.is_none() {
+                // 続くファイルがもう送られてきている。中身を操作として読まないよう、相手が
+                // 閉じるまで読み捨てる (先に閉じると、失敗の理由が相手に届かないことがある)。
+                let mut bytes = vec![0; CHUNK];
+                while tokio::time::timeout(TIMEOUT, stream.read(&mut bytes)).await?? > 0 {}
+            }
+            Ok(())
+        }
+        DOWNLOAD | DOWNLOAD_TIMED => {
+            let file = async { open_file(validate_path(&path, false)?).await }.await;
             let Some((mut file, size, modified)) =
                 tokio::time::timeout(TIMEOUT, report(stream, file)).await??
             else {
@@ -1147,6 +1472,45 @@ fn clipboard_files() -> io::Result<(u32, Vec<RemoteItem>)> {
 
 #[cfg(not(windows))]
 fn clipboard_files() -> io::Result<(u32, Vec<RemoteItem>)> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// クリップボードが `baseline` から変わり、ファイルが入るまで待つ。
+/// `timeout` までに入らなければ、そのときの変更番号と空の一覧を返す。
+#[cfg(windows)]
+async fn wait_clipboard_files(
+    baseline: u32,
+    timeout: Duration,
+) -> io::Result<(u32, Vec<RemoteItem>)> {
+    use crate::platform::windows::{clipboard_has_files, clipboard_sequence};
+    let deadline = Instant::now() + timeout.min(MAX_WAIT);
+    let mut seen = baseline;
+    loop {
+        let sequence = clipboard_sequence();
+        if sequence != seen && clipboard_has_files() {
+            // コピーしたアプリがまだ開いていて読めないときは、次の周回で読み直す。
+            if let Ok((sequence, items)) = tokio::task::spawn_blocking(clipboard_files)
+                .await
+                .map_err(io::Error::other)?
+            {
+                if sequence != baseline && !items.is_empty() {
+                    return Ok((sequence, items));
+                }
+                seen = sequence;
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok((clipboard_sequence(), Vec::new()));
+        }
+        tokio::time::sleep(WAIT_POLL).await;
+    }
+}
+
+#[cfg(not(windows))]
+async fn wait_clipboard_files(
+    _baseline: u32,
+    _timeout: Duration,
+) -> io::Result<(u32, Vec<RemoteItem>)> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
@@ -1654,6 +2018,8 @@ mod tests {
             })),
             extended: true,
             capabilities: OnceLock::new(),
+            idle: Mutex::new(None),
+            runtime: OnceLock::new(),
         }
     }
 
@@ -1714,7 +2080,7 @@ mod tests {
         let mut session = peer.session().unwrap();
         assert_eq!(
             session.capabilities().unwrap(),
-            CAP_TIMESTAMPS | CAP_CLIPBOARD
+            CAP_TIMESTAMPS | CAP_CLIPBOARD | CAP_QUEUED | CAP_CLIPBOARD_WAIT
         );
         let (stage, free) = session.clipboard_stage().unwrap();
         assert!(free > 0);
@@ -1724,6 +2090,17 @@ mod tests {
         let sequence = session.set_clipboard(&stage).unwrap();
         // 一時フォルダーでないものは入れない。
         assert!(session.set_clipboard(&local.remote("")).is_err());
+
+        // 変わっていなければ時間まで待って空を返し、変わっていればすぐ返す。
+        let wait = Duration::from_millis(100);
+        let (now, items) = session.wait_clipboard_files(sequence, wait).unwrap();
+        assert_eq!((now, items.len()), (sequence, 0));
+        let start = Instant::now();
+        let (now, items) = session
+            .wait_clipboard_files(sequence.wrapping_sub(1), Duration::from_secs(3))
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!((now, items.len()), (sequence, 2));
 
         let (now, items) = session.clipboard_files().unwrap();
         assert_eq!(now, sequence);
@@ -1915,5 +2292,146 @@ mod tests {
         let files: Vec<_> = plan.files.iter().map(|file| file.local.clone()).collect();
         assert_eq!(files, [back.join("folder").join("ok.txt")]);
         assert_eq!(plan.blocked.len(), 5);
+    }
+
+    /// 接続した回数を数える相手。
+    #[cfg(windows)]
+    fn counting_peer() -> (FilePeer, Arc<AtomicU64>) {
+        let count = Arc::new(AtomicU64::new(0));
+        let connected = count.clone();
+        let peer = responder(move |mut stream| {
+            connected.fetch_add(1, Ordering::Relaxed);
+            async move {
+                let _ = serve(&mut stream).await;
+            }
+        });
+        (peer, count)
+    }
+
+    /// 続けて送る数と大きさの上限をまたいでも中身がそろい、計画から転送まで 1 本の接続で済む。
+    #[cfg(windows)]
+    #[test]
+    fn queued_transfer_keeps_contents_on_one_connection() {
+        let local = TempDir::new("queue-local");
+        let server = TempDir::new("queue-server");
+        let back = TempDir::new("queue-back");
+        let content = |i: usize| vec![(i % 251) as u8; if i == 40 { 5 << 20 } else { i * 7 }];
+        let count = QUEUE_FILES + 50;
+        for i in 0..count {
+            write(&local.join(&format!(r"many\{i:03}.bin")), &content(i));
+        }
+        let (peer, connections) = counting_peer();
+        let plan = Plan::send(
+            &mut peer.session().unwrap(),
+            &server.remote(""),
+            &[local.join("many")],
+        )
+        .unwrap();
+        let progress = Arc::new(AtomicU64::new(0));
+        plan.run_with_progress(&peer, false, Some(progress.clone()))
+            .unwrap();
+        assert_eq!(progress.load(Ordering::Relaxed), plan.total_bytes());
+
+        let items = [item(server.remote("many"), true)];
+        let plan = Plan::receive(&mut peer.session().unwrap(), &items, &back.0).unwrap();
+        plan.run(&peer, false).unwrap();
+        for i in 0..count {
+            let name = format!(r"many\{i:03}.bin");
+            assert!(std::fs::read(server.join(&name)).unwrap() == content(i));
+            assert!(std::fs::read(back.join(&name)).unwrap() == content(i));
+        }
+        assert_eq!(connections.load(Ordering::Relaxed), 1);
+    }
+
+    /// 途中のファイルを断られたら、続けて送っていたファイルは保存せず、中身を操作としても読まない。
+    #[cfg(windows)]
+    #[test]
+    fn queued_upload_stops_at_refused_file() {
+        let local = TempDir::new("refuse-local");
+        let server = TempDir::new("refuse-server");
+        // 中身を操作として読むと、フォルダーができる。
+        let trap = server.remote("trap");
+        let mut data = vec![MAKE_FOLDER];
+        data.extend((trap.len() as u16).to_be_bytes());
+        data.extend(trap.as_bytes());
+        for i in 0..6 {
+            write(&local.join(&format!("{i}.bin")), &data);
+        }
+        let locals: Vec<_> = (0..6).map(|i| local.join(&format!("{i}.bin"))).collect();
+        let peer = local_peer();
+        let plan = Plan::send(&mut peer.session().unwrap(), &server.remote(""), &locals).unwrap();
+        // 計画の後にできた同名のファイル。
+        write(&server.join("2.bin"), b"keep");
+        let error = plan.run(&peer, false).unwrap_err().to_string();
+        assert!(
+            error.starts_with("2 件を転送した後") && error.contains("2.bin"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(server.join("2.bin")).unwrap(), b"keep");
+        // 次の操作は新しい接続で行える。
+        let names: Vec<_> = peer
+            .list(&server.remote(""))
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(names, ["0.bin", "1.bin", "2.bin"]);
+    }
+
+    /// 送る途中で手元のファイルがなくなっても、その前のファイルは保存される。受信でも同じ。
+    #[cfg(windows)]
+    #[test]
+    fn queued_transfer_reports_missing_file() {
+        let local = TempDir::new("missing-local");
+        let server = TempDir::new("missing-server");
+        let back = TempDir::new("missing-back");
+        for name in ["a", "b", "c"] {
+            write(&local.join(name), name.as_bytes());
+            write(&server.join(&format!(r"from\{name}")), name.as_bytes());
+        }
+        let peer = local_peer();
+        let locals = ["a", "b", "c"].map(|name| local.join(name));
+        let send = Plan::send(&mut peer.session().unwrap(), &server.remote(""), &locals).unwrap();
+        let items = [item(server.remote("from"), true)];
+        let receive = Plan::receive(&mut peer.session().unwrap(), &items, &back.0).unwrap();
+        std::fs::remove_file(local.join("b")).unwrap();
+        std::fs::remove_file(server.join(r"from\b")).unwrap();
+
+        for plan in [send, receive] {
+            let error = plan.run(&peer, false).unwrap_err().to_string();
+            assert!(error.starts_with("1 件を転送した後"), "{error}");
+        }
+        for (root, folder) in [(&server, ""), (&back, r"from\")] {
+            assert_eq!(
+                std::fs::read(root.join(&format!("{folder}a"))).unwrap(),
+                b"a"
+            );
+            assert!(!root.join(&format!("{folder}c")).exists());
+        }
+    }
+
+    /// 続けて送る操作のないサーバーへは、これまでどおり 1 件ずつ送る。
+    #[cfg(windows)]
+    #[test]
+    fn older_server_gets_one_file_at_a_time() {
+        let local = TempDir::new("older-local");
+        let server = TempDir::new("older-server");
+        let locals = ["a", "b"].map(|name| local.join(name));
+        for path in &locals {
+            write(path, b"data");
+        }
+        let peer = responder(|mut stream| async move {
+            stream.write_u8(0).await.unwrap();
+            while let Ok(kind) = stream.read_u8().await {
+                assert!(kind != UPLOAD_QUEUED && kind != CLIPBOARD_WAIT);
+                if serve_one(&mut stream, kind).await.is_err() {
+                    break;
+                }
+            }
+        });
+        peer.capabilities.set(CAP_TIMESTAMPS).unwrap();
+        let plan = Plan::send(&mut peer.session().unwrap(), &server.remote(""), &locals).unwrap();
+        plan.run(&peer, false).unwrap();
+        assert_eq!(std::fs::read(server.join("b")).unwrap(), b"data");
     }
 }

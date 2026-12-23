@@ -133,6 +133,7 @@ pub(crate) fn serve_initialized(
             id,
             changed,
             peer: Peer::new(clipboard::SERVER_CUT_TEXT),
+            applying: false,
         }
     });
     let reader = std::thread::spawn(move || {
@@ -188,7 +189,12 @@ struct Sharing {
     id: u64,
     changed: Arc<AtomicBool>,
     peer: Peer,
+    /// 受信したテキストを、まだ反映し終えていないかもしれない。
+    applying: bool,
 }
+
+/// 受信したテキストの反映を、次のキー入力の前に待つ上限。
+const APPLY_WAIT: Duration = Duration::from_millis(250);
 
 impl Sharing {
     fn send_local(&mut self, out: &mut impl Write) -> io::Result<()> {
@@ -214,12 +220,20 @@ impl Sharing {
             .receive(message, local.as_deref(), self.access.writable);
         if let Some(text) = response.set {
             self.access.local.set_text(self.id, text);
+            self.applying = true;
         }
         if let Some(reply) = response.reply {
             out.write_all(&reply)?;
             out.flush()?;
         }
         Ok(())
+    }
+
+    /// テキストに続けて届いた Ctrl+V が古い内容を貼り付けないよう、反映を待つ。
+    fn settle(&mut self) {
+        if std::mem::take(&mut self.applying) {
+            self.access.local.wait_applied(APPLY_WAIT);
+        }
     }
 
     /// SetEncodings で Extended Clipboard に対応したら能力を送る。
@@ -327,6 +341,10 @@ fn send_updates(
             (Message::Encodings(encodings), Some(sharing)) => {
                 sharing.encodings(&encodings, &mut session.writer)?;
                 session.handle(Message::Encodings(encodings))?;
+            }
+            (message @ Message::Input(Input::Key { down: true, .. }), Some(sharing)) => {
+                sharing.settle();
+                session.handle(message)?;
             }
             (message, _) => session.handle(message)?,
         }

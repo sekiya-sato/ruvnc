@@ -855,6 +855,96 @@ fn japanese_clipboard_text_round_trips_over_extended_clipboard() {
     assert_eq!(clipboard.attached(), 0);
 }
 
+/// 反映に時間のかかるクリップボード。
+#[derive(Default)]
+struct SlowClipboard {
+    text: Arc<Mutex<Option<String>>>,
+    writer: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl LocalClipboard for SlowClipboard {
+    fn attach(&self, _changed: Box<dyn Fn() + Send + Sync>) -> u64 {
+        1
+    }
+    fn detach(&self, _id: u64) {}
+    fn text(&self) -> Option<String> {
+        self.text.lock().unwrap().clone()
+    }
+    fn set_text(&self, _from: u64, text: String) {
+        let target = self.text.clone();
+        *self.writer.lock().unwrap() = Some(thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            *target.lock().unwrap() = Some(text);
+        }));
+    }
+    fn wait_applied(&self, _timeout: Duration) {
+        if let Some(writer) = self.writer.lock().unwrap().take() {
+            writer.join().unwrap();
+        }
+    }
+}
+
+/// キーを受けた時点のクリップボードを記録する画面。
+struct PasteScreen(Arc<SlowClipboard>, std::sync::mpsc::Sender<Option<String>>);
+
+impl Desktop for PasteScreen {
+    fn size(&self) -> (u16, u16) {
+        (1, 1)
+    }
+    fn name(&self) -> &str {
+        "Paste test"
+    }
+    fn pixels(&self) -> &[u32] {
+        &[0]
+    }
+    fn refresh(&mut self) -> io::Result<bool> {
+        Ok(false)
+    }
+    fn input(&mut self, event: Input) -> io::Result<()> {
+        if matches!(event, Input::Key { down: true, .. }) {
+            self.1.send(self.0.text()).unwrap();
+        }
+        Ok(())
+    }
+    fn clipboard(&self) -> Option<ClipboardAccess> {
+        Some(ClipboardAccess {
+            local: self.0.clone(),
+            writable: true,
+        })
+    }
+}
+
+#[test]
+fn paste_key_waits_for_received_text() {
+    let (server, client) = local_pair();
+    let (pressed, seen) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        serve(
+            server,
+            &Password::new(b"testvnc").unwrap(),
+            || Ok(Box::new(PasteScreen(Arc::default(), pressed))),
+            || {},
+        )
+        .unwrap();
+    });
+    let mut client = Client::new(client, &Password::new(b"testvnc").unwrap()).unwrap();
+    client.update(false).unwrap();
+    client.clipboard_link().send(Some("新しい".into())).unwrap();
+    client
+        .input_sender()
+        .send(Input::Key {
+            keysym: u32::from(b'v'),
+            down: true,
+        })
+        .unwrap();
+    assert_eq!(
+        seen.recv_timeout(Duration::from_secs(2)).unwrap(),
+        Some("新しい".into())
+    );
+    client.socket().shutdown(std::net::Shutdown::Both).unwrap();
+    worker.join().unwrap();
+}
+
 #[test]
 fn view_only_server_ignores_viewer_clipboard() {
     let (server, client) = local_pair();

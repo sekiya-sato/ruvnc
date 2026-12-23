@@ -10,8 +10,8 @@ use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use windows::Win32::{
     Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM},
@@ -41,8 +41,10 @@ use crate::rfb::{LocalClipboard, MAX_CLIPBOARD};
 const CF_UNICODETEXT: u32 = 13;
 const SET_TEXT: u32 = WM_APP + 1;
 /// 読み書きの間、ほかのアプリがクリップボードを開いていたら少し待ってやり直す。
-const OPEN_ATTEMPTS: u32 = 10;
-const OPEN_RETRY: Duration = Duration::from_millis(20);
+/// たいていはすぐ空くので、短い間隔から始めて延ばす。
+const OPEN_TIMEOUT: Duration = Duration::from_millis(200);
+const OPEN_RETRY: Duration = Duration::from_millis(1);
+const OPEN_RETRY_MAX: Duration = Duration::from_millis(20);
 const GENERIC_ALL: u32 = 0x1000_0000;
 
 type Listener = Arc<dyn Fn() + Send + Sync>;
@@ -54,11 +56,42 @@ struct Shared {
     /// いまのテキスト。テキストでない、または上限を超えるときは None。
     current: Mutex<Option<String>>,
     /// 書き込み待ちのテキスト。後から来たものが優先する。
-    outbox: Mutex<Option<(u64, String)>>,
+    outbox: Mutex<Option<Outgoing>>,
+    /// 頼まれた書き込みと、終えた (失敗を含む) 書き込みの番号。
+    writes: Mutex<Writes>,
+    written: Condvar,
     hwnd: AtomicIsize,
 }
 
+/// 書き込みを頼まれたテキスト。
+struct Outgoing {
+    from: u64,
+    text: String,
+    /// 頼まれた順の番号。
+    number: u64,
+}
+
+#[derive(Default)]
+struct Writes {
+    requested: u64,
+    finished: u64,
+}
+
 impl Shared {
+    fn finish_write(&self, number: u64) {
+        let mut writes = self.writes.lock().unwrap();
+        writes.finished = writes.finished.max(number);
+        self.written.notify_all();
+    }
+
+    fn wait_written(&self, timeout: Duration) {
+        let writes = self.writes.lock().unwrap();
+        let target = writes.requested;
+        let _ = self
+            .written
+            .wait_timeout_while(writes, timeout, |writes| writes.finished < target);
+    }
+
     fn notify(&self, except: Option<u64>) {
         let listeners: Vec<Listener> = self
             .listeners
@@ -220,10 +253,12 @@ fn changed(shared: &Shared, hwnd: HWND) {
 }
 
 fn apply(shared: &Shared, hwnd: HWND) {
-    let Some((from, text)) = shared.outbox.lock().unwrap().take() else {
+    let Some(Outgoing { from, text, number }) = shared.outbox.lock().unwrap().take() else {
         return;
     };
-    if let Err(error) = write_text(hwnd, &text) {
+    let result = write_text(hwnd, &text);
+    shared.finish_write(number);
+    if let Err(error) = result {
         crate::log_error!("Clipboard: could not set text: {error}");
         return;
     }
@@ -237,13 +272,14 @@ struct Opened;
 impl Opened {
     fn new(hwnd: impl Into<Option<HWND>>) -> io::Result<Self> {
         let hwnd = hwnd.into();
-        let mut attempt = 0;
+        let start = Instant::now();
+        let mut retry = OPEN_RETRY;
         loop {
             match unsafe { OpenClipboard(hwnd) } {
                 Ok(()) => return Ok(Self),
-                Err(_) if attempt + 1 < OPEN_ATTEMPTS => {
-                    attempt += 1;
-                    std::thread::sleep(OPEN_RETRY);
+                Err(_) if start.elapsed() < OPEN_TIMEOUT => {
+                    std::thread::sleep(retry);
+                    retry = (retry * 2).min(OPEN_RETRY_MAX);
                 }
                 Err(error) => return Err(io::Error::other(error)),
             }
@@ -463,10 +499,48 @@ impl LocalClipboard for ClipboardHub {
         if text.len() > MAX_CLIPBOARD {
             return;
         }
-        *self.0.outbox.lock().unwrap() = Some((from, text));
+        let number = {
+            let mut outbox = self.0.outbox.lock().unwrap();
+            let mut writes = self.0.writes.lock().unwrap();
+            writes.requested += 1;
+            let number = writes.requested;
+            *outbox = Some(Outgoing { from, text, number });
+            number
+        };
         let hwnd = HWND(self.0.hwnd.load(Ordering::Acquire) as _);
         if let Err(error) = unsafe { PostMessageW(Some(hwnd), SET_TEXT, WPARAM(0), LPARAM(0)) } {
             crate::log_error!("Clipboard: could not queue text: {error}");
+            self.0.finish_write(number);
+        }
+    }
+
+    fn wait_applied(&self, timeout: Duration) {
+        self.0.wait_written(timeout);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ほかのアプリがクリップボードを開いていても、`wait_applied` から戻れば反映されている。
+    #[test]
+    #[ignore = "overwrites the clipboard"]
+    fn clipboard_text_is_applied_after_wait() {
+        let hub = clipboard_hub().unwrap();
+        for round in 0..20 {
+            let (opened, ready) = mpsc::channel();
+            let holder = std::thread::spawn(move || {
+                let _open = Opened::new(None).unwrap();
+                opened.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(15));
+            });
+            ready.recv().unwrap();
+            let text = format!("貼り付け {round}");
+            hub.set_text(1, text.clone());
+            hub.wait_applied(Duration::from_secs(1));
+            assert_eq!(read_text(HWND::default()), Some(text));
+            holder.join().unwrap();
         }
     }
 }
