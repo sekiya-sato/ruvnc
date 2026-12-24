@@ -361,7 +361,13 @@ impl OriginalViewport {
     }
 }
 
-pub fn choose_connection(labels: &[String]) -> io::Result<Option<usize>> {
+/// 接続先を選ぶ。`wake` が真の行には WOL ボタンを置き、押すと画面を開いたまま `send` を呼んで、
+/// 返された結果を表示する。
+pub fn choose_connection(
+    labels: &[String],
+    wake: &[bool],
+    send: &dyn Fn(usize) -> String,
+) -> io::Result<Option<usize>> {
     const PAGE_SIZE: usize = 8;
     let pages = labels.len().div_ceil(PAGE_SIZE);
     let mut page = 0;
@@ -380,17 +386,25 @@ pub fn choose_connection(labels: &[String]) -> io::Result<Option<usize>> {
         if page + 1 < pages {
             buttons.push((101, "次のページ".into()));
         }
-        let page_text = if pages > 1 {
+        let rows: Vec<_> = wake.iter().skip(first).take(PAGE_SIZE).copied().collect();
+        let mut page_text = if pages > 1 {
             format!("{} / {}", page + 1, pages)
         } else {
             String::new()
         };
+        // 送信の結果はこの場所に出す。最初に空だと、後から文字を出せない。
+        if page_text.is_empty() && rows.contains(&true) {
+            page_text.push_str("WOL: スリープ中の PC を起こします。");
+        }
+        let send_row = |row: usize| send(first + row);
+        let wake_page = super::wake_button::WakePage::new(&rows, &page_text, &send_row);
         let selected = super::file_dialog::command_dialog(
             HWND::default(),
             "ruVNC 接続先",
             "接続先を選択",
             &page_text,
             &buttons,
+            Some(&wake_page),
         )?;
         match selected {
             100 => page -= 1,

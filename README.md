@@ -46,9 +46,9 @@
 
 - **サーバーの遠隔更新**: クライアントから新版を送ると、サーバーが Ed25519 の署名と版番号を確かめてから差し替えます。新版が起動できなければ旧版に戻し、入力済みのパスワードも引き継ぎます。
 - **Windows サービス**として登録すれば、Windows の起動直後から待ち受け、UAC の確認画面も接続元から操作できます。Ctrl+Alt+Del も送れます。
-- **Wake-on-LAN**: スリープ中や電源オフの PC を起こしてから接続します。SSH の先にある別の LAN の PC も起こせます。
+- **Wake-on-LAN**: 接続先の選択画面のボタンで、同じ LAN にあるスリープ中や電源オフの PC を起こせます。
 
-[サーバー更新と署名](docs/readme_detail.md#サーバー更新と署名) · [Windows サービス](docs/readme_detail.md#windows-サービスとしてインストールする) · [Wake-on-LAN](docs/readme_detail.md#wake-on-lan-で起こしてから接続する-wake_macwake_command)
+[サーバー更新と署名](docs/readme_detail.md#サーバー更新と署名) · [Windows サービス](docs/readme_detail.md#windows-サービスとしてインストールする) · [Wake-on-LAN](docs/readme_detail.md#wake-on-lan-で起こしてから接続する-wake_mac)
 
 ### 迷わない操作
 

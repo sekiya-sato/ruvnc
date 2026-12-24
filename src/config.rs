@@ -115,14 +115,10 @@ pub struct ClientConfig {
     pub log_file: Option<PathBuf>,
     pub tls: TlsConfig,
     pub update_signature: Option<PathBuf>,
-    /// 接続前に Wake-on-LAN のマジックパケットを送る接続先の MAC アドレス。
+    /// 接続先の MAC アドレス。書くと、選択画面に Wake-on-LAN を送るボタンを出す。
     pub wake_mac: Option<String>,
     /// マジックパケットの宛先。省略時は 255.255.255.255。
     pub wake_broadcast: Option<std::net::IpAddr>,
-    /// 接続前に実行するコマンド (先頭がプログラム)。SSH 転送の先の LAN で起こす場合に使う。
-    pub wake_command: Vec<String>,
-    /// 起動を待つ秒数。省略時は 90。
-    pub wake_wait: Option<u64>,
     /// この大きさ (MiB) 以上のファイル転送は、始める前に確かめる。省略時は 1024。
     pub transfer_warn_mb: Option<u64>,
     #[serde(flatten)]

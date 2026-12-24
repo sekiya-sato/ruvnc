@@ -1,4 +1,4 @@
-use super::process::wide;
+use super::{process::wide, wake_button::WakePage};
 use crate::transfer::{FilePeer, FileSession, Plan, RemoteItem, with_separator};
 use std::{
     ffi::OsString,
@@ -528,7 +528,7 @@ fn without_nested(selected: Vec<RemoteItem>) -> Vec<RemoteItem> {
 }
 
 fn dialog(hwnd: HWND, heading: &str, content: &str, choices: &[(i32, String)]) -> io::Result<i32> {
-    command_dialog(hwnd, "ruVNC File", heading, content, choices)
+    command_dialog(hwnd, "ruVNC File", heading, content, choices, None)
 }
 
 pub(super) fn command_dialog(
@@ -537,6 +537,7 @@ pub(super) fn command_dialog(
     heading: &str,
     content: &str,
     choices: &[(i32, String)],
+    wake: Option<&WakePage>,
 ) -> io::Result<i32> {
     let title = wide(title);
     let heading = wide(heading);
@@ -566,6 +567,8 @@ pub(super) fn command_dialog(
         pszContent: PCWSTR(content.as_ptr()),
         pButtons: buttons.as_ptr(),
         cButtons: buttons.len() as u32,
+        pfCallback: wake.map(|_| super::wake_button::notify as _),
+        lpCallbackData: wake.map_or(0, |page| std::ptr::from_ref(page) as isize),
         ..Default::default()
     };
     let mut selected = 0;

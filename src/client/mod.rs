@@ -6,6 +6,7 @@ mod file_mode;
 mod frames;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod portable;
+#[cfg(windows)]
 mod wake;
 #[cfg(windows)]
 mod windows;
@@ -37,7 +38,7 @@ pub fn run(
     };
     if matches!(target_override.as_deref(), Some("-h" | "--help")) {
         println!(
-            "ruvnc client [NAME | host[:display] | host::port] [--protocol ruvnc|brynhildr] [--encoding auto|raw|zrle|tight|gpu] [--quality 0-9 | --lossless] [--adaptive-quality|--no-adaptive-quality] [--min-quality 0-9] [--stats|--no-stats] [--log-file FILE] [--password PASSWORD] [--view-only|--no-view-only] [--clipboard|--no-clipboard] [--name NAME] [--mcp|--no-mcp] [--snapshot FILE.ppm]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--audio [--audio-port PORT] [--video-delay off|auto|auto-bt-small|auto-bt-medium|auto-bt-large|MS] | --no-audio] [--update-signature FILE | --update-server]\nWake-on-LAN: --wake MAC | --no-wake\nNAME is the name of an entry in client.connections. --mcp lets AI tools control this viewer through \"ruvnc mcp\".\n--protocol brynhildr connects to Brynhildr 2 in public mode (port 55500 by default; host:port also works; not encrypted)."
+            "ruvnc client [NAME | host[:display] | host::port] [--protocol ruvnc|brynhildr] [--encoding auto|raw|zrle|tight|gpu] [--quality 0-9 | --lossless] [--adaptive-quality|--no-adaptive-quality] [--min-quality 0-9] [--stats|--no-stats] [--log-file FILE] [--password PASSWORD] [--view-only|--no-view-only] [--clipboard|--no-clipboard] [--name NAME] [--mcp|--no-mcp] [--snapshot FILE.ppm]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--audio [--audio-port PORT] [--video-delay off|auto|auto-bt-small|auto-bt-medium|auto-bt-large|MS] | --no-audio] [--update-signature FILE | --update-server]\nNAME is the name of an entry in client.connections. --mcp lets AI tools control this viewer through \"ruvnc mcp\".\n--protocol brynhildr connects to Brynhildr 2 in public mode (port 55500 by default; host:port also works; not encrypted)."
         );
         return Ok(());
     }
@@ -96,8 +97,6 @@ pub fn run(
     let mut video_delay_media_only = config.video_delay_media_only;
     let mut signature = config.update_signature;
     let mut update_now = false;
-    let mut wake_mac = config.wake_mac;
-    let mut wake_command = config.wake_command;
     #[cfg(windows)]
     let transfer_warn = config
         .transfer_warn_mb
@@ -153,11 +152,6 @@ pub fn run(
             "--clipboard" => clipboard = true,
             "--no-clipboard" => clipboard = false,
             "--snapshot" => snapshot = Some(args.next().ok_or("missing snapshot path")?),
-            "--wake" => wake_mac = Some(args.next().ok_or("missing MAC address")?),
-            "--no-wake" => {
-                wake_mac = None;
-                wake_command.clear();
-            }
             other => return Err(format!("unknown argument: {other}").into()),
         }
     }
@@ -177,18 +171,6 @@ pub fn run(
     if mcp && unlisted && snapshot.is_none() && !update_now {
         approve(&target)?;
     }
-    let wake_wait = config.wake_wait.unwrap_or(wake::DEFAULT_WAIT);
-    if !(1..=wake::MAX_WAIT).contains(&wake_wait) {
-        return Err(format!("wake_wait must be 1–{} seconds", wake::MAX_WAIT).into());
-    }
-    let wake = wake::Wake {
-        mac: wake_mac.as_deref().map(wake::parse_mac).transpose()?,
-        broadcast: config
-            .wake_broadcast
-            .unwrap_or(std::net::Ipv4Addr::BROADCAST.into()),
-        command: wake_command,
-        wait: Duration::from_secs(wake_wait),
-    };
     if audio_port == Some(0) || (audio_port.is_some() && !audio) || (audio && snapshot.is_some()) {
         return Err("audio requires --audio, a nonzero port, and an interactive viewer".into());
     }
@@ -219,7 +201,7 @@ pub fn run(
         == Protocol::Brynhildr
     {
         let password = brynhildr::Password::new(password.as_bytes())?;
-        let stream = wake.connect(|| connect_legacy(host, port))?;
+        let stream = connect_legacy(host, port)?;
         // 可逆の方式はないので、最高画質で代える。
         let quality = options.quality.unwrap_or(9);
         let client = brynhildr::Client::new(stream, &password, quality, view_only)?;
@@ -227,9 +209,8 @@ pub fn run(
         (Client::from(client), None, None, None, version)
     } else if tls.configured() {
         let password = rfb::Password::new(password.as_bytes())?;
-        let connection = wake.connect(|| {
-            ruvnc::session::connect_screen(host, port, audio_port, &tls, options, &password)
-        })?;
+        let connection =
+            ruvnc::session::connect_screen(host, port, audio_port, &tls, options, &password)?;
         (
             Client::from(connection.client),
             connection.audio,
@@ -242,7 +223,7 @@ pub fn run(
             return Err("audio and server updates require mutual TLS".into());
         }
         let password = rfb::Password::new(password.as_bytes())?;
-        let stream = wake.connect(|| connect_legacy(host, port))?;
+        let stream = connect_legacy(host, port)?;
         let client = rfb::Client::with_options(stream, &password, options)?;
         let version = legacy_version(&client.name).map(str::to_owned);
         (
@@ -442,10 +423,21 @@ fn select_configuration(
                 format!("{label}\n{address}  ·  {protocol}")
             })
             .collect::<Vec<_>>();
-        Ok(
-            ruvnc::platform::windows::viewer::choose_connection(&labels)?
-                .map(|index| choices.remove(index)),
-        )
+        let wake = choices
+            .iter()
+            .map(|config| config.wake_mac.is_some())
+            .collect::<Vec<_>>();
+        let send = |index: usize| {
+            let config = &choices[index];
+            let mac = config.wake_mac.as_deref().unwrap_or_default();
+            match wake::send(mac, config.wake_broadcast) {
+                Ok(()) => format!("{} に WOL を送信しました。", config.label()),
+                Err(error) => format!("{} に WOL を送信できません: {error}", config.label()),
+            }
+        };
+        let selected =
+            ruvnc::platform::windows::viewer::choose_connection(&labels, &wake, &send)?;
+        Ok(selected.map(|index| choices.remove(index)))
     }
     #[cfg(not(windows))]
     Err("give the target explicitly when multiple connections are configured".into())

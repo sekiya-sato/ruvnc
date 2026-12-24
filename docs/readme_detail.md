@@ -79,7 +79,7 @@ EXE と同じフォルダーに UTF-8 の `ruvnc.json` を置くと、`client` �
 }
 ```
 
-`target` は `host`、`host:display`、`host::port` の形式で、既定は `127.0.0.1` です。`protocol` は接続先との通信方式で、`"ruvnc"` (既定。ruVNC と UltraVNC などの VNC サーバー) か `"brynhildr"` ([Brynhildr 2 に接続する](#brynhildr-2-に接続する-protocol)) です。`encoding` は `auto`、`raw`、`zrle`、`tight`、`quality` は 0～9 の整数で既定は 6、`lossless` は真偽値です。同時指定時は `lossless: true` が優先されます。`tight` は 256 色以下の領域をパレットで、写真のような領域を JPEG で送ります。`quality` を指定しない場合は、UltraVNC の自動モードと同様に受信速度から回線を推定し、20 Mbit/s 未満では JPEG 画質を下げます (8 Mbit/s 以上は 5、3 Mbit/s 以上は 3、それ未満は 1)。推定が 50 Mbit/s 未満の回線では、更新 1 回の平均サイズと回線の推定から、回線の約 75% に収まる更新回数 (60～1 回/s の段階) を選び、一定の間隔で更新を要求します。動画などで画面が変わり続けても途中の画面は送らずに間引き、間隔をそろえて滑らかに見せます。残りの約 25% は音声と操作用に空けます。更新が大きくなると回数はすぐ下げ、余裕のある状態が 1 秒続いたら上げます。`quality` を指定したうえで回線に合わせて下げたい場合は `adaptive_quality: true` とします (`quality` が上限)。`adaptive_quality: false` で自動調整を止めます。`min_quality` は自動調整で下げる下限 (0～9、既定 1) です。推定値、更新の上限、現在の画質はメニューの状態表示で確認できます。状態表示の「受信」はサーバーから届いた更新の数、「表示」は実際に描いた回数です。状態表示やファイル転送などのダイアログ、ツールバーのメニューを開いている間も画面の表示は止まりません。ウィンドウの移動などで表示が止まっていた時間は計測から除きます。`audio`、`view_only`、`stats` は真偽値で既定は `false` です。`stats` を有効にすると、2 秒ごとに更新数・描画数・受信速度・回線の推定・更新の上限 (`pace`)・JPEG 画質をログに書きます。`log_file` はログの追記先のパスです。ダブルクリックやショートカットで起動したクライアントはコンソールを持たず、ログが残らないため、音声の途切れ (`Audio: buffer ran dry`) や画質・更新回数の変化 (`Screen: link about …`) を調べるときに指定します。`clipboard` は真偽値で既定は `true` (クリップボード共有を有効にして接続) です。`mcp` は真偽値で既定は `false` です。`true` にすると、[AI からの操作](#ai-から操作する-ruvnc-mcp)を許可した状態で接続します。`audio_port` は番号で、音声有効時の既定は画面と同じポートです。`video_delay` は音声に合わせて映像の表示を遅らせる量で、`"off"`、`"auto"`、`"auto-bt-small"`、`"auto-bt-medium"`、`"auto-bt-large"`、または 0～1000 の数値 (ms) を指定します。省略時はオフで、音声を有効にしたときだけ働きます (後述の「映像遅延」)。`video_delay_media_only` は真偽値で既定は `false` です。`true` にすると、接続先で動画や音楽を再生している間だけ映像を遅らせます。`update_signature` は EXE の更新署名ファイルのパスです。`transfer_warn_mb` は、ファイル転送を始める前に大きさを確かめる目安 (MiB、既定 1024) です。`wake_mac`、`wake_broadcast`、`wake_command`、`wake_wait` は [Wake-on-LAN](#wake-on-lan-で起こしてから接続する-wake_macwake_command) の設定です。
+`target` は `host`、`host:display`、`host::port` の形式で、既定は `127.0.0.1` です。`protocol` は接続先との通信方式で、`"ruvnc"` (既定。ruVNC と UltraVNC などの VNC サーバー) か `"brynhildr"` ([Brynhildr 2 に接続する](#brynhildr-2-に接続する-protocol)) です。`encoding` は `auto`、`raw`、`zrle`、`tight`、`quality` は 0～9 の整数で既定は 6、`lossless` は真偽値です。同時指定時は `lossless: true` が優先されます。`tight` は 256 色以下の領域をパレットで、写真のような領域を JPEG で送ります。`quality` を指定しない場合は、UltraVNC の自動モードと同様に受信速度から回線を推定し、20 Mbit/s 未満では JPEG 画質を下げます (8 Mbit/s 以上は 5、3 Mbit/s 以上は 3、それ未満は 1)。推定が 50 Mbit/s 未満の回線では、更新 1 回の平均サイズと回線の推定から、回線の約 75% に収まる更新回数 (60～1 回/s の段階) を選び、一定の間隔で更新を要求します。動画などで画面が変わり続けても途中の画面は送らずに間引き、間隔をそろえて滑らかに見せます。残りの約 25% は音声と操作用に空けます。更新が大きくなると回数はすぐ下げ、余裕のある状態が 1 秒続いたら上げます。`quality` を指定したうえで回線に合わせて下げたい場合は `adaptive_quality: true` とします (`quality` が上限)。`adaptive_quality: false` で自動調整を止めます。`min_quality` は自動調整で下げる下限 (0～9、既定 1) です。推定値、更新の上限、現在の画質はメニューの状態表示で確認できます。状態表示の「受信」はサーバーから届いた更新の数、「表示」は実際に描いた回数です。状態表示やファイル転送などのダイアログ、ツールバーのメニューを開いている間も画面の表示は止まりません。ウィンドウの移動などで表示が止まっていた時間は計測から除きます。`audio`、`view_only`、`stats` は真偽値で既定は `false` です。`stats` を有効にすると、2 秒ごとに更新数・描画数・受信速度・回線の推定・更新の上限 (`pace`)・JPEG 画質をログに書きます。`log_file` はログの追記先のパスです。ダブルクリックやショートカットで起動したクライアントはコンソールを持たず、ログが残らないため、音声の途切れ (`Audio: buffer ran dry`) や画質・更新回数の変化 (`Screen: link about …`) を調べるときに指定します。`clipboard` は真偽値で既定は `true` (クリップボード共有を有効にして接続) です。`mcp` は真偽値で既定は `false` です。`true` にすると、[AI からの操作](#ai-から操作する-ruvnc-mcp)を許可した状態で接続します。`audio_port` は番号で、音声有効時の既定は画面と同じポートです。`video_delay` は音声に合わせて映像の表示を遅らせる量で、`"off"`、`"auto"`、`"auto-bt-small"`、`"auto-bt-medium"`、`"auto-bt-large"`、または 0～1000 の数値 (ms) を指定します。省略時はオフで、音声を有効にしたときだけ働きます (後述の「映像遅延」)。`video_delay_media_only` は真偽値で既定は `false` です。`true` にすると、接続先で動画や音楽を再生している間だけ映像を遅らせます。`update_signature` は EXE の更新署名ファイルのパスです。`transfer_warn_mb` は、ファイル転送を始める前に大きさを確かめる目安 (MiB、既定 1024) です。`wake_mac`、`wake_broadcast` は [Wake-on-LAN](#wake-on-lan-で起こしてから接続する-wake_mac) の設定です。
 
 ### 接続先を複数登録する例
 
@@ -208,7 +208,7 @@ Windows 版のサーバーとクライアントがともに 0.7.6 以降の場�
 
 サーバーとクライアントがともに 0.7.9 以降の場合は、サーバーで再生中の曲名・アーティスト名・ジャケット画像を、クライアントの Windows のメディア表示（音量表示やロック画面など）に表示します。ブラウザーで再生している YouTube などでは、動画のタイトル・チャンネル名・サムネイルが表示されます。曲が変わったときだけ送信し、256 KiB を超える画像は送信しません。曲の情報を公開していない再生アプリでは「ruVNC」と表示します。
 
-`client` で主に使うオプションは `--protocol ruvnc|brynhildr`、`--view-only`、`--audio`、`--video-delay off|auto|auto-bt-small|auto-bt-medium|auto-bt-large|MS`、`--video-delay-media-only`、`--encoding auto|raw|zrle|tight`、`--lossless`、`--adaptive-quality`、`--no-adaptive-quality`、`--min-quality N`、`--stats`、`--log-file FILE`、`--no-clipboard`、`--mcp`、`--name 接続名`、`--wake MAC` です。ポート指定は `host::port`、VNC のディスプレイ番号指定は `host:display` です。
+`client` で主に使うオプションは `--protocol ruvnc|brynhildr`、`--view-only`、`--audio`、`--video-delay off|auto|auto-bt-small|auto-bt-medium|auto-bt-large|MS`、`--video-delay-media-only`、`--encoding auto|raw|zrle|tight`、`--lossless`、`--adaptive-quality`、`--no-adaptive-quality`、`--min-quality N`、`--stats`、`--log-file FILE`、`--no-clipboard`、`--mcp`、`--name 接続名` です。ポート指定は `host::port`、VNC のディスプレイ番号指定は `host:display` です。
 
 ### Brynhildr 2 に接続する (`protocol`)
 
@@ -408,25 +408,23 @@ PC がスリープに入るとネットワークも止まるため、クライ�
 
 Windows サービスとして登録したサーバーは、既定で SYSTEM 権限のワーカーが待ち受けるため、モダンスタンバイの PC ではこのオプションがなくても待機中に接続できます (UltraVNC と同じ)。モニターが消えているだけなら、どの起動方法でも接続できます。接続時にモニターを点灯させ、画面を取り込めるようになるまで最大 8 秒待ちます。すでにスリープしている PC には、このオプションを付けても接続できません。スリープ中や電源オフの PC は、次の Wake-on-LAN で起こしてから接続できます。
 
-### Wake-on-LAN で起こしてから接続する (`wake_mac`、`wake_command`)
+### Wake-on-LAN で起こしてから接続する (`wake_mac`)
 
-クライアントの接続設定に `wake_mac` (接続先 PC の有線 LAN の MAC アドレス) を書くと、接続の前に Wake-on-LAN のマジックパケット (UDP ポート 9) を送り、接続先が応答するまで 3 秒ごとに接続し直します。待っている間は 15 秒ごとにパケットを送り直し、`wake_wait` 秒 (既定 90、1～600) で諦めます。接続を拒否された、応答がない、受け付けた直後に切られた、といった起動途中の失敗だけを再試行し、パスワードや証明書の誤りはすぐにエラーにします。起きている PC に送っても影響はありません。
+`client.connections` の接続先に `wake_mac` (接続先 PC の有線 LAN の MAC アドレス) を書くと、接続先の選択画面で、その行の右に **WOL** ボタンが出ます。押すと Wake-on-LAN のマジックパケット (UDP ポート 9) を 1 回送り、選択画面は開いたままです。PC が起動するまでしばらく待ってから、接続先を選んでください。接続するときに自動では送りません。
 
 ```json
 {
   "client": {
     "connections": [
       {
-        "name": "自宅 PC (同じ LAN)",
+        "name": "自宅 PC",
         "target": "192.0.2.10::5901",
         "wake_mac": "AA:BB:CC:DD:EE:FF",
         "wake_broadcast": "192.0.2.255"
       },
       {
-        "name": "自宅 PC (SSH 転送)",
-        "target": "127.0.0.1::15901",
-        "wake_command": ["ssh", "user@gateway.example", "wakeonlan", "AA:BB:CC:DD:EE:FF"],
-        "wake_wait": 120
+        "name": "作業 PC",
+        "target": "192.0.2.20::5901"
       }
     ]
   }
@@ -435,9 +433,10 @@ Windows サービスとして登録したサーバーは、既定で SYSTEM 権�
 
 - `wake_mac` は `AA:BB:CC:DD:EE:FF`、`AA-BB-CC-DD-EE-FF`、`AABBCCDDEEFF` のいずれかで書きます。接続先 PC で `Get-NetAdapter` を実行すると `MacAddress` 列で確認できます。
 - `wake_broadcast` はパケットの宛先です。省略時は `255.255.255.255` です。複数のネットワークにつながったクライアントでは、接続先の LAN のブロードキャストアドレス (例: `192.0.2.255`) を指定してください。
-- マジックパケットはルーターを越えず、SSH のポート転送 (TCP のみ) も通りません。SSH 転送などで別の LAN にある PC を起こす場合は、`wake_command` に、接続先と同じ LAN で常に動いている機器でパケットを送るコマンドを、プログラムと引数の配列で書きます。コマンドはコンソールを開かずに 1 回だけ実行し、30 秒で打ち切ります。パスワードの入力を求めるコマンドは使えないため、SSH は鍵で認証してください。`wake_mac` と併用できます。
-- CLI では `--wake MAC` で `wake_mac` を指定し、`--no-wake` で JSON の `wake_mac` と `wake_command` を無効にします。
-- 待っている間の経過は、PowerShell などから起動した場合にコンソールへ表示します。ダブルクリックで起動した場合は、接続するか諦めるまで画面に何も出ません。
+- マジックパケットはルーターを越えず、SSH のポート転送 (TCP のみ) も通りません。同じ LAN の PC に使えます。
+- 選択画面の結果は、パケットを送れたかどうかだけを示します。PC が起動したかどうかは確認しません。
+- 接続先が 1 件だけのときや、起動引数で接続先を指定したときは、選択画面が出ないためボタンも使えません。
+- 0.10.0 以前の `wake_command`、`wake_wait`、`--wake`、`--no-wake` は廃止しました。JSON に残っている項目は無視します。
 
 接続先 PC 側では、次の設定が必要です。
 

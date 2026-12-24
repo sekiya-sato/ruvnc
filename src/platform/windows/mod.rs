@@ -15,6 +15,7 @@ mod secure;
 mod timing;
 pub mod video;
 pub mod viewer;
+mod wake_button;
 pub use capture::Capture;
 pub use clipboard::{
     ClipboardHub, clipboard_has_files, clipboard_hub, clipboard_sequence, read_clipboard_files, write_clipboard_files,
