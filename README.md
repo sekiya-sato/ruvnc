@@ -1,6 +1,6 @@
 # ruVNC
 
-**音も、ファイルも、更新も、ひとつの EXE で。** ruVNC は、サーバーとクライアントを Rust で一から書いた Windows 向けのリモートデスクトップです。離れた PC の画面を手元に映し、キーボードとマウスで操作できます。ruVNC 同士なら、画面と一緒にシステム音声も届き、ファイルは Ctrl+C / Ctrl+V やドラッグ＆ドロップでやり取りでき、サーバーの更新まで手元から済ませられます。
+**音も、ファイルも、更新も、ひとつの EXE で。** ruVNC は、サーバーとクライアントを Rust で一から書いた Windows 向けのリモートデスクトップです。離れた PC の画面を手元に映し、キーボードとマウスで操作できます。ruVNC 同士なら、画面と一緒にシステム音声も届き、ファイルは Ctrl+C / Ctrl+V やドラッグ＆ドロップでやり取りでき、サーバーの更新まで手元から済ませられます。Claude や Codex に接続先の操作を任せることもできます (MCP)。
 
 既存の UltraVNC とも双方向につながるので、今の環境を残したまま乗り換えられます。
 
@@ -60,11 +60,12 @@
 
 [メニュー](docs/readme_detail.md#メニュー) · [仮想デスクトップ](docs/readme_detail.md#仮想デスクトップの切り替え) · [クリップボード共有](docs/readme_detail.md#クリップボード共有)
 
-### Claude や Codex から操作できる (MCP)
+### Claude や Codex から操作できる (MCP、0.9.0 以降)
 
 - `ruvnc mcp` は MCP サーバーとして動き、起動中のビューアーを通して AI が接続先の画面を見て操作します。`ruvnc.json` の接続名を指定するだけです。
 - AI が操作できるのは、ツールバーの **AI 操作** を On にした接続だけです。Off にすれば途中の操作も止まります。`ruvnc.json` にない接続先へつなぐときは、毎回 ruVNC が承認を求めます。
 - 続く操作を 1 回にまとめて送り、結果の画面まで受け取れるので、AI とのやり取りの回数が減ります。
+- 手元のクライアントだけの機能なので、サーバーの更新は要りません。UltraVNC サーバーにも使えます。
 
 [AI から操作する](docs/readme_detail.md#ai-から操作する-ruvnc-mcp)
 
@@ -91,6 +92,7 @@ UltraVNC の Server と Viewer とは、VNC パスワードを使う互換モー
 | システム音声・映像遅延・メディア操作 | — | ○ |
 | ファイル転送・ファイル転送モード | — | ○ (ドラッグ＆ドロップは ruVNC 0.8.11 以降) |
 | サーバーの遠隔更新 | — | ○ |
+| AI からの操作 (MCP) | ○ | ○ |
 
 ## すぐに試す
 
@@ -102,6 +104,12 @@ Windows では同じ `ruvnc.exe` を `server` と `client` の引数で切り替
 
 ```powershell
 .\ruvnc.exe client 192.0.2.10::5901 --tls-ca ca.pem --tls-cert client.pem --tls-key client-key.pem --audio --video-delay auto
+```
+
+Claude Code から操作するには、次のように登録し、ビューアーの **AI 操作** を On にします (Codex の登録方法は[利用ガイド](docs/readme_detail.md#ai-から操作する-ruvnc-mcp)にあります)。
+
+```powershell
+claude mcp add --scope user --transport stdio ruvnc -- C:\ruvnc\ruvnc.exe mcp
 ```
 
 設定は `ruvnc.json` にまとめて書けます。接続先を複数登録すると、起動時に選べます。セットアップ、JSON 設定、起動引数、ビルドの手順は [ruVNC 利用ガイド](docs/readme_detail.md)を参照してください。
