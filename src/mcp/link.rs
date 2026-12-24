@@ -88,7 +88,7 @@ pub enum Reply {
         height: u16,
         sequence: u64,
     },
-    /// 接続先から届いた最後のテキスト。`serial` は届くたびに増える。
+    /// 接続先のクリップボードにある最後のテキスト。`serial` は接続先から届くたびに増える。
     Clipboard {
         serial: u64,
         text: Option<String>,

@@ -26,7 +26,7 @@ const SETTLED_MS: u64 = 120;
 const SCREEN_WAIT: Duration = Duration::from_secs(5);
 /// ビューアーが開くのを 1 回の呼び出しで待つ時間。Codex は既定で 60 秒しか待たない。
 const OPEN_WAIT: Duration = Duration::from_secs(45);
-const COPY_WAIT: Duration = Duration::from_secs(3);
+const COPY_WAIT: Duration = Duration::from_secs(2);
 /// 画面がこの時間変わらなければ、落ち着いたとみなす。
 const STABLE_MS: u64 = 500;
 const MAX_WAIT: u64 = 30;
@@ -240,7 +240,7 @@ fn table() -> Vec<(&'static str, &'static str, Value, Vec<&'static str>, bool)> 
         ),
         (
             "read_clipboard",
-            "Get the text last copied on the remote computer while AI control was on. With copy, press Ctrl+C first and return the newly copied text; more exact than reading text from a screenshot.",
+            "Get the text last copied on the remote computer, or put there by paste_text, while AI control was on. With copy, press Ctrl+C first and return the newly copied text; more exact than reading text from a screenshot.",
             json!({ "connection": connection, "copy": { "type": "boolean", "default": false } }),
             vec!["connection"],
             false,
@@ -577,7 +577,14 @@ impl Tools {
                         return Ok(vec![text(copied.unwrap_or_default())]);
                     }
                     if Instant::now() >= deadline {
-                        return Err("no text was copied; check that text is selected".into());
+                        // 内容が変わらないコピーは届かないので、選択がない場合と区別できない。
+                        return match copied {
+                            Some(copied) => Ok(vec![
+                                text("No new text arrived: either the selection equals the text already on the remote clipboard (below), or no text is selected."),
+                                text(copied),
+                            ]),
+                            None => Err("no text was copied; check that text is selected".into()),
+                        };
                     }
                     std::thread::sleep(POLL);
                 }

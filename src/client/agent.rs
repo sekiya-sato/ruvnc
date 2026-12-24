@@ -29,7 +29,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// 接続先のクリップボードから届いた最後のテキスト。AI 操作がオンの間だけ残す。
+/// 接続先のクリップボードにある (届いたか、こちらから入れた) 最後のテキスト。AI 操作がオンの間だけ残す。
 pub(super) struct Inbox {
     enabled: Arc<AtomicBool>,
     latest: Mutex<(u64, Option<String>)>,
@@ -250,7 +250,9 @@ impl Shared {
                         "the server cannot receive this text: it is too long, or the server only supports Latin-1 text",
                     ));
                 }
-                self.clipboard.send(Some(text))?;
+                self.clipboard.send(Some(text.clone()))?;
+                // サーバーは同じテキストをコピーし直しても知らせないので、入れたものも覚える。
+                lock(&self.inbox.latest).1 = Some(text.replace("\r\n", "\n"));
                 reply(stream, &Reply::Done)
             }
         }
@@ -540,6 +542,15 @@ mod tests {
         };
         // オフの間に届いたテキストは残さない。
         assert_eq!((serial, text.as_deref()), (1, Some("a\nb")));
+
+        // 貼り付けたテキストも、接続先のクリップボードの内容として返す。
+        let write = Request::WriteClipboard { text: "c".into() };
+        assert!(matches!(viewer.request(&write).unwrap(), Reply::Done));
+        let Reply::Clipboard { serial, text } = viewer.request(&Request::ReadClipboard).unwrap()
+        else {
+            panic!("expected clipboard text");
+        };
+        assert_eq!((serial, text.as_deref()), (1, Some("c")));
 
         let mut stranger = viewer.clone();
         stranger.secret = "0".repeat(64);
