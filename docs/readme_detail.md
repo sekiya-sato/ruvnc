@@ -212,7 +212,7 @@ Windows 版のサーバーとクライアントがともに 0.7.6 以降の場�
 
 ### Brynhildr 2 に接続する (`protocol`)
 
-Windows のクライアントから、Brynhildr 2 のサーバーの画面を表示し、マウスとキーボードで操作できます。Brynhildr のパブリックモードを使います。
+Windows のクライアント (0.10.0 以降) から、Brynhildr 2 のサーバーの画面を表示し、マウスとキーボードで操作できます。Brynhildr のパブリックモードを使います。
 
 サーバー側では、`brynhildr.ini` の `[ServerMode]` で `publicmode=1` にし、パスワードを 16 バイト以内の ASCII 文字にします。クライアント側では、接続先に `"protocol": "brynhildr"` を書きます。書かない接続先は、これまでどおり `"ruvnc"` として扱います。
 

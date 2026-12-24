@@ -81,7 +81,7 @@ UltraVNC の Server と Viewer とは、VNC パスワードを使う互換モー
 
 [UltraVNC 互換モード](docs/readme_detail.md#ultravnc-互換モード)
 
-### Brynhildr 2 にもつながる
+### Brynhildr 2 にもつながる (0.10.0 以降)
 
 接続先に `"protocol": "brynhildr"` を指定すると、Windows のクライアントから Brynhildr 2 のサーバー (パブリックモード) の画面を表示し、マウスとキーボードで操作できます。通信は暗号化されないため、信頼できる LAN か VPN の中で使ってください。
 
