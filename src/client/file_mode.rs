@@ -18,6 +18,8 @@ const CLIPBOARD_WAIT: Duration = Duration::from_secs(3);
 
 /// 別のスレッドで行う転送の結果。画面のスレッドで受け取って続きを行う。
 pub(super) enum Step {
+    /// ファイル転送モードを使えるか確かめた。使えれば、今の接続先のクリップボードの変更番号。
+    Checked(io::Result<u32>),
     /// 転送の計画ができた。大きさを確かめてから転送する。
     Planned(Clip),
     /// 接続先のクリップボードにファイルが入らなかった (テキストのコピーなど)。
@@ -45,6 +47,12 @@ pub(super) struct Clip {
 enum Stage {
     Local(PathBuf),
     Remote(String),
+}
+
+/// 接続先がファイル転送モードに対応しているか確かめる。
+pub(super) fn check(peer: &FilePeer) -> io::Result<u32> {
+    let (sequence, _) = peer.session()?.clipboard_files()?;
+    Ok(sequence)
 }
 
 /// 接続先で Ctrl+C を押した後、接続先のクリップボードにファイルが入るのを待ち、受け取る計画を立てる。

@@ -108,17 +108,16 @@ pub(super) fn capture(
         Ok::<_, io::Error>((com, endpoint, capture, encoder))
     })();
     let (_com, mut endpoint, capture, mut encoder) = match started {
-        Ok(value) => {
-            if ready.send(Ok(())).is_err() {
-                return Ok(());
-            }
-            value
-        }
+        Ok(value) => value,
         Err(error) => {
             let _ = ready.send(Err(error));
             return Ok(());
         }
     };
+    // 分けて受け取ってから知らせる。ここで戻っても、COM は音声の部品より後に終わる。
+    if ready.send(Ok(())).is_err() {
+        return Ok(());
+    }
     let origin = Instant::now();
     let mut last_data = origin;
     let mut next_silence = origin + PERIOD;
@@ -188,10 +187,11 @@ pub(super) fn capture(
         // going with silence (and the tail of the last sound) on the system clock.
         let now = Instant::now();
         if now.duration_since(last_data) < PERIOD * 2 {
-            next_silence = now + PERIOD;
+            // 無音と分かるまでの分も、後で続けて送って補う。
+            next_silence = last_data + PERIOD;
         } else if now >= next_silence {
             next_silence += PERIOD;
-            if now >= next_silence {
+            if now.duration_since(next_silence) > PERIOD * 5 {
                 next_silence = now + PERIOD;
             }
             for sample in &mut samples {

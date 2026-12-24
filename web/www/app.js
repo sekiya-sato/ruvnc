@@ -271,12 +271,13 @@ function endPair() {
 }
 
 function onPointerDown(event) {
+  // 画面の外で離したことも受け取る。
+  $('stage').setPointerCapture(event.pointerId);
   if (event.pointerType === 'mouse') {
     onMouse(event);
     return;
   }
   event.preventDefault();
-  $('stage').setPointerCapture(event.pointerId);
   touches.set(event.pointerId, { x: event.clientX, y: event.clientY });
   if (touches.size === 1) startSingle(event);
   else if (touches.size === 2) startPair();
@@ -322,11 +323,29 @@ function onMouse(event) {
   movePointer(position.x, position.y);
 }
 
+let wheelRest = 0;
+
+/// ホイールの移動量を目盛りの数 (下が正) にする。タッチパッドの細かい移動はためてから送る。
+function wheelNotches(event) {
+  const pixels = event.deltaY * (event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? 800 : 1);
+  if (Math.abs(pixels) >= 50) {
+    wheelRest = 0;
+    return Math.sign(pixels) * Math.max(1, Math.round(Math.abs(pixels) / 120));
+  }
+  if (pixels * wheelRest < 0) wheelRest = 0;
+  wheelRest += pixels;
+  const notches = Math.trunc(wheelRest / 100);
+  wheelRest -= notches * 100;
+  return notches;
+}
+
 function onWheel(event) {
   event.preventDefault();
+  const notches = wheelNotches(event);
+  if (!notches) return;
   const position = remote(event.clientX, event.clientY);
   movePointer(position.x, position.y);
-  wheel(event.deltaY > 0 ? WHEEL_DOWN : WHEEL_UP, 1);
+  wheel(notches > 0 ? WHEEL_DOWN : WHEEL_UP, Math.abs(notches));
 }
 
 // ---- キーボード ----
@@ -461,6 +480,8 @@ function closed(reason) {
   setDesktops({ names: [], current: -1 });
   releaseKeys();
   buttons = 0;
+  touches.clear();
+  gesture = null;
   showViewer(false);
   $('go').disabled = false;
   status(reason);
@@ -672,6 +693,8 @@ function init() {
   keys.addEventListener('beforeinput', onBeforeInput);
   keys.addEventListener('compositionend', onCompositionEnd);
   keys.addEventListener('blur', releaseKeys);
+  // Alt+Tab などで離れると、離したキーの通知は届かない。
+  window.addEventListener('blur', releaseKeys);
   // ツールバーのボタンでキーボードのフォーカスを失わないようにする。
   $('bar').addEventListener('pointerdown', (event) => event.preventDefault());
   $('bar').addEventListener('click', onBar);

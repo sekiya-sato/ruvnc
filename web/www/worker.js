@@ -72,7 +72,15 @@ function resize() {
 
 function draw() {
   drawPending = false;
-  if (!wasm || closed || !wasm.take_region()) return;
+  if (!wasm || closed) return;
+  // 描画の時間を、回線の待ち時間に数えない。
+  wasm.busy(1, performance.now());
+  paint();
+  wasm.busy(0, performance.now());
+}
+
+function paint() {
+  if (!wasm.take_region()) return;
   const [x, y, w, h] = [0, 1, 2, 3].map((index) => wasm.region(index));
   if (!w || !h) return;
   const pixels = new Uint8ClampedArray(wasm.memory.buffer, wasm.region_ptr(), w * h * 4);
@@ -166,9 +174,15 @@ async function open(message) {
     if (closed) return;
     const bytes = new Uint8Array(event.data);
     write(bytes);
-    const result = wasm.receive(bytes.length, performance.now());
+    let result = wasm.receive(bytes.length, performance.now());
+    while (result > 0) {
+      // 次の更新の要求を、この更新の復号より先に送る。
+      flush();
+      result = wasm.receive(0, performance.now());
+    }
     const error = result < 0 ? text() : null;
     pump();
+    wasm.busy(0, performance.now());
     if (error) finish(error);
   };
   statsTimer = setInterval(() => { if (!closed) stats(); }, 2000);

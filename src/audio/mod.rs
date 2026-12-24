@@ -44,6 +44,8 @@ const TARGET_STEP: usize = 2;
 const HEADROOM: usize = 8;
 /// After this long without an underrun, the target shrinks by one frame.
 const CALM: std::time::Duration = std::time::Duration::from_secs(30);
+/// How often audio that was never needed is cut by one frame.
+const TRIM_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct Packet {
     seq: u32,
@@ -473,6 +475,9 @@ pub(crate) struct JitterBuffer {
     target: usize,
     playing: bool,
     calm_since: std::time::Instant,
+    /// 再生中に残っていた量の最小値と、測り始めた時刻。
+    lowest: usize,
+    lowest_since: std::time::Instant,
 }
 
 impl JitterBuffer {
@@ -482,6 +487,8 @@ impl JitterBuffer {
             target: START_TARGET,
             playing: false,
             calm_since: now,
+            lowest: usize::MAX,
+            lowest_since: now,
         }
     }
 
@@ -516,6 +523,8 @@ impl JitterBuffer {
                 return;
             }
             self.playing = true;
+            self.lowest = usize::MAX;
+            self.lowest_since = now;
         }
         let available = self.samples.len().min(out.len());
         for (slot, sample) in out.iter_mut().zip(self.samples.drain(..available)) {
@@ -540,6 +549,23 @@ impl JitterBuffer {
                 self.target -= 1;
             }
         }
+        if self.playing {
+            self.trim(now);
+        }
+    }
+
+    /// 回線が詰まった後にまとめて届いた分は、放っておくと遅れとして残り続ける。
+    /// しばらく一度も使わなかった余りを、20 ms ずつ捨てる。
+    fn trim(&mut self, now: std::time::Instant) {
+        self.lowest = self.lowest.min(self.samples.len());
+        if now.duration_since(self.lowest_since) < TRIM_INTERVAL {
+            return;
+        }
+        if self.lowest >= (self.target + 1) * SAMPLES {
+            self.samples.drain(..SAMPLES);
+        }
+        self.lowest = usize::MAX;
+        self.lowest_since = now;
     }
 
     #[cfg(test)]
@@ -728,6 +754,27 @@ mod tests {
             buffer.push(&[0.0; SAMPLES]);
         }
         assert_eq!(buffer.samples.len(), (START_TARGET + HEADROOM) * SAMPLES);
+    }
+
+    #[test]
+    fn the_delay_left_by_a_burst_is_worked_off() {
+        let mut now = Instant::now();
+        let mut buffer = JitterBuffer::new(now);
+        for _ in 0..START_TARGET + HEADROOM {
+            buffer.push(&[0.1; SAMPLES]);
+        }
+        let mut out = [0.0; SAMPLES];
+        buffer.pull(&mut out, now);
+        let burst = buffer.delay_ms();
+        // 1 分間、20 ms ごとに 1 個ずつ届いて鳴る。
+        for _ in 0..3000 {
+            now += Duration::from_millis(20);
+            buffer.push(&[0.1; SAMPLES]);
+            buffer.pull(&mut out, now);
+        }
+        assert!(burst >= 240);
+        assert!(buffer.playing);
+        assert!(buffer.delay_ms() <= START_TARGET as u32 * 20 + 20);
     }
 
     #[test]

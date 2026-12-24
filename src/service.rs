@@ -46,6 +46,10 @@ const UPDATE: u8 = 3;
 const SAS: u8 = 4;
 const MAX_CONFIG: usize = 65_536;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// ワーカーの合言葉を待つ時間。無関係な接続に監視を止めさせない。
+const HELLO_TIMEOUT: Duration = Duration::from_millis(500);
+/// サービスが更新を書き出し、適用する補助プロセスの起動を確かめるまで待つ時間。
+const STAGE_TIMEOUT: Duration = Duration::from_secs(30);
 static STOP: AtomicBool = AtomicBool::new(false);
 static LINK: OnceLock<Link> = OnceLock::new();
 
@@ -455,7 +459,7 @@ fn open_log(parent: &Path) -> io::Result<fs::File> {
         .open(parent.join(PRIVATE).join(LOG))
 }
 
-fn service_log(parent: &Path, message: &str) {
+pub(crate) fn service_log(parent: &Path, message: &str) {
     if let Ok(mut file) = open_log(parent)
         && file.metadata().is_ok_and(|meta| meta.len() < MAX_LOG)
     {
@@ -602,9 +606,12 @@ fn handle(
     policy: Option<&crate::update::Policy>,
     attempt: Option<&str>,
 ) -> io::Result<bool> {
-    configure(stream)?;
+    // 受け付けたソケットは、待ち受け側のノンブロッキング設定を引き継ぐ。
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
     let mut hello = [0; 33];
     stream.read_exact(&mut hello)?;
+    configure(stream)?;
     if !bool::from(hello[..32].ct_eq(&worker.token)) {
         return Ok(false);
     }
@@ -747,6 +754,7 @@ pub(crate) fn submit_update(
         stream.write_all(signature)?;
         stream.write_all(&(exe.len() as u32).to_be_bytes())?;
         stream.write_all(exe)?;
+        stream.set_read_timeout(Some(STAGE_TIMEOUT))?;
         let mut status = [0];
         stream.read_exact(&mut status)?;
         if status == [0] {

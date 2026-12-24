@@ -9,6 +9,10 @@ use super::frames::{Frame, FrameStream};
 
 /// A turn of the viewer loop this long means a menu or dialog held it.
 const STALLED_TURN: std::time::Duration = std::time::Duration::from_millis(250);
+/// 画面もメッセージも来ないときに、転送の完了などを調べる間隔。
+const IDLE_TURN: std::time::Duration = std::time::Duration::from_millis(10);
+/// 続けて届く画面やマウスの移動を処理する最短の間隔。CPU を使い切らないため。
+const MIN_TURN: std::time::Duration = std::time::Duration::from_millis(4);
 /// タイトルの進み具合を書き換える間隔と、知らせを出しておく時間。
 const TITLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 const NOTICE_TIME: std::time::Duration = std::time::Duration::from_secs(5);
@@ -54,7 +58,7 @@ fn upscale_nearest(source: &[u32], width: usize, factor: usize, out: &mut Vec<u3
     }
 }
 
-/// 今の表示の遅延。音声がなければ、ファイル転送モードの間、また「再生中のみ」で接続先が
+/// 今の表示の遅延。音声が鳴る状態でなければ、ファイル転送モードの間、また「再生中のみ」で接続先が
 /// メディアを再生していなければ遅らせない。
 fn presentation_delay(
     setting: Option<&ruvnc::audio::VideoDelay>,
@@ -70,12 +74,14 @@ fn presentation_delay(
         return std::time::Duration::ZERO;
     };
     let playing = gate.allows(audio.media_status());
+    let latency = audio.latency_ms();
     let waiting = setting.media_only() && !playing && setting.choice() != DelayChoice::Off;
     setting.set_waiting(waiting);
-    let active = !file_mode && !waiting;
+    // 音声の接続前や再接続中は、合わせる相手がない。
+    let active = !file_mode && !waiting && latency > 0;
     let ms = match setting.choice() {
         DelayChoice::Auto(bluetooth) if active => {
-            auto.follow_with(audio.latency_ms(), bluetooth, elapsed)
+            auto.follow_with(latency, bluetooth, elapsed)
         }
         DelayChoice::Fixed(ms) if active => {
             auto.reset();
@@ -256,7 +262,8 @@ pub(super) fn window(
     let mut cursor = RemoteCursor::install(&window)?;
     cursor.show(current.cursor.clone())?;
     fit_to_work_area(&window, current.width, current.height)?;
-    window.set_target_fps(60);
+    // 待つのは FrameStream::wait で行う。minifb の待ちは、受け取った入力を送る前に眠る。
+    window.set_target_fps(0);
     sync_framebuffer_viewport(&window);
     window.update_with_buffer(
         &gdi_buffer,
@@ -309,7 +316,11 @@ pub(super) fn window(
         let mut gpu_failed = false;
         // 「再表示」の後は、新しいフレームが来なくても今の画面を描き直す。
         let mut repaint = false;
+        let mut turn_started = Instant::now();
         while window.is_open() {
+            frames.wait(IDLE_TURN);
+            std::thread::sleep(MIN_TURN.saturating_sub(turn_started.elapsed()));
+            turn_started = Instant::now();
             if let Some(controls) = &mut media_controls
                 && let Err(error) = controls.update()
             {
@@ -555,18 +566,14 @@ pub(super) fn window(
                     } else if updating.is_some() || transferring.is_some() || dialog.is_some() {
                         // サーバーはファイル転送の接続を同時に 1 本しか受けない。
                         controls.show_info("ruVNC", "処理が終わってからもう一度選択してください。");
-                    } else if let Some(peer) = &transfer {
+                    } else if let Some(peer) = transfer.clone() {
                         // 対応するサーバーか確かめ、今のクリップボードを基準にする。
-                        match peer.session().and_then(|mut session| session.clipboard_files()) {
-                            Ok((sequence, _)) => {
-                                baseline.store(sequence, Ordering::Relaxed);
-                                controls.set_file_mode(true);
-                            }
-                            Err(error) => controls.show_info(
-                                "ruVNC File",
-                                &format!("ファイル転送モードを使えません。\n{error}"),
-                            ),
-                        }
+                        progress.store(0, Ordering::Relaxed);
+                        progress_total = 0;
+                        preparing = false;
+                        transferring = Some(std::thread::spawn(move || {
+                            Ok(Step::Checked(file_mode::check(&peer)))
+                        }));
                     }
                 }
                 Some(Command::CopyFiles) => {
@@ -677,6 +684,14 @@ pub(super) fn window(
                     // 取り消したドラッグ。
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
                     Ok(Step::Dragged) => (),
+                    Ok(Step::Checked(Ok(sequence))) => {
+                        baseline.store(sequence, Ordering::Relaxed);
+                        controls.set_file_mode(true);
+                    }
+                    Ok(Step::Checked(Err(error))) => controls.show_info(
+                        "ruVNC File",
+                        &format!("ファイル転送モードを使えません。\n{error}"),
+                    ),
                     Ok(Step::Planned(clip)) => {
                         let warning = size_warning(transfer_warn, &current);
                         let asked = controls.dialog(move |owner| {

@@ -153,7 +153,14 @@ pub(super) fn apply(mut args: impl Iterator<Item = OsString>) -> io::Result<()> 
         .first()
         .is_some_and(|value| value == "--service-managed")
     {
-        return apply_service(directory, &running, &backup, &ready);
+        // サービスのセッションには画面がない。エラーを返すと、誰も閉じられないダイアログが残る。
+        if let Err(error) = apply_service(directory, &running, &backup, &ready) {
+            crate::service::service_log(
+                directory.parent().unwrap(),
+                &format!("update failed: {error}"),
+            );
+        }
+        return Ok(());
     }
     if let Err(error) = move_image(&running, &backup) {
         crate::log_error!(
@@ -174,7 +181,7 @@ pub(super) fn apply(mut args: impl Iterator<Item = OsString>) -> io::Result<()> 
     if let Err(error) = install {
         crate::log_error!("Server update failed; restoring previous version: {error}");
         if running.exists() {
-            fs::remove_file(&running)?;
+            move_image(&running, &directory.join("new.exe"))?;
         }
         move_image(&backup, &running)?;
         if ready.is_file() {
@@ -183,7 +190,8 @@ pub(super) fn apply(mut args: impl Iterator<Item = OsString>) -> io::Result<()> 
         launch(&running, &arguments, directory)?;
         return Ok(());
     }
-    fs::remove_file(&backup)?;
+    // 旧版を別に起動していると消せないが、更新は済んでいる。
+    let _ = fs::remove_file(&backup);
     Ok(())
 }
 
@@ -225,7 +233,8 @@ fn apply_service(directory: &Path, running: &Path, backup: &Path, ready: &Path) 
         fs::write(directory.join("finalized"), b"restored")?;
         return Err(error);
     }
-    fs::remove_file(backup)?;
+    // 旧版を別に起動していると消せないが、更新は済んでいる。
+    let _ = fs::remove_file(backup);
     fs::write(directory.join("finalized"), b"done")
 }
 
@@ -245,10 +254,7 @@ fn move_image(source: &Path, destination: &Path) -> io::Result<()> {
 
 fn launch(exe: &Path, args: &[OsString], directory: &Path) -> io::Result<Child> {
     let mut command = Command::new(exe);
-    command
-        .arg("server")
-        .args(args)
-        .env(DIRECTORY, directory);
+    command.arg("server").args(args).env(DIRECTORY, directory);
     if let Some(password) = handoff_password() {
         command.env(PASSWORD, password);
     }

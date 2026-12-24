@@ -12,6 +12,7 @@ mod modeless;
 mod password;
 pub(crate) mod process;
 mod secure;
+mod timing;
 pub mod video;
 pub mod viewer;
 pub use capture::Capture;
@@ -26,6 +27,7 @@ pub use input::{
 };
 pub use password::{confirm, prompt_password, show_error};
 pub use secure::SecureCapture;
+pub use timing::{FineTimer, Wake};
 
 pub fn enable_per_monitor_dpi() {
     use windows::Win32::UI::HiDpi::{

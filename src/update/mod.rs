@@ -217,8 +217,15 @@ pub(crate) async fn receive(
     }
     #[cfg(windows)]
     {
-        let result = crate::service::submit_update(&bundle.version, &bundle.signature, &bundle.exe)
-            .unwrap_or_else(|| windows::stage(&bundle.exe, Some(&password.restart_value())));
+        // ファイルの書き出しと補助プロセスの起動を待つ間も、ほかの接続の中継を止めない。
+        let password = password.restart_value();
+        let result = tokio::task::spawn_blocking(move || {
+            crate::service::submit_update(&bundle.version, &bundle.signature, &bundle.exe)
+                .unwrap_or_else(|| windows::stage(&bundle.exe, Some(&password)))
+        })
+        .await
+        .map_err(io::Error::other)
+        .flatten();
         if let Err(error) = result {
             crate::log_error!("Server update: {error}");
             return status(stream, 4).await;

@@ -312,6 +312,9 @@ fn send_updates(
     sharing: &mut Option<Sharing>,
     mut on_update: impl FnMut(),
 ) -> io::Result<()> {
+    // 刻みが粗いままだと、下の 5 ms の待ちが約 16 ms になり、画面の更新が遅れる。
+    #[cfg(windows)]
+    let _timer = crate::platform::windows::FineTimer::start();
     let mut session = UpdateSession::new(desktop, stream);
     loop {
         if let Some(sharing) = sharing.as_mut() {

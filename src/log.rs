@@ -73,8 +73,13 @@ pub fn write(error: bool, message: std::fmt::Arguments<'_>) {
         Some(file) => {
             let _ = writeln!(file, "{}{line}", if error { "ERROR " } else { "" });
         }
-        None if error => eprintln!("{line}"),
-        None => println!("{line}"),
+        // println! と eprintln! は、書き込みに失敗すると panic する (ディスクが満杯のときなど)。
+        None if error => {
+            let _ = writeln!(std::io::stderr(), "{line}");
+        }
+        None => {
+            let _ = writeln!(std::io::stdout(), "{line}");
+        }
     }
 }
 

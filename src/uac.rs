@@ -28,7 +28,7 @@ use windows::{
         },
         Storage::FileSystem::DELETE,
         System::{
-            Console::SetConsoleCtrlHandler,
+            Console::{self, SetConsoleCtrlHandler},
             RemoteDesktop::WTSGetActiveConsoleSessionId,
             Services::*,
             Threading::{
@@ -74,8 +74,15 @@ fn service_log(message: impl AsRef<str>) {
 
 // ---------- 管理者コンソール ----------
 
-unsafe extern "system" fn console_control(_: u32) -> BOOL {
+unsafe extern "system" fn console_control(event: u32) -> BOOL {
     CONSOLE_DONE.store(true, Ordering::Release);
+    if !matches!(event, Console::CTRL_C_EVENT | Console::CTRL_BREAK_EVENT) {
+        // ウィンドウを閉じたときなどは、ここから戻るとプロセスが終わる。登録と設定の
+        // 片付けが済んで main が終わるまで戻らない (Windows が待つのは 5 秒ほど)。
+        loop {
+            thread::park();
+        }
+    }
     BOOL(1)
 }
 
@@ -183,8 +190,9 @@ pub fn run_console(arguments: Vec<String>) -> io::Result<()> {
         }
         Ok(())
     })();
-    let cleanup = remove_service();
+    // パスワードを含むので、時間のかかるサービスの停止より先に消す。
     let _ = fs::remove_file(private.join(CONFIG));
+    let cleanup = remove_service();
     result.and(cleanup)?;
     println!("補助サービスの登録を削除しました。");
     Ok(())

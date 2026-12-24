@@ -314,6 +314,17 @@ where
         .await??;
         let (local, bridge) = local_pair()?;
         let mut bridge = async_local(bridge)?;
+        let relay = async move {
+            tokio::io::copy_bidirectional_with_sizes(
+                &mut bridge,
+                &mut tls,
+                SCREEN_BUFFER,
+                INPUT_BUFFER,
+            )
+            .await
+            .map(|_| ())
+        };
+        tokio::pin!(relay);
         let service = self.clone();
         let mut rfb = tokio::task::spawn_blocking(move || {
             rfb::serve_initialized(
@@ -328,15 +339,21 @@ where
             )
         });
         tokio::select! {
-            result = &mut rfb => result.map_err(io::Error::other)?,
-            result = tokio::io::copy_bidirectional_with_sizes(&mut bridge, &mut tls, SCREEN_BUFFER, INPUT_BUFFER) => {
-                drop(bridge);
+            result = &mut rfb => {
+                // 最後に書いた分 (認証に失敗した理由など) を届けてから閉じる。
+                let _ = tokio::time::timeout(CLOSING, &mut relay).await;
+                result.map_err(io::Error::other)?
+            }
+            result = &mut relay => {
                 result?;
                 rfb.await.map_err(io::Error::other)?
             }
         }
     }
 }
+
+/// 画面の処理が終わった後、残りを相手へ送り終えるのを待つ時間。
+const CLOSING: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn new_ticket(enabled: bool) -> io::Result<[u8; 32]> {
     let mut ticket = EMPTY_TICKET;

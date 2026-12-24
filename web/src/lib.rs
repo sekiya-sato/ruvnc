@@ -94,6 +94,7 @@ pub extern "C" fn open(password_len: usize, quality: i32, adaptive: i32) -> i32 
 }
 
 /// `inbox` の先頭 `len` バイトをサーバーから届いたデータとして処理する。失敗したら -1。
+/// 1 なら処理の残りがある。`output` を送ってから、長さ 0 で呼び直す。
 /// `now` は `performance.now()` (ミリ秒) で、回線の推定に使う。
 #[unsafe(no_mangle)]
 pub extern "C" fn receive(len: usize, now: f64) -> i32 {
@@ -101,11 +102,27 @@ pub extern "C" fn receive(len: usize, now: f64) -> i32 {
         let Some(session) = &mut state.session else {
             return state.fail("not connected");
         };
-        let result = session.receive_at(&state.inbox[..len.min(state.inbox.len())], millis(now));
+        let result =
+            session.receive_until_request(&state.inbox[..len.min(state.inbox.len())], millis(now));
         state.collect();
         match result {
-            Ok(()) => 0,
+            Ok(more) => i32::from(more),
             Err(error) => state.fail(error),
+        }
+    })
+}
+
+/// 描画を始める時刻 (`active` = 1) と、処理や描画を終えた時刻 (0) を知らせる。
+/// 回線の推定に、この端末の処理の時間を含めないため。
+#[unsafe(no_mangle)]
+pub extern "C" fn busy(active: i32, now: f64) {
+    with(|state| {
+        if let Some(session) = &mut state.session {
+            if active != 0 {
+                session.busy(millis(now));
+            } else {
+                session.idle(millis(now));
+            }
         }
     })
 }

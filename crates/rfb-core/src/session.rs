@@ -130,8 +130,11 @@ pub struct ClientSession {
     /// 自動調整で使っている画質 (`options.quality` は上限)。
     quality: Option<u8>,
     quality_changed: Option<Duration>,
-    /// 受信中の更新の開始時刻と、そこまでのバイト数。
-    update_started: Duration,
+    /// 受信中の更新で続きを待った時間。復号と描画の時間は含めない。
+    waited: Duration,
+    /// 続きを待ち始めた時刻。処理中は `None`。
+    idle_since: Option<Duration>,
+    /// 受信中の更新のバイト数。
     update_bytes: u64,
     /// これまでに受け取ったバイト数と、処理したバイト数。
     received: u64,
@@ -173,7 +176,8 @@ impl ClientSession {
             pacer: FramePacer::default(),
             quality: options.quality,
             quality_changed: None,
-            update_started: Duration::ZERO,
+            waited: Duration::ZERO,
+            idle_since: None,
             update_bytes: 0,
             received: 0,
             consumed: 0,
@@ -186,8 +190,33 @@ impl ClientSession {
 
     /// `receive` と同じ。`now` は任意の起点からの時刻で、回線の推定と更新の間隔に使う。
     pub fn receive_at(&mut self, bytes: &[u8], now: Duration) -> io::Result<()> {
+        self.busy(now);
+        let result = self.receive(bytes);
+        self.idle(now);
+        result
+    }
+
+    /// `receive_at` と同じだが、次の更新の要求ができたところで戻る。処理の残りがあれば真を
+    /// 返すので、出力を送ってから空のバイト列で呼び直す。復号の間にサーバーを待たせない。
+    pub fn receive_until_request(&mut self, bytes: &[u8], now: Duration) -> io::Result<bool> {
+        self.busy(now);
+        let result = self.process(bytes, true);
+        self.idle(now);
+        result
+    }
+
+    /// 待つのをやめて、受信したバイトの処理や描画を始める時刻を知らせる。
+    pub fn busy(&mut self, now: Duration) {
         self.now = self.now.max(now);
-        self.receive(bytes)
+        if let Some(since) = self.idle_since.take() {
+            self.waited += self.now.saturating_sub(since);
+        }
+    }
+
+    /// 処理や描画を終えて、続きを待ち始める時刻を知らせる。
+    pub fn idle(&mut self, now: Duration) {
+        self.now = self.now.max(now);
+        self.idle_since = Some(self.now);
     }
 
     /// 間隔を空けていた差分要求を、送ってよい時刻なら送る。まだなら待つ時間を返す。
@@ -208,15 +237,21 @@ impl ClientSession {
 
     /// サーバーから届いたバイトを処理する。エラーの後は接続を閉じる。
     pub fn receive(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.process(bytes, false).map(|_| ())
+    }
+
+    fn process(&mut self, bytes: &[u8], until_request: bool) -> io::Result<bool> {
         if self.state == State::Failed {
             return Err(invalid("RFB session already failed"));
         }
         self.input.extend_from_slice(bytes);
         self.received += bytes.len() as u64;
         let result = loop {
+            let requested = self.requested_at;
             match self.step() {
+                Ok(true) if until_request && self.requested_at != requested => break Ok(true),
                 Ok(true) => (),
-                Ok(false) => break Ok(()),
+                Ok(false) => break Ok(false),
                 Err(error) => break Err(error),
             }
         };
@@ -517,7 +552,7 @@ impl ClientSession {
                             return Err(invalid("too many framebuffer rectangles"));
                         }
                         self.consume(4);
-                        self.update_started = self.now;
+                        self.waited = Duration::ZERO;
                         self.update_bytes = 4;
                         self.measure_from = self.received;
                         // 次の差分要求を先に送り、この更新を描く間にサーバーが次の画面を用意できるようにする。
@@ -608,9 +643,8 @@ impl ClientSession {
     /// 受け取った更新から回線を推定し、次の要求の時刻と JPEG の画質を決める。
     fn pace(&mut self) {
         // 先頭と同じかたまりで届いたバイトは、届くまでの時間が分からないので推定に使わない。
-        let waited = self.now.saturating_sub(self.update_started);
         self.link
-            .record(self.consumed.saturating_sub(self.measure_from), waited);
+            .record(self.consumed.saturating_sub(self.measure_from), self.waited);
         let interval = self
             .pacer
             .record(self.update_bytes, self.link.kbps, self.now);
@@ -875,6 +909,51 @@ mod tests {
             width,
             height,
         }
+    }
+
+    /// 接続を終え、回線を測れる大きさの Raw の更新を受け取るセッション。
+    fn connected() -> ClientSession {
+        let options = SessionOptions::default();
+        let mut session = ClientSession::new(Password::new(b"abc").unwrap(), options).unwrap();
+        session.receive(b"RFB 003.008\n").unwrap();
+        session.receive(&[1, 2]).unwrap();
+        session.receive(&[0; 16]).unwrap();
+        session.receive(&[0; 4]).unwrap();
+        let mut init = vec![0, 200, 0, 200];
+        init.extend_from_slice(&PixelFormat::RGB.encode());
+        init.extend_from_slice(&[0, 0, 0, 1, b'x']);
+        session.receive(&init).unwrap();
+        assert!(session.connected());
+        session.take_output();
+        session
+    }
+
+    const UPDATE: [u8; 16] = [0, 0, 0, 1, 0, 0, 0, 0, 0, 200, 0, 200, 0, 0, 0, 0];
+
+    #[test]
+    fn the_link_estimate_leaves_out_local_work() {
+        let ms = Duration::from_millis;
+        let mut session = connected();
+        session.receive_at(&UPDATE, ms(100)).unwrap();
+        // 復号と描画に 500 ms かかり、続きは 10 ms 待って届いた。
+        session.busy(ms(100));
+        session.idle(ms(600));
+        session.receive_at(&vec![0; 160_000], ms(610)).unwrap();
+        let kbps = session.link_kbps().unwrap();
+        assert!((120_000.0..136_000.0).contains(&kbps), "{kbps}");
+    }
+
+    #[test]
+    fn the_next_request_is_ready_before_the_update_is_decoded() {
+        let mut session = connected();
+        let mut bytes = UPDATE.to_vec();
+        bytes.extend(vec![0; 160_000]);
+        let now = Duration::from_millis(100);
+        assert!(session.receive_until_request(&bytes, now).unwrap());
+        assert!(!session.take_output().is_empty());
+        assert!(!session.take_events().contains(&Event::Frame));
+        assert!(!session.receive_until_request(&[], now).unwrap());
+        assert!(session.take_events().contains(&Event::Frame));
     }
 
     #[test]

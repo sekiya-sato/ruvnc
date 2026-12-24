@@ -6,7 +6,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
-use ruvnc::platform::windows::video::{GpuFrame, ScreenDecoder};
+use ruvnc::platform::windows::{
+    Wake,
+    video::{GpuFrame, ScreenDecoder},
+};
 use ruvnc::rfb::Client;
 #[cfg(windows)]
 use ruvnc::rfb::CursorShape;
@@ -70,6 +73,9 @@ pub(super) struct FrameStream {
     worker: Option<JoinHandle<()>>,
     #[cfg(windows)]
     gpu_fallback: Arc<AtomicBool>,
+    /// 画面かエラーが届いた合図。
+    #[cfg(windows)]
+    arrived: Arc<Wake>,
 }
 
 impl FrameStream {
@@ -83,16 +89,21 @@ impl FrameStream {
         let gpu_fallback = Arc::new(AtomicBool::new(false));
         #[cfg(windows)]
         let fallback = gpu_fallback.clone();
+        #[cfg(windows)]
+        let arrived = Arc::new(Wake::new()?);
+        #[cfg(windows)]
+        let wake = arrived.clone();
         let worker = std::thread::Builder::new()
             .name("ruvnc-frame-reader".into())
             .spawn(move || {
                 #[cfg(not(windows))]
                 let mut sequence = 0_u64;
                 #[cfg(windows)]
-                let result = read_windows_frames(&mut client, &producer, &fallback);
+                let result = read_windows_frames(&mut client, &producer, &fallback, &wake);
                 #[cfg(windows)]
                 if let Err(error) = result {
                     producer.lock().unwrap().fail(error);
+                    wake.set();
                 }
                 #[cfg(not(windows))]
                 loop {
@@ -118,6 +129,8 @@ impl FrameStream {
             worker: Some(worker),
             #[cfg(windows)]
             gpu_fallback,
+            #[cfg(windows)]
+            arrived,
         })
     }
 
@@ -130,6 +143,12 @@ impl FrameStream {
     /// `delay` より前に届いた画面のうち最新の 1 枚。それより古いものは捨てる。
     pub(super) fn next_delayed(&self, delay: Duration) -> Option<io::Result<Frame>> {
         self.pending.lock().unwrap().take(delay, Instant::now())
+    }
+
+    /// 画面が届くかウィンドウのメッセージが来るまで、長くても `timeout` だけ待つ。
+    #[cfg(windows)]
+    pub(super) fn wait(&self, timeout: Duration) {
+        self.arrived.wait_or_message(timeout);
     }
 
     /// 置いてある画面を、遅延を待たずに表示させる (再表示のとき)。
@@ -298,6 +317,7 @@ fn read_windows_frames(
     client: &mut Client,
     producer: &Mutex<DelayQueue<Frame>>,
     fallback: &AtomicBool,
+    wake: &Wake,
 ) -> io::Result<()> {
     let mut decoder = if client.gpu_requested() {
         match ScreenDecoder::open() {
@@ -346,6 +366,8 @@ fn read_windows_frames(
         let mut update = Frame::snapshot(client, pixels, sequence);
         update.video = frame.clone();
         queue.push(update, Instant::now());
+        drop(queue);
+        wake.set();
     }
 }
 
