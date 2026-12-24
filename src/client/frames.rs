@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
 use std::io;
-use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -12,7 +11,7 @@ use ruvnc::platform::windows::{
     Wake,
     video::{GpuFrame, ScreenDecoder},
 };
-use ruvnc::rfb::Client;
+use ruvnc::remote::{Client, Closer};
 #[cfg(windows)]
 use ruvnc::rfb::CursorShape;
 #[cfg(windows)]
@@ -44,8 +43,8 @@ impl Frame {
     /// The client's state after an update, with its pixels already copied out.
     pub(super) fn snapshot(client: &Client, pixels: Vec<u32>, sequence: u64) -> Self {
         Self {
-            width: client.width,
-            height: client.height,
+            width: client.width(),
+            height: client.height(),
             pixels: Arc::new(pixels),
             #[cfg(windows)]
             cursor: client.cursor(),
@@ -71,7 +70,7 @@ impl Frame {
 /// 音声に合わせて表示を遅らせるときは、受信時刻付きで並べ、遅延を過ぎたものから表示する。
 pub(super) struct FrameStream {
     pending: Arc<Mutex<DelayQueue<Frame>>>,
-    socket: TcpStream,
+    closer: Closer,
     worker: Option<JoinHandle<()>>,
     #[cfg(windows)]
     gpu_fallback: Arc<AtomicBool>,
@@ -87,7 +86,7 @@ impl FrameStream {
         // skip superseded frames or wait for its delay, so the network never waits on the UI.
         let pending = Arc::new(Mutex::new(DelayQueue::default()));
         let producer = pending.clone();
-        let socket = client.socket().try_clone()?;
+        let closer = client.closer()?;
         #[cfg(windows)]
         let gpu_fallback = Arc::new(AtomicBool::new(false));
         #[cfg(windows)]
@@ -117,11 +116,11 @@ impl FrameStream {
                 #[cfg(not(windows))]
                 loop {
                     match client.update(true) {
-                        Ok(image) => {
+                        Ok(()) => {
                             sequence += 1;
                             let mut queue = producer.lock().unwrap();
                             let mut pixels = queue.spare_pixels();
-                            pixels.extend_from_slice(image);
+                            pixels.extend_from_slice(client.pixels());
                             let frame = Frame::snapshot(&client, pixels, sequence);
                             if let Some(agent) = &agent {
                                 agent.offer(&frame);
@@ -137,7 +136,7 @@ impl FrameStream {
             })?;
         Ok(Self {
             pending,
-            socket,
+            closer,
             worker: Some(worker),
             #[cfg(windows)]
             gpu_fallback,
@@ -357,7 +356,7 @@ fn read_windows_frames(
             let Some(decoder_ref) = decoder.as_mut() else {
                 continue;
             };
-            match decoder_ref.decode(client.width, client.height, unit.reset, &unit.bytes) {
+            match decoder_ref.decode(client.width(), client.height(), unit.reset, &unit.bytes) {
                 Ok(Some(decoded)) => frame = Some(decoded),
                 Ok(None) => continue,
                 Err(error) => {
@@ -389,7 +388,7 @@ fn read_windows_frames(
 
 impl Drop for FrameStream {
     fn drop(&mut self) {
-        let _ = self.socket.shutdown(Shutdown::Both);
+        self.closer.close();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }

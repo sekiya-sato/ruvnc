@@ -18,8 +18,12 @@ const ID_EDIT: u16 = 101;
 const ID_OK: u16 = 1;
 const ID_CANCEL: u16 = 2;
 const EM_LIMITTEXT: u32 = 0x00C5;
-/// VNC 認証で使えるのは 8 文字まで。
-const MAX_LENGTH: usize = 8;
+
+/// 入力できる文字数の上限と、入力された文字。
+struct Entry {
+    limit: usize,
+    text: Vec<u16>,
+}
 
 const SS_LEFT: u32 = 0x0000;
 const ES_PASSWORD: u32 = 0x0020;
@@ -131,7 +135,7 @@ unsafe extern "system" fn dialog_proc(
                     hwnd,
                     i32::from(ID_EDIT),
                     EM_LIMITTEXT,
-                    WPARAM(MAX_LENGTH),
+                    WPARAM((lparam.0 as *const Entry).as_ref().map_or(0, |entry| entry.limit)),
                     LPARAM(0),
                 );
                 let _ = SetForegroundWindow(hwnd);
@@ -142,13 +146,16 @@ unsafe extern "system" fn dialog_proc(
             }
             WM_COMMAND => match (wparam.0 & 0xFFFF) as u16 {
                 ID_OK => {
-                    let output = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Vec<u16>;
-                    let mut buffer = [0u16; MAX_LENGTH + 2];
-                    let length = GetDlgItemTextW(hwnd, i32::from(ID_EDIT), &mut buffer) as usize;
+                    let output = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Entry;
                     if let Some(output) = output.as_mut() {
-                        output.extend_from_slice(&buffer[..length.min(buffer.len())]);
+                        let mut buffer = vec![0u16; output.limit + 2];
+                        let length =
+                            GetDlgItemTextW(hwnd, i32::from(ID_EDIT), &mut buffer) as usize;
+                        output
+                            .text
+                            .extend_from_slice(&buffer[..length.min(buffer.len())]);
+                        buffer.fill(0);
                     }
-                    buffer.fill(0);
                     let _ = EndDialog(hwnd, 1);
                     1
                 }
@@ -163,10 +170,13 @@ unsafe extern "system" fn dialog_proc(
     }
 }
 
-/// パスワード入力ダイアログを開く。キャンセルしたときは `None`。
-pub fn prompt_password(label: &str) -> io::Result<Option<String>> {
+/// `limit` 文字までのパスワード入力ダイアログを開く。キャンセルしたときは `None`。
+pub fn prompt_password(label: &str, limit: usize) -> io::Result<Option<String>> {
     let template = template("ruVNC", label);
-    let mut output: Vec<u16> = Vec::new();
+    let mut output = Entry {
+        limit,
+        text: Vec::new(),
+    };
     let instance = unsafe { GetModuleHandleW(None) }.map_err(io::Error::other)?;
     let result = unsafe {
         DialogBoxIndirectParamW(
@@ -174,7 +184,7 @@ pub fn prompt_password(label: &str) -> io::Result<Option<String>> {
             template.as_ptr().cast(),
             None,
             Some(dialog_proc),
-            LPARAM(&mut output as *mut Vec<u16> as isize),
+            LPARAM(&mut output as *mut Entry as isize),
         )
     };
     if result == -1 {
@@ -183,8 +193,8 @@ pub fn prompt_password(label: &str) -> io::Result<Option<String>> {
     if result == 0 {
         return Ok(None);
     }
-    let password = String::from_utf16(&output).map_err(io::Error::other);
-    output.fill(0);
+    let password = String::from_utf16(&output.text).map_err(io::Error::other);
+    output.text.fill(0);
     password.map(Some)
 }
 

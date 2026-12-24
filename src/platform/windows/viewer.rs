@@ -35,7 +35,8 @@ use windows::Win32::{
 use windows::core::{PCWSTR, w};
 
 use crate::audio::{Bluetooth, DELAY_CHOICES, DelayChoice, VideoDelay};
-use crate::rfb::{Input, InputSender, VirtualDesktops};
+use crate::remote::InputSender;
+use crate::rfb::{Input, VirtualDesktops};
 
 use super::input::{
     ALT, CONTROL, DELETE, ESCAPE, INJECTION_MARKER, TAB, WIN, is_ime_key, viewer_keysym,

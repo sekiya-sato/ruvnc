@@ -21,6 +21,7 @@ pub use clipboard::{
 };
 pub use file_dialog::{SizeWarning, Transfer, confirm_clipboard, format_bytes};
 pub use modeless::DialogTask;
+pub(crate) use input::virtual_key;
 pub use input::{
     allow_software_sas_for_services, keep_system_awake, send_sas_as_service,
     software_sas_allows_services,

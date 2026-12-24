@@ -410,6 +410,17 @@ fn translate_keysym(symbol: u32) -> Option<(Key, bool)> {
     }
 }
 
+/// keysym に当たる仮想キーコードと、Shift が要るか。キーのない文字は `None`。
+pub(crate) fn virtual_key(symbol: u32) -> Option<(u8, bool)> {
+    let (Key::Virtual(vk, _), shift) = translate_keysym(symbol)? else {
+        return None;
+    };
+    // Caps Lock は接続先にも送っているので、英字の Shift は手元の状態に合わせて反転する。
+    let letter = u8::try_from(symbol).is_ok_and(|byte| byte.is_ascii_alphabetic());
+    let caps = letter && unsafe { GetKeyState(i32::from(VK_CAPITAL.0)) } & 1 != 0;
+    Some((u8::try_from(vk.0).ok()?, shift != caps))
+}
+
 fn unicode_unit(symbol: u32) -> Option<u16> {
     match symbol {
         0x20..=0x7e | 0xa0..=0xff | 0x0100_0020..=0x0100_d7ff | 0x0100_e000..=0x0100_ffff => {

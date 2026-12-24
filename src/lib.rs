@@ -1,25 +1,34 @@
 pub mod audio;
+pub mod brynhildr;
 pub mod log;
+pub mod remote;
 pub mod rfb;
 pub mod session;
 
-/// クライアントの VNC パスワード。`RUVNC_PASSWORD` がなければ入力を求める。
-pub fn read_password(target: &str) -> std::io::Result<rfb::Password> {
-    let value = match std::env::var("RUVNC_PASSWORD") {
-        Ok(value) => value,
-        Err(std::env::VarError::NotPresent) => {
-            prompt_password(&format!("{target} の VNC パスワードを入力してください。"))?
-        }
-        Err(error) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, error)),
-    };
-    rfb::Password::new(value.as_bytes())
+/// VNC 認証で使えるパスワードの長さ。
+pub const MAX_VNC_PASSWORD: usize = 8;
+
+/// クライアントのパスワード。`RUVNC_PASSWORD` がなければ、`limit` 文字までの入力を求める。
+pub fn read_password(target: &str, kind: &str, limit: usize) -> std::io::Result<String> {
+    match std::env::var("RUVNC_PASSWORD") {
+        Ok(value) => Ok(value),
+        Err(std::env::VarError::NotPresent) => prompt(
+            &format!("{target} の {kind} パスワードを入力してください。"),
+            limit,
+        ),
+        Err(error) => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, error)),
+    }
 }
 
 /// VNC パスワードの入力を求める。Windows ではダイアログ、それ以外ではコンソールを使う。
 pub fn prompt_password(label: &str) -> std::io::Result<String> {
+    prompt(label, MAX_VNC_PASSWORD)
+}
+
+fn prompt(label: &str, limit: usize) -> std::io::Result<String> {
     #[cfg(windows)]
     {
-        platform::windows::prompt_password(label)?.ok_or_else(|| {
+        platform::windows::prompt_password(label, limit)?.ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
                 "パスワードの入力がキャンセルされました",
@@ -28,8 +37,8 @@ pub fn prompt_password(label: &str) -> std::io::Result<String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = label;
-        rpassword::prompt_password("VNC password: ")
+        let _ = (label, limit);
+        rpassword::prompt_password("Password: ")
     }
 }
 pub mod platform;

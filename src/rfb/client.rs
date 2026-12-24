@@ -760,6 +760,12 @@ fn read_cursor(input: &mut impl Read, rect: Rect) -> io::Result<CursorShape> {
 pub struct Traffic(Arc<[AtomicU64; 2]>);
 
 impl Traffic {
+    /// RFB 以外の通信方式が、送受信した量を加える。
+    pub(crate) fn add(&self, sent: u64, received: u64) {
+        self.0[0].fetch_add(sent, Ordering::Relaxed);
+        self.0[1].fetch_add(received, Ordering::Relaxed);
+    }
+
     pub fn bytes(&self) -> (u64, u64) {
         (
             self.0[0].load(Ordering::Relaxed),

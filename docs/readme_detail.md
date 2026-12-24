@@ -79,7 +79,7 @@ EXE と同じフォルダーに UTF-8 の `ruvnc.json` を置くと、`client` �
 }
 ```
 
-`target` は `host`、`host:display`、`host::port` の形式で、既定は `127.0.0.1` です。`encoding` は `auto`、`raw`、`zrle`、`tight`、`quality` は 0～9 の整数で既定は 6、`lossless` は真偽値です。同時指定時は `lossless: true` が優先されます。`tight` は 256 色以下の領域をパレットで、写真のような領域を JPEG で送ります。`quality` を指定しない場合は、UltraVNC の自動モードと同様に受信速度から回線を推定し、20 Mbit/s 未満では JPEG 画質を下げます (8 Mbit/s 以上は 5、3 Mbit/s 以上は 3、それ未満は 1)。推定が 50 Mbit/s 未満の回線では、更新 1 回の平均サイズと回線の推定から、回線の約 75% に収まる更新回数 (60～1 回/s の段階) を選び、一定の間隔で更新を要求します。動画などで画面が変わり続けても途中の画面は送らずに間引き、間隔をそろえて滑らかに見せます。残りの約 25% は音声と操作用に空けます。更新が大きくなると回数はすぐ下げ、余裕のある状態が 1 秒続いたら上げます。`quality` を指定したうえで回線に合わせて下げたい場合は `adaptive_quality: true` とします (`quality` が上限)。`adaptive_quality: false` で自動調整を止めます。`min_quality` は自動調整で下げる下限 (0～9、既定 1) です。推定値、更新の上限、現在の画質はメニューの状態表示で確認できます。状態表示の「受信」はサーバーから届いた更新の数、「表示」は実際に描いた回数です。状態表示やファイル転送などのダイアログ、ツールバーのメニューを開いている間も画面の表示は止まりません。ウィンドウの移動などで表示が止まっていた時間は計測から除きます。`audio`、`view_only`、`stats` は真偽値で既定は `false` です。`stats` を有効にすると、2 秒ごとに更新数・描画数・受信速度・回線の推定・更新の上限 (`pace`)・JPEG 画質をログに書きます。`log_file` はログの追記先のパスです。ダブルクリックやショートカットで起動したクライアントはコンソールを持たず、ログが残らないため、音声の途切れ (`Audio: buffer ran dry`) や画質・更新回数の変化 (`Screen: link about …`) を調べるときに指定します。`clipboard` は真偽値で既定は `true` (クリップボード共有を有効にして接続) です。`mcp` は真偽値で既定は `false` です。`true` にすると、[AI からの操作](#ai-から操作する-ruvnc-mcp)を許可した状態で接続します。`audio_port` は番号で、音声有効時の既定は画面と同じポートです。`video_delay` は音声に合わせて映像の表示を遅らせる量で、`"off"`、`"auto"`、`"auto-bt-small"`、`"auto-bt-medium"`、`"auto-bt-large"`、または 0～1000 の数値 (ms) を指定します。省略時はオフで、音声を有効にしたときだけ働きます (後述の「映像遅延」)。`video_delay_media_only` は真偽値で既定は `false` です。`true` にすると、接続先で動画や音楽を再生している間だけ映像を遅らせます。`update_signature` は EXE の更新署名ファイルのパスです。`transfer_warn_mb` は、ファイル転送を始める前に大きさを確かめる目安 (MiB、既定 1024) です。`wake_mac`、`wake_broadcast`、`wake_command`、`wake_wait` は [Wake-on-LAN](#wake-on-lan-で起こしてから接続する-wake_macwake_command) の設定です。
+`target` は `host`、`host:display`、`host::port` の形式で、既定は `127.0.0.1` です。`protocol` は接続先との通信方式で、`"ruvnc"` (既定。ruVNC と UltraVNC などの VNC サーバー) か `"brynhildr"` ([Brynhildr 2 に接続する](#brynhildr-2-に接続する-protocol)) です。`encoding` は `auto`、`raw`、`zrle`、`tight`、`quality` は 0～9 の整数で既定は 6、`lossless` は真偽値です。同時指定時は `lossless: true` が優先されます。`tight` は 256 色以下の領域をパレットで、写真のような領域を JPEG で送ります。`quality` を指定しない場合は、UltraVNC の自動モードと同様に受信速度から回線を推定し、20 Mbit/s 未満では JPEG 画質を下げます (8 Mbit/s 以上は 5、3 Mbit/s 以上は 3、それ未満は 1)。推定が 50 Mbit/s 未満の回線では、更新 1 回の平均サイズと回線の推定から、回線の約 75% に収まる更新回数 (60～1 回/s の段階) を選び、一定の間隔で更新を要求します。動画などで画面が変わり続けても途中の画面は送らずに間引き、間隔をそろえて滑らかに見せます。残りの約 25% は音声と操作用に空けます。更新が大きくなると回数はすぐ下げ、余裕のある状態が 1 秒続いたら上げます。`quality` を指定したうえで回線に合わせて下げたい場合は `adaptive_quality: true` とします (`quality` が上限)。`adaptive_quality: false` で自動調整を止めます。`min_quality` は自動調整で下げる下限 (0～9、既定 1) です。推定値、更新の上限、現在の画質はメニューの状態表示で確認できます。状態表示の「受信」はサーバーから届いた更新の数、「表示」は実際に描いた回数です。状態表示やファイル転送などのダイアログ、ツールバーのメニューを開いている間も画面の表示は止まりません。ウィンドウの移動などで表示が止まっていた時間は計測から除きます。`audio`、`view_only`、`stats` は真偽値で既定は `false` です。`stats` を有効にすると、2 秒ごとに更新数・描画数・受信速度・回線の推定・更新の上限 (`pace`)・JPEG 画質をログに書きます。`log_file` はログの追記先のパスです。ダブルクリックやショートカットで起動したクライアントはコンソールを持たず、ログが残らないため、音声の途切れ (`Audio: buffer ran dry`) や画質・更新回数の変化 (`Screen: link about …`) を調べるときに指定します。`clipboard` は真偽値で既定は `true` (クリップボード共有を有効にして接続) です。`mcp` は真偽値で既定は `false` です。`true` にすると、[AI からの操作](#ai-から操作する-ruvnc-mcp)を許可した状態で接続します。`audio_port` は番号で、音声有効時の既定は画面と同じポートです。`video_delay` は音声に合わせて映像の表示を遅らせる量で、`"off"`、`"auto"`、`"auto-bt-small"`、`"auto-bt-medium"`、`"auto-bt-large"`、または 0～1000 の数値 (ms) を指定します。省略時はオフで、音声を有効にしたときだけ働きます (後述の「映像遅延」)。`video_delay_media_only` は真偽値で既定は `false` です。`true` にすると、接続先で動画や音楽を再生している間だけ映像を遅らせます。`update_signature` は EXE の更新署名ファイルのパスです。`transfer_warn_mb` は、ファイル転送を始める前に大きさを確かめる目安 (MiB、既定 1024) です。`wake_mac`、`wake_broadcast`、`wake_command`、`wake_wait` は [Wake-on-LAN](#wake-on-lan-で起こしてから接続する-wake_macwake_command) の設定です。
 
 ### 接続先を複数登録する例
 
@@ -208,7 +208,42 @@ Windows 版のサーバーとクライアントがともに 0.7.6 以降の場�
 
 サーバーとクライアントがともに 0.7.9 以降の場合は、サーバーで再生中の曲名・アーティスト名・ジャケット画像を、クライアントの Windows のメディア表示（音量表示やロック画面など）に表示します。ブラウザーで再生している YouTube などでは、動画のタイトル・チャンネル名・サムネイルが表示されます。曲が変わったときだけ送信し、256 KiB を超える画像は送信しません。曲の情報を公開していない再生アプリでは「ruVNC」と表示します。
 
-`client` で主に使うオプションは `--view-only`、`--audio`、`--video-delay off|auto|auto-bt-small|auto-bt-medium|auto-bt-large|MS`、`--video-delay-media-only`、`--encoding auto|raw|zrle|tight`、`--lossless`、`--adaptive-quality`、`--no-adaptive-quality`、`--min-quality N`、`--stats`、`--log-file FILE`、`--no-clipboard`、`--mcp`、`--name 接続名`、`--wake MAC` です。ポート指定は `host::port`、VNC のディスプレイ番号指定は `host:display` です。
+`client` で主に使うオプションは `--protocol ruvnc|brynhildr`、`--view-only`、`--audio`、`--video-delay off|auto|auto-bt-small|auto-bt-medium|auto-bt-large|MS`、`--video-delay-media-only`、`--encoding auto|raw|zrle|tight`、`--lossless`、`--adaptive-quality`、`--no-adaptive-quality`、`--min-quality N`、`--stats`、`--log-file FILE`、`--no-clipboard`、`--mcp`、`--name 接続名`、`--wake MAC` です。ポート指定は `host::port`、VNC のディスプレイ番号指定は `host:display` です。
+
+### Brynhildr 2 に接続する (`protocol`)
+
+Windows のクライアントから、Brynhildr 2 のサーバーの画面を表示し、マウスとキーボードで操作できます。Brynhildr のパブリックモードを使います。
+
+サーバー側では、`brynhildr.ini` の `[ServerMode]` で `publicmode=1` にし、パスワードを 16 バイト以内の ASCII 文字にします。クライアント側では、接続先に `"protocol": "brynhildr"` を書きます。書かない接続先は、これまでどおり `"ruvnc"` として扱います。
+
+```json
+{
+  "client": {
+    "connections": [
+      {
+        "name": "ruVNC / UltraVNC",
+        "target": "192.0.2.10::5900"
+      },
+      {
+        "name": "Brynhildr",
+        "protocol": "brynhildr",
+        "target": "192.0.2.20:55500",
+        "quality": 7
+      }
+    ]
+  }
+}
+```
+
+起動引数では `ruvnc.exe client 192.0.2.20 --protocol brynhildr` のように指定します。設定にある接続先の `protocol` を起動引数で変えたときは、設定のパスワードを使わずに入力を求めます。
+
+- **ポート**: 省略時は 55500 です。`host:port` と `host::port` のどちらでも書けます。
+- **画質**: `quality` (0～9) を Brynhildr の 5 段階 (1、3、5、7、9) に切り上げます。省略時は 7、`lossless` を指定すると 9 です (可逆にはなりません)。回線に合わせた自動調整はしません。
+- **通信量**: 変更部分だけでなく画面全体の JPEG が届くため、VNC より多くなります。低速回線には向きません。
+- **使えない機能**: 音声、クリップボード共有、ファイル転送、サーバーの遠隔更新、`encoding` の指定、TLS。`client.tls` に書いた共通の設定は、この接続先には当てはめません。
+- **AI からの操作 (MCP)**: 画面の取得と入力に対応します。クリップボードは使えず、キーボードにない文字 (日本語など) は入力できません。
+
+**通信は暗号化されません。** パスワードも簡単に復元できる形で流れるため、信頼できる LAN か VPN の中だけで使ってください。Brynhildr のライセンスは、Brynhildr の提供元の規約に従ってください。
 
 ### メニュー
 

@@ -6,6 +6,8 @@ pub use shared::{MAX_CONNECTIONS, SharedDesktop};
 pub use client::{
     Client, ClientOptions, ClipboardLink, CursorShape, Encoding, MAX_CURSOR_SIDE, Traffic,
 };
+#[cfg(windows)]
+pub use client::VideoAccessUnit;
 pub use ruvnc_rfb_core::clipboard::{ClipboardAccess, LocalClipboard, MAX_CLIPBOARD};
 pub use ruvnc_rfb_core::desktops::{MAX_DESKTOPS, VirtualDesktops};
 pub use ruvnc_rfb_core::Password;

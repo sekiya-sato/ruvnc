@@ -2,7 +2,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
-use ruvnc::rfb::Client;
+use ruvnc::remote::Client;
 
 use super::agent::{Agent, Inbox};
 use super::file_mode::{self, Step};
@@ -244,6 +244,7 @@ pub(super) fn window(
         }
     });
     let remote = client.input_sender();
+    let rfb = matches!(client, Client::Rfb(_));
     let inbox = Arc::new(Inbox::new(Arc::new(mcp.into())));
     let sharing = ClipboardSharing::start(&mut client, clipboard, view_only, inbox.clone());
     let agent = Agent::start(
@@ -546,9 +547,10 @@ pub(super) fn window(
                     ),
                 ),
                 Some(Command::Status) => {
+                    let unmeasured = if rfb { "測定中" } else { "対象外" };
                     let link = current
                         .link_kbps
-                        .map_or_else(|| "測定中".to_owned(), |kbps| format!("{kbps:.0} kbit/s"));
+                        .map_or_else(|| unmeasured.to_owned(), |kbps| format!("{kbps:.0} kbit/s"));
                     let quality = current
                         .quality
                         .map_or_else(|| "可逆".to_owned(), |quality| quality.to_string());
@@ -562,8 +564,9 @@ pub(super) fn window(
                             delay.as_millis()
                         )
                     });
+                    let protocol = if rfb { "RFB" } else { "Brynhildr" };
                     let status = format!(
-                        "サーバー  {host}\nポート  {port}\n接続状態  接続中\n解像度  {} × {}\nエンコード  {}\nJPEG 画質  {quality}\n受信速度  {speed:.1} kbit/s\n回線の推定  {link}\n更新の上限  {paced}\n受信  {updates:.1} 更新/s\n表示  {fps:.1} FPS{audio}\n\nRFB 送信  {sent} B\nRFB 受信  {received} B\n\n{versions}",
+                        "サーバー  {host}\nポート  {port}\n接続状態  接続中\n解像度  {} × {}\nエンコード  {}\nJPEG 画質  {quality}\n受信速度  {speed:.1} kbit/s\n回線の推定  {link}\n更新の上限  {paced}\n受信  {updates:.1} 更新/s\n表示  {fps:.1} FPS{audio}\n\n{protocol} 送信  {sent} B\n{protocol} 受信  {received} B\n\n{versions}",
                         current.width, current.height, current.encoding
                     );
                     controls.show_info("ruVNC Status", &status);
@@ -878,6 +881,8 @@ pub(super) fn window(
     })();
     controls.release(&remote);
     drop(agent);
+    // 離したキーとボタンが届いてから切る。
+    remote.wait_sent(std::time::Duration::from_secs(1));
     drop(frames);
     drop(sharing);
     if let Some(transfer) = transferring {
@@ -979,6 +984,7 @@ impl ClipboardSharing {
         use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering, mpsc};
         use std::time::Duration;
 
+        let link = client.clipboard_link()?;
         let hub = ruvnc::platform::windows::clipboard_hub()?;
         let enabled = Arc::new(AtomicBool::new(enabled));
         let (wake, woken) = mpsc::sync_channel(1);
@@ -992,7 +998,6 @@ impl ClipboardSharing {
                 local.set_text(id, text);
             }
         });
-        let link = client.clipboard_link();
         let (sending, local) = (enabled.clone(), hub.clone());
         // 監視スレッドを止めないよう、送信は別のスレッドで行う。接続した時点のテキストは送らず
         // (サーバーのクリップボードを上書きしない)、次のコピーから送る。

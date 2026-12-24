@@ -16,8 +16,10 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::config::{DEFAULT_TARGET, ClientConfig, ClientSection, Config};
-use ruvnc::rfb::{Client, ClientOptions};
+use crate::config::{DEFAULT_TARGET, ClientConfig, ClientSection, Config, Protocol};
+use ruvnc::brynhildr;
+use ruvnc::remote::Client;
+use ruvnc::rfb::{self, ClientOptions};
 
 pub fn run(
     args: impl Iterator<Item = String>,
@@ -35,12 +37,12 @@ pub fn run(
     };
     if matches!(target_override.as_deref(), Some("-h" | "--help")) {
         println!(
-            "ruvnc client [NAME | host[:display] | host::port] [--encoding auto|raw|zrle|tight|gpu] [--quality 0-9 | --lossless] [--adaptive-quality|--no-adaptive-quality] [--min-quality 0-9] [--stats|--no-stats] [--log-file FILE] [--password PASSWORD] [--view-only|--no-view-only] [--clipboard|--no-clipboard] [--name NAME] [--mcp|--no-mcp] [--snapshot FILE.ppm]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--audio [--audio-port PORT] [--video-delay off|auto|auto-bt-small|auto-bt-medium|auto-bt-large|MS] | --no-audio] [--update-signature FILE | --update-server]\nWake-on-LAN: --wake MAC | --no-wake\nNAME is the name of an entry in client.connections. --mcp lets AI tools control this viewer through \"ruvnc mcp\"."
+            "ruvnc client [NAME | host[:display] | host::port] [--protocol ruvnc|brynhildr] [--encoding auto|raw|zrle|tight|gpu] [--quality 0-9 | --lossless] [--adaptive-quality|--no-adaptive-quality] [--min-quality 0-9] [--stats|--no-stats] [--log-file FILE] [--password PASSWORD] [--view-only|--no-view-only] [--clipboard|--no-clipboard] [--name NAME] [--mcp|--no-mcp] [--snapshot FILE.ppm]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--audio [--audio-port PORT] [--video-delay off|auto|auto-bt-small|auto-bt-medium|auto-bt-large|MS] | --no-audio] [--update-signature FILE | --update-server]\nWake-on-LAN: --wake MAC | --no-wake\nNAME is the name of an entry in client.connections. --mcp lets AI tools control this viewer through \"ruvnc mcp\".\n--protocol brynhildr connects to Brynhildr 2 in public mode (port 55500 by default; host:port also works; not encrypted)."
         );
         return Ok(());
     }
     // 設定にない接続先か。引数で接続先を書かなければ、設定の接続先を使う。
-    let unlisted = !config.as_ref().is_some_and(|section| {
+    let mut unlisted = !config.as_ref().is_some_and(|section| {
         target_override
             .as_deref()
             .is_none_or(|target| configured(section, target))
@@ -56,6 +58,7 @@ pub fn run(
     let target = config
         .target
         .unwrap_or_else(|| DEFAULT_TARGET.to_owned());
+    let mut protocol = config.protocol;
     let mut snapshot = None;
     let mut view_only = config.view_only;
     let mut clipboard = config.clipboard.unwrap_or(true);
@@ -79,7 +82,8 @@ pub fn run(
     let mut stats = config.stats;
     let mut mcp = config.mcp;
     let mut log_file = config.log_file;
-    let mut password = config.password;
+    let mut saved_password = config.password;
+    let mut password = None;
     let mut tls = ruvnc::session::TlsFiles::from(config.tls);
     let mut audio = config.audio;
     let mut audio_port = config.audio_port;
@@ -101,6 +105,15 @@ pub fn run(
         .saturating_mul(1 << 20);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--protocol" => {
+                let chosen = args.next().ok_or("missing protocol")?.parse()?;
+                if chosen != protocol {
+                    // 設定とは別の接続先として扱い、設定のパスワードも送らない。
+                    protocol = chosen;
+                    unlisted = true;
+                    saved_password = None;
+                }
+            }
             "--encoding" => options.encoding = args.next().ok_or("missing encoding")?.parse()?,
             "--quality" => {
                 options.quality = Some(args.next().ok_or("missing JPEG quality")?.parse()?);
@@ -160,7 +173,7 @@ pub fn run(
         );
     }
     Config::log_ignored(ignored);
-    let (host, port) = target_address(&target)?;
+    let (host, port) = target_address(&target, protocol)?;
     if mcp && unlisted && snapshot.is_none() && !update_now {
         approve(&target)?;
     }
@@ -183,16 +196,42 @@ pub fn run(
     if audio {
         return Err("audio playback requires Windows; use --no-audio".into());
     }
-    let password = match password {
-        Some(value) => ruvnc::rfb::Password::new(value.as_bytes())?,
-        None => ruvnc::read_password(&target)?,
+    if protocol == Protocol::Brynhildr {
+        if cfg!(not(windows)) {
+            return Err("the brynhildr protocol requires Windows".into());
+        }
+        if tls.configured() || audio || signature.is_some() || update_now {
+            return Err("the brynhildr protocol does not support TLS, audio or server updates".into());
+        }
+        if !matches!(options.encoding, rfb::Encoding::Auto) {
+            return Err("the brynhildr protocol does not support --encoding".into());
+        }
+    }
+    let (kind, limit) = match protocol {
+        Protocol::Ruvnc => ("VNC", ruvnc::MAX_VNC_PASSWORD),
+        Protocol::Brynhildr => ("Brynhildr", brynhildr::MAX_PASSWORD),
     };
-    let (mut client, audio_peer, mut update_peer, transfer, tls_version) = if tls.configured() {
+    let password = match password.or(saved_password) {
+        Some(value) => value,
+        None => ruvnc::read_password(&target, kind, limit)?,
+    };
+    let (mut client, audio_peer, mut update_peer, transfer, server_version) = if protocol
+        == Protocol::Brynhildr
+    {
+        let password = brynhildr::Password::new(password.as_bytes())?;
+        let stream = wake.connect(|| connect_legacy(host, port))?;
+        // 可逆の方式はないので、最高画質で代える。
+        let quality = options.quality.unwrap_or(9);
+        let client = brynhildr::Client::new(stream, &password, quality, view_only)?;
+        let version = Some("Brynhildr".to_owned());
+        (Client::from(client), None, None, None, version)
+    } else if tls.configured() {
+        let password = rfb::Password::new(password.as_bytes())?;
         let connection = wake.connect(|| {
             ruvnc::session::connect_screen(host, port, audio_port, &tls, options, &password)
         })?;
         (
-            connection.client,
+            Client::from(connection.client),
             connection.audio,
             connection.update,
             connection.transfer,
@@ -202,24 +241,22 @@ pub fn run(
         if audio || signature.is_some() || update_now {
             return Err("audio and server updates require mutual TLS".into());
         }
+        let password = rfb::Password::new(password.as_bytes())?;
+        let stream = wake.connect(|| connect_legacy(host, port))?;
+        let client = rfb::Client::with_options(stream, &password, options)?;
+        let version = legacy_version(&client.name).map(str::to_owned);
         (
-            Client::with_options(
-                wake.connect(|| connect_legacy(host, port))?,
-                &password,
-                options,
-            )?,
+            Client::from(client),
             None,
             None,
             None,
-            None,
+            version,
         )
     };
     if let Some(peer) = &mut update_peer {
         peer.set_signature(signature);
     }
-    let server_version = tls_version
-        .or_else(|| legacy_version(&client.name).map(str::to_owned))
-        .unwrap_or_else(|| "取得不可".into());
+    let server_version = server_version.unwrap_or_else(|| "取得不可".into());
     let versions = format!(
         "ruVNC  Server {server_version}  Client {}",
         env!("CARGO_PKG_VERSION")
@@ -227,8 +264,8 @@ pub fn run(
     let connection = profile_name.as_deref().unwrap_or(&target);
     let title = window_title(&server_version, connection);
     client.update(false)?;
-    let (width, height) = (client.width, client.height);
-    ruvnc::log_info!("Connected: {width}x{height} RFB framebuffer | {versions}");
+    let (width, height) = (client.width(), client.height());
+    ruvnc::log_info!("Connected: {width}x{height} {kind} framebuffer | {versions}");
     if stats {
         ruvnc::log_info!(
             "Initial Raw/CopyRect/ZRLE/Tight/Cursor/Size counts: {:?}",
@@ -252,10 +289,13 @@ pub fn run(
 
     #[cfg(windows)]
     {
-        let _reconnect = if remember_target {
-            windows::ReconnectTarget::save(&target)
-        } else {
-            None
+        let _reconnect = match protocol {
+            Protocol::Ruvnc if remember_target => windows::ReconnectTarget::save(&target),
+            // 同じホストの VNC の設定と取り違えないよう、ポートまで書く。
+            Protocol::Brynhildr if remember_target && !unlisted => {
+                windows::ReconnectTarget::save(&format!("{host}::{port}"))
+            }
+            _ => None,
         };
         let server_version = match client.server_build_time() {
             Some(time) => format!("{server_version} {time}"),
@@ -354,16 +394,26 @@ fn select_configuration(
             .target
             .as_deref()
             .ok_or("each client.connections entry requires a target")?;
-        addresses.push(target_address(address)?);
+        addresses.push(target_address(address, entry.protocol)?);
     }
     if let Some(target) = target {
         if let Some(index) = choices.iter().position(|entry| named(entry, target)) {
             return Ok(Some(choices.remove(index)));
         }
-        let (host, port) = target_address(target)?;
-        let position = addresses
-            .iter()
-            .position(|(name, number)| host.eq_ignore_ascii_case(name) && port == *number);
+        // ポートの既定値が違うので、既定の通信方式の接続先を先に探す。
+        let position = [Protocol::Ruvnc, Protocol::Brynhildr]
+            .into_iter()
+            .find_map(|protocol| {
+                let (host, port) = target_address(target, protocol).ok()?;
+                choices
+                    .iter()
+                    .zip(&addresses)
+                    .position(|(entry, (name, number))| {
+                        entry.protocol == protocol
+                            && host.eq_ignore_ascii_case(name)
+                            && port == *number
+                    })
+            });
         return Ok(Some(given(position.map_or_else(
             ClientConfig::default,
             |index| choices.remove(index),
@@ -378,7 +428,9 @@ fn select_configuration(
             .iter()
             .map(|config| {
                 let address = config.target.as_deref().unwrap_or_default();
-                let protocol = if config.tls.ca.is_some()
+                let protocol = if config.protocol == Protocol::Brynhildr {
+                    "Brynhildr"
+                } else if config.tls.ca.is_some()
                     || config.tls.cert.is_some()
                     || config.tls.key.is_some()
                 {
@@ -401,11 +453,11 @@ fn select_configuration(
 
 /// 設定に、この接続名か接続先があるか。
 pub(crate) fn configured(section: &ClientSection, target: &str) -> bool {
-    let address = target_address(target).ok();
     section.connections().iter().any(|entry| {
         named(entry, target)
-            || address.is_some_and(|(host, port)| {
-                target_address(entry.target.as_deref().unwrap_or(DEFAULT_TARGET))
+            || target_address(target, entry.protocol).is_ok_and(|(host, port)| {
+                let own = entry.target.as_deref().unwrap_or(DEFAULT_TARGET);
+                target_address(own, entry.protocol)
                     .is_ok_and(|(own, number)| host.eq_ignore_ascii_case(own) && port == number)
             })
     })
@@ -416,7 +468,7 @@ pub(crate) fn check_target(target: &str) -> Result<(), Box<dyn std::error::Error
     if target.starts_with('-') || target.contains(|c: char| c.is_control() || c.is_whitespace()) {
         return Err("invalid connection target".into());
     }
-    target_address(target).map(drop)
+    target_address(target, Protocol::default()).map(drop)
 }
 
 /// 設定にない接続先を AI 操作つきで開く前に、必ず利用者の承認を得る。省略する方法は設けない。
@@ -485,7 +537,12 @@ fn connect_legacy(host: &str, port: u16) -> io::Result<TcpStream> {
     Err(last_error)
 }
 
-fn target_address(target: &str) -> Result<(&str, u16), Box<dyn std::error::Error>> {
+/// 接続先のホストとポート。`host:N` は、VNC ではディスプレイ番号、Brynhildr ではポート番号。
+fn target_address(
+    target: &str,
+    protocol: Protocol,
+) -> Result<(&str, u16), Box<dyn std::error::Error>> {
+    let brynhildr = protocol == Protocol::Brynhildr;
     // Bracket IPv6 literals when using VNC's optional display or port suffix.
     let (host, suffix) = if let Some(target) = target.strip_prefix('[') {
         target
@@ -502,11 +559,19 @@ fn target_address(target: &str) -> Result<(&str, u16), Box<dyn std::error::Error
     let port = if let Some(value) = suffix.strip_prefix("::") {
         value.parse::<u16>()?
     } else if let Some(value) = suffix.strip_prefix(':') {
-        5900_u16
-            .checked_add(value.parse()?)
-            .ok_or("display number is too large")?
+        if brynhildr {
+            value.parse()?
+        } else {
+            5900_u16
+                .checked_add(value.parse()?)
+                .ok_or("display number is too large")?
+        }
     } else if suffix.is_empty() {
-        5900
+        if brynhildr {
+            brynhildr::DEFAULT_PORT
+        } else {
+            5900
+        }
     } else {
         return Err("invalid connection target".into());
     };
@@ -537,6 +602,20 @@ mod tests {
     }
 
     #[test]
+    fn ports_follow_the_protocol() {
+        for (target, protocol, port) in [
+            ("a", Protocol::Ruvnc, 5900),
+            ("a:1", Protocol::Ruvnc, 5901),
+            ("a::5901", Protocol::Ruvnc, 5901),
+            ("a", Protocol::Brynhildr, 55500),
+            ("a:55501", Protocol::Brynhildr, 55501),
+            ("a::55501", Protocol::Brynhildr, 55501),
+        ] {
+            assert_eq!(target_address(target, protocol).unwrap(), ("a", port));
+        }
+    }
+
+    #[test]
     fn a_connection_can_be_chosen_by_name_or_address() {
         let list = r#"{ "connections": [
             { "name": "作業 PC", "target": "192.0.2.10::5901", "quality": 3 },
@@ -560,6 +639,22 @@ mod tests {
             assert!(!configured(&section, other), "{other}");
         }
         assert!(check_target("--mcp").is_err() && check_target("a b").is_err());
+
+        // 同じホストでは既定の通信方式を優先し、ポートが合えば Brynhildr の設定を使う。
+        let mixed = r#"{ "connections": [
+            { "name": "bryn", "protocol": "brynhildr", "target": "192.0.2.10" },
+            { "name": "vnc", "target": "192.0.2.10" },
+            { "name": "only", "protocol": "brynhildr", "target": "192.0.2.20:55501" }
+        ] }"#;
+        for (target, name) in [
+            ("192.0.2.10", "vnc"),
+            ("192.0.2.10::55500", "bryn"),
+            ("192.0.2.20::55501", "only"),
+        ] {
+            assert_eq!(select(mixed, target).name.as_deref(), Some(name));
+        }
+        assert_eq!(select(mixed, "bryn").protocol, Protocol::Brynhildr);
+        assert_eq!(select(mixed, "192.0.2.30").protocol, Protocol::Ruvnc);
 
         let single = r#"{ "name": "one", "target": "192.0.2.10" }"#;
         assert_eq!(select(single, "one").target.as_deref(), Some("192.0.2.10"));

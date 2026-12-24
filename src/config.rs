@@ -61,10 +61,35 @@ pub struct ClientConnections {
     pub(crate) unknown: Unknown,
 }
 
+/// 接続先との通信方式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    /// ruVNC と UltraVNC などの VNC サーバー。
+    #[default]
+    Ruvnc,
+    /// Brynhildr 2 のパブリックモード。
+    Brynhildr,
+}
+
+impl std::str::FromStr for Protocol {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, String> {
+        match value {
+            "ruvnc" => Ok(Self::Ruvnc),
+            "brynhildr" => Ok(Self::Brynhildr),
+            _ => Err("unsupported protocol; use ruvnc or brynhildr".into()),
+        }
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct ClientConfig {
     pub name: Option<String>,
+    /// 通信方式。省略時は `"ruvnc"`。
+    pub protocol: Protocol,
     pub target: Option<String>,
     pub password: Option<String>,
     pub encoding: Option<String>,
@@ -190,7 +215,10 @@ impl Config {
             Some(ClientSection::Multiple(clients)) => {
                 clients.tls.resolve_paths(directory);
                 for client in &mut clients.connections {
-                    client.tls.inherit(&clients.tls);
+                    // Brynhildr は TLS を使わないので、共通の設定は当てはめない。
+                    if client.protocol == Protocol::Ruvnc {
+                        client.tls.inherit(&clients.tls);
+                    }
                 }
                 clients.connections.as_mut_slice()
             }
@@ -373,6 +401,23 @@ mod tests {
         assert!(matches!(single.client, Some(ClientSection::Single(_))));
         // A known setting with the wrong type still stops loading.
         assert!(Config::parse(br#"{ "client": { "target": "a", "quality": "high" } }"#).is_err());
+    }
+
+    #[test]
+    fn protocol_defaults_to_ruvnc() {
+        let protocol = |json: &str| {
+            Config::parse(json.as_bytes())
+                .map(|config| config.client.unwrap().connections()[0].protocol)
+        };
+        assert_eq!(
+            protocol(r#"{ "client": { "target": "a" } }"#).unwrap(),
+            Protocol::Ruvnc
+        );
+        assert_eq!(
+            protocol(r#"{ "client": { "target": "a", "protocol": "brynhildr" } }"#).unwrap(),
+            Protocol::Brynhildr
+        );
+        assert!(protocol(r#"{ "client": { "target": "a", "protocol": "rdp" } }"#).is_err());
     }
 
     #[test]

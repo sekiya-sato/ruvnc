@@ -3,7 +3,8 @@ use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Instant;
 
 use minifb::{Key, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
-use ruvnc::rfb::{Client, Input, InputSender};
+use ruvnc::remote::{Client, InputSender};
+use ruvnc::rfb::Input;
 
 use super::agent::{Agent, Inbox};
 use super::frames::{Frame, FrameStream};

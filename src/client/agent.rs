@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ruvnc::rfb::{Client, ClipboardLink, Input, InputSender};
+use ruvnc::remote::{Client, InputSender};
+use ruvnc::rfb::{ClipboardLink, Input};
 use subtle::ConstantTimeEq;
 
 use super::frames::Frame;
@@ -20,6 +21,8 @@ use crate::mcp::link::{self, Event, MAX_WAIT_MS, Registration, Reply, Request, S
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// 待ち時間の途中でも、オフにされたらこの間隔で止まる。
 const WAIT_STEP: Duration = Duration::from_millis(20);
+/// 渡した入力が接続先へ届くのを待つ上限。
+const SEND_WAIT: Duration = Duration::from_secs(20);
 /// 最後の入力からこの時間は「操作中」とする。
 #[cfg(windows)]
 const ACTIVE_TIME: Duration = Duration::from_secs(3);
@@ -67,7 +70,8 @@ pub(super) struct Shared {
     closing: AtomicBool,
     view_only: bool,
     input: InputSender,
-    clipboard: ClipboardLink,
+    /// 共有できない通信方式では `None`。
+    clipboard: Option<ClipboardLink>,
     /// クリップボード共有のオン/オフ。
     sharing: Option<Arc<AtomicBool>>,
     inbox: Arc<Inbox>,
@@ -125,7 +129,10 @@ impl Shared {
         Ok(())
     }
 
-    fn sharing(&self) -> io::Result<()> {
+    fn sharing(&self) -> io::Result<&ClipboardLink> {
+        let link = self.clipboard.as_ref().ok_or_else(|| {
+            io::Error::other("this connection does not support clipboard sharing; type ASCII text instead")
+        })?;
         if self
             .sharing
             .as_ref()
@@ -135,7 +142,7 @@ impl Shared {
                 "clipboard sharing is off in the ruVNC viewer; ask the user to turn it on",
             ));
         }
-        Ok(())
+        Ok(link)
     }
 
     fn send_events(&self, size: (u16, u16), events: &[Event]) -> io::Result<()> {
@@ -167,6 +174,7 @@ impl Shared {
             *lock(&self.last_input) = Some(Instant::now());
             let input = match *event {
                 Event::Wait(ms) => {
+                    self.input.wait_sent(SEND_WAIT);
                     let until = Instant::now() + Duration::from_millis(u64::from(ms));
                     while self.allowed()
                         && let left = until.saturating_duration_since(Instant::now())
@@ -183,6 +191,11 @@ impl Shared {
                     buttons,
                 },
             };
+            if !self.input.supports(input) {
+                return Err(io::Error::other(
+                    "this connection cannot type one of the characters or keys; the operation stopped partway",
+                ));
+            }
             held.note(input);
             self.input.send(input)
         });
@@ -190,6 +203,7 @@ impl Shared {
         for input in held.release() {
             let _ = self.input.send(input);
         }
+        self.input.wait_sent(SEND_WAIT);
         result
     }
 
@@ -244,13 +258,13 @@ impl Shared {
             }
             Request::WriteClipboard { text } => {
                 self.writable()?;
-                self.sharing()?;
-                if !self.clipboard.can_send(&text)? {
+                let clipboard = self.sharing()?;
+                if !clipboard.can_send(&text)? {
                     return Err(io::Error::other(
                         "the server cannot receive this text: it is too long, or the server only supports Latin-1 text",
                     ));
                 }
-                self.clipboard.send(Some(text.clone()))?;
+                clipboard.send(Some(text.clone()))?;
                 // サーバーは同じテキストをコピーし直しても知らせないので、入れたものも覚える。
                 lock(&self.inbox.latest).1 = Some(text.replace("\r\n", "\n"));
                 reply(stream, &Reply::Done)
@@ -361,8 +375,8 @@ impl Agent {
             inbox,
             screen: Mutex::new(Screen {
                 pixels: None,
-                width: client.width,
-                height: client.height,
+                width: client.width(),
+                height: client.height(),
                 sequence: 0,
                 changed: Instant::now(),
             }),
@@ -481,7 +495,9 @@ mod tests {
             let _ = ruvnc::rfb::serve_test_screen(stream, &password, || {});
         });
         let password = ruvnc::rfb::Password::new(b"testvnc").unwrap();
-        let mut client = Client::new(TcpStream::connect(address).unwrap(), &password).unwrap();
+        let client =
+            ruvnc::rfb::Client::new(TcpStream::connect(address).unwrap(), &password).unwrap();
+        let mut client = Client::from(client);
         client.update(false).unwrap();
         client
     }
