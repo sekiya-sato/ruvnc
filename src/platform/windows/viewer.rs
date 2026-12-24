@@ -55,6 +55,7 @@ const REFRESH_COMMAND: usize = 106;
 const VIRTUAL_DESKTOP_COMMAND: usize = 107;
 const FILE_MODE_COMMAND: usize = 108;
 const VIDEO_DELAY_COMMAND: usize = 109;
+const TOPMOST_COMMAND: usize = 110;
 /// 仮想デスクトップの一覧から選ぶ項目の ID (先頭)。
 const DESKTOP_ITEMS: usize = 300;
 /// 映像遅延のポップアップの項目。固定の量は `DELAY_FIXED + ms`。
@@ -214,6 +215,8 @@ struct State {
     width: u16,
     height: u16,
     original: bool,
+    /// ほかのウィンドウより常に手前に表示しているか。
+    topmost: bool,
     pan: [usize; 2],
     viewport: Option<OriginalViewport>,
     original_pixels: Option<Arc<Vec<u32>>>,
@@ -588,6 +591,7 @@ impl Controls {
             width,
             height,
             original: false,
+            topmost: false,
             pan: [0; 2],
             viewport: None,
             original_pixels: None,
@@ -621,7 +625,7 @@ impl Controls {
             if shows_desktops(input_enabled, state.desktops.as_deref()) {
                 items.push(VIRTUAL_DESKTOP_COMMAND);
             }
-            items.extend([REFRESH_COMMAND, ORIGINAL_COMMAND]);
+            items.extend([REFRESH_COMMAND, ORIGINAL_COMMAND, TOPMOST_COMMAND]);
             if state.clipboard.is_some() {
                 items.push(CLIPBOARD_COMMAND);
             }
@@ -1160,6 +1164,19 @@ impl State {
         let _ = unsafe { DrawMenuBar(hwnd) };
     }
 
+    fn toggle_topmost(&mut self, hwnd: HWND) {
+        let order = if self.topmost {
+            HWND_NOTOPMOST
+        } else {
+            HWND_TOPMOST
+        };
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        if unsafe { SetWindowPos(hwnd, Some(order), 0, 0, 0, 0, flags) }.is_ok() {
+            self.topmost = !self.topmost;
+            let _ = unsafe { DrawMenuBar(hwnd) };
+        }
+    }
+
     /// メニューバーの項目のアイコン、添える文字、見た目。
     fn item_look(&self, id: usize) -> Option<(char, Option<String>, Look)> {
         let toggle = |on: bool| if on { Look::On } else { Look::Off };
@@ -1171,6 +1188,11 @@ impl State {
                 '\u{E8A3}',
                 self.label.map(|(_, percent)| format!("{percent}%")),
                 toggle(self.original),
+            ),
+            TOPMOST_COMMAND => (
+                if self.topmost { '\u{E840}' } else { '\u{E718}' },
+                None,
+                toggle(self.topmost),
             ),
             CLIPBOARD_COMMAND => (
                 '\u{E77F}',
@@ -1210,6 +1232,10 @@ impl State {
                 self.label
                     .map(|(_, percent)| format!(" (表示倍率 {percent}%)"))
                     .unwrap_or_default()
+            ),
+            TOPMOST_COMMAND => format!(
+                "最前面に固定 {} (ほかのウィンドウより常に手前に表示)",
+                on_off(self.topmost)
             ),
             CLIPBOARD_COMMAND => format!(
                 "クリップボード共有 {}",
@@ -1612,6 +1638,10 @@ unsafe extern "system" fn callback(
             state.original = !state.original;
             state.pan = [0; 2];
             state.update_original_label(hwnd);
+            return LRESULT(0);
+        }
+        if wparam.0 & 0xffff == TOPMOST_COMMAND {
+            state.toggle_topmost(hwnd);
             return LRESULT(0);
         }
         if wparam.0 & 0xffff == CLIPBOARD_COMMAND
