@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 const MAX_PATH: usize = 32_768;
 const MAX_ENTRIES: usize = 65_536;
@@ -42,6 +42,8 @@ const UPLOAD_QUEUED: u8 = 13;
 const CLIPBOARD_WAIT: u8 = 14;
 /// フォルダーの中のすべてのフォルダーの一覧をまとめて調べる。
 const LIST_TREE: u8 = 15;
+/// サーバーでドラッグしているファイルを調べる。
+const DRAG_FILES: u8 = 16;
 /// 更新日時を送受信できる。
 pub const CAP_TIMESTAMPS: u32 = 1;
 /// クリップボードのファイルを扱える。
@@ -52,6 +54,8 @@ const CAP_QUEUED: u32 = 4;
 const CAP_CLIPBOARD_WAIT: u32 = 8;
 /// フォルダーの一覧をまとめて調べられる (`LIST_TREE`)。
 const CAP_TREE: u32 = 16;
+/// ドラッグしているファイルを調べられる (`DRAG_FILES`)。
+const CAP_DRAG: u32 = 32;
 /// 応答を待たずに進めるファイルの数と大きさの上限。大きいファイルを保存し終えるまで次を始めない
 /// ようにして、保存を待つ間に通信が時間切れにならないようにする。
 const QUEUE_FILES: usize = 256;
@@ -156,6 +160,7 @@ impl FilePeer {
             runtime,
             stream: self.idle.lock().unwrap().take(),
             progress: None,
+            cancel: None,
         })
     }
 
@@ -209,6 +214,8 @@ pub struct FileSession<'a> {
     stream: Option<(Stream, Instant)>,
     /// 送受信したバイト数を足していく先。
     progress: Option<Arc<AtomicU64>>,
+    /// 知らせると、続けて転送しているファイルを途中でやめる。
+    cancel: Option<Arc<Notify>>,
 }
 
 impl Drop for FileSession<'_> {
@@ -303,6 +310,26 @@ impl FileSession<'_> {
             }
             std::thread::sleep(REMOTE_POLL);
         }
+    }
+
+    /// サーバーのマウスでドラッグしているファイルを、`timeout` まで待って調べる。
+    /// なければ空。対応しないサーバーでも空を返す。
+    pub fn dragged_files(&mut self, timeout: Duration) -> io::Result<Vec<RemoteItem>> {
+        if self.capabilities()? & CAP_DRAG == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stream = self.begin(DRAG_FILES, "")?;
+        let result = self.runtime.block_on(async {
+            tokio::time::timeout(TIMEOUT, async {
+                stream
+                    .write_u32(timeout.min(MAX_WAIT).as_millis() as u32)
+                    .await?;
+                stream.flush().await
+            })
+            .await??;
+            read_clipboard_reply(&mut stream).await
+        });
+        Ok(self.finish(stream, result)?.1)
     }
 
     /// サーバーに新しい一時フォルダーを作り、そのパスと空き容量を返す。
@@ -506,7 +533,7 @@ impl FileSession<'_> {
         } else {
             self.peer.extended
         };
-        if !queued || files.len() < 2 {
+        if !queued || (files.len() < 2 && self.cancel.is_none()) {
             for (done, file) in files.iter().enumerate() {
                 if send {
                     self.upload(&file.remote, &file.local, file.exists)
@@ -520,12 +547,25 @@ impl FileSession<'_> {
         let stream = self.connection().map_err(|error| (0, error))?;
         let progress = self.progress.clone();
         let progress = progress.as_deref();
+        let cancel = self.cancel.clone();
         let stream = self.runtime.block_on(async {
-            if send {
-                send_queued(stream, files, progress).await
-            } else {
-                let timed = capabilities & CAP_TIMESTAMPS != 0;
-                receive_queued(stream, files, timed, progress).await
+            let transfer = async {
+                if send {
+                    send_queued(stream, files, progress).await
+                } else {
+                    let timed = capabilities & CAP_TIMESTAMPS != 0;
+                    receive_queued(stream, files, timed, progress).await
+                }
+            };
+            let cancelled = async {
+                match &cancel {
+                    Some(cancel) => cancel.notified().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                result = transfer => result,
+                () = cancelled => Err((0, io::ErrorKind::Interrupted.into())),
             }
         })?;
         self.stream = Some((stream, Instant::now()));
@@ -1058,12 +1098,10 @@ impl Plan {
         let mut plan = Self::new(false);
         for item in remotes {
             let remote = &item.path;
-            let name = remote.trim_end_matches('\\').rsplit('\\').next();
-            let Some(name) = name.filter(|name| safe_name(name)) else {
+            let Some(local) = received_path(remote, directory) else {
                 plan.blocked.push(remote.clone());
                 continue;
             };
-            let local = directory.join(name);
             if item.folder {
                 let mut listings = session.list_tree(remote)?;
                 plan.receive_folder(session, &mut listings, remote, local, 0)?;
@@ -1191,11 +1229,23 @@ impl Plan {
         overwrite: bool,
         progress: Option<Arc<AtomicU64>>,
     ) -> io::Result<String> {
+        self.run_cancellable(peer, overwrite, progress, None)
+    }
+
+    /// `run_with_progress` と同じ。`cancel` に知らせると、`Interrupted` のエラーで途中でやめる。
+    pub fn run_cancellable(
+        &self,
+        peer: &FilePeer,
+        overwrite: bool,
+        progress: Option<Arc<AtomicU64>>,
+        cancel: Option<Arc<Notify>>,
+    ) -> io::Result<String> {
         if self.files.len() > MAX_FILES {
             return Err(invalid("too many files"));
         }
         let mut session = peer.session()?;
         session.progress = progress.clone();
+        session.cancel = cancel;
         let mut skipped = 0;
         let failed = |sent: usize, name: &str, error: io::Error| {
             io::Error::new(
@@ -1313,7 +1363,7 @@ async fn serve_one(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), kind: u8)
         CAPABILITIES => {
             let mut capabilities = CAP_TIMESTAMPS | CAP_QUEUED | CAP_TREE;
             if cfg!(windows) {
-                capabilities |= CAP_CLIPBOARD | CAP_CLIPBOARD_WAIT;
+                capabilities |= CAP_CLIPBOARD | CAP_CLIPBOARD_WAIT | CAP_DRAG;
             }
             tokio::time::timeout(TIMEOUT, async {
                 report(stream, Ok(())).await?;
@@ -1322,8 +1372,14 @@ async fn serve_one(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), kind: u8)
             })
             .await?
         }
-        CLIPBOARD_FILES | CLIPBOARD_WAIT => {
-            let files = if kind == CLIPBOARD_WAIT {
+        CLIPBOARD_FILES | CLIPBOARD_WAIT | DRAG_FILES => {
+            let files = if kind == DRAG_FILES {
+                let timeout = tokio::time::timeout(TIMEOUT, stream.read_u32()).await??;
+                let timeout = Duration::from_millis(timeout.into()).min(MAX_WAIT);
+                tokio::task::spawn_blocking(move || dragged_files(timeout))
+                    .await
+                    .map_err(io::Error::other)?
+            } else if kind == CLIPBOARD_WAIT {
                 let (baseline, timeout) = tokio::time::timeout(TIMEOUT, async {
                     Ok::<_, io::Error>((stream.read_u32().await?, stream.read_u32().await?))
                 })
@@ -1526,6 +1582,24 @@ async fn serve_one(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), kind: u8)
 #[cfg(windows)]
 fn clipboard_files() -> io::Result<(u32, Vec<RemoteItem>)> {
     let (sequence, paths) = crate::platform::windows::read_clipboard_files()?;
+    Ok((sequence, remote_items(paths)))
+}
+
+/// ドラッグしているファイル。変更番号の欄は使わない。
+#[cfg(windows)]
+fn dragged_files(timeout: Duration) -> io::Result<(u32, Vec<RemoteItem>)> {
+    let paths = crate::platform::windows::drag::dragged_files(timeout)?;
+    Ok((0, remote_items(paths)))
+}
+
+#[cfg(not(windows))]
+fn dragged_files(_timeout: Duration) -> io::Result<(u32, Vec<RemoteItem>)> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// 送れるファイルやフォルダーだけを、大きさを添えて返す。
+#[cfg(windows)]
+fn remote_items(paths: Vec<PathBuf>) -> Vec<RemoteItem> {
     let mut items = Vec::new();
     for path in paths {
         // ドライブのパスで表せないもの (ネットワーク上の場所など) は扱わない。
@@ -1544,7 +1618,7 @@ fn clipboard_files() -> io::Result<(u32, Vec<RemoteItem>)> {
             size: if info.is_file() { info.len() } else { 0 },
         });
     }
-    Ok((sequence, items))
+    items
 }
 
 #[cfg(not(windows))]
@@ -1704,6 +1778,13 @@ async fn write_string(stream: &mut (impl AsyncWrite + Unpin), value: &str) -> io
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// サーバーの `remote` を `directory` へ受け取るときのパス。使えない名前なら None。
+/// 名前はサーバーから届くので、`..` や `C:` で `directory` の外を指させない。
+pub fn received_path(remote: &str, directory: &Path) -> Option<PathBuf> {
+    let name = remote.trim_end_matches('\\').rsplit('\\').next()?;
+    safe_name(name).then(|| directory.join(name))
 }
 
 fn safe_name(name: &str) -> bool {
@@ -2211,7 +2292,7 @@ mod tests {
         let mut session = peer.session().unwrap();
         assert_eq!(
             session.capabilities().unwrap(),
-            CAP_TIMESTAMPS | CAP_CLIPBOARD | CAP_QUEUED | CAP_CLIPBOARD_WAIT | CAP_TREE
+            CAP_TIMESTAMPS | CAP_CLIPBOARD | CAP_QUEUED | CAP_CLIPBOARD_WAIT | CAP_TREE | CAP_DRAG
         );
         let (stage, free) = session.clipboard_stage().unwrap();
         assert!(free > 0);
@@ -2489,6 +2570,49 @@ mod tests {
             assert!(std::fs::read(back.join(&name)).unwrap() == content(i));
         }
         assert_eq!(connections.load(Ordering::Relaxed), 1);
+    }
+
+    /// サーバーから届いた名前で、受け取り先のフォルダーの外を指させない。
+    #[cfg(windows)]
+    #[test]
+    fn received_path_stays_in_directory() {
+        let stage = Path::new(r"C:\stage");
+        assert_eq!(
+            received_path(r"D:\work\日本語\", stage),
+            Some(PathBuf::from(r"C:\stage\日本語"))
+        );
+        for remote in [
+            "",
+            "C:",
+            r"C:\",
+            r"C:\..",
+            r"C:\a\..\",
+            r"C:\a/b",
+            r"C:\NUL",
+        ] {
+            assert_eq!(received_path(remote, stage), None, "{remote}");
+        }
+    }
+
+    /// 中止すると 1 件だけの転送でも途中でやめ、ファイルを残さない。次の操作は行える。
+    #[cfg(windows)]
+    #[test]
+    fn cancelled_transfer_stops_and_leaves_nothing() {
+        let server = TempDir::new("cancel-server");
+        let back = TempDir::new("cancel-back");
+        write(&server.join("a.bin"), &vec![7; 5 << 20]);
+        let peer = local_peer();
+        let items = [item(server.remote("a.bin"), false)];
+        let plan = Plan::receive(&mut peer.session().unwrap(), &items, &back.0).unwrap();
+        let cancel = Arc::new(Notify::new());
+        cancel.notify_one();
+        let error = plan
+            .run_cancellable(&peer, false, None, Some(cancel))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(std::fs::read_dir(&back.0).unwrap().count(), 0);
+        plan.run(&peer, false).unwrap();
+        assert_eq!(std::fs::read(back.join("a.bin")).unwrap().len(), 5 << 20);
     }
 
     /// 途中のファイルを断られたら、続けて送っていたファイルは保存せず、中身を操作としても読まない。

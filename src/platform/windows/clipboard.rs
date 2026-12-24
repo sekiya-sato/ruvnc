@@ -336,7 +336,7 @@ fn write_text(hwnd: HWND, text: &str) -> io::Result<()> {
     result.map(|_| ())
 }
 
-const CF_HDROP: u32 = 15;
+pub(super) const CF_HDROP: u32 = 15;
 
 /// クリップボードの変更番号。書き換えるたびに増える。
 pub fn clipboard_sequence() -> u32 {
@@ -374,8 +374,8 @@ pub(super) fn dropped_files(drop: HDROP) -> Vec<PathBuf> {
     paths
 }
 
-/// ファイルやフォルダーをクリップボードに入れる (エクスプローラーで「コピー」したのと同じ)。
-pub fn write_clipboard_files(paths: &[PathBuf]) -> io::Result<()> {
+/// `paths` を `CF_HDROP` の形で共有メモリに置く。
+pub(super) fn files_memory(paths: &[PathBuf]) -> io::Result<HGLOBAL> {
     let mut names: Vec<u16> = Vec::new();
     for path in paths {
         names.extend(path.as_os_str().encode_wide());
@@ -383,7 +383,7 @@ pub fn write_clipboard_files(paths: &[PathBuf]) -> io::Result<()> {
     }
     names.push(0);
     let header = size_of::<DROPFILES>();
-    let files = global_copy(header + names.len() * 2, |data| unsafe {
+    global_copy(header + names.len() * 2, |data| unsafe {
         let dropfiles = DROPFILES {
             pFiles: header as u32,
             fWide: true.into(),
@@ -395,7 +395,12 @@ pub fn write_clipboard_files(paths: &[PathBuf]) -> io::Result<()> {
             data.add(header),
             names.len() * 2,
         );
-    })?;
+    })
+}
+
+/// ファイルやフォルダーをクリップボードに入れる (エクスプローラーで「コピー」したのと同じ)。
+pub fn write_clipboard_files(paths: &[PathBuf]) -> io::Result<()> {
+    let files = files_memory(paths)?;
     // 貼り付け先には「移動」ではなく「コピー」として扱わせる。
     let effect = global_copy(4, |data| unsafe {
         std::ptr::write_unaligned(data.cast::<u32>(), DROPEFFECT_COPY);

@@ -9,11 +9,11 @@ use minifb::Window;
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, DIB_RGB_COLORS, EndPaint,
-        ExcludeClipRect, FillRect, GetDC, GetMonitorInfoW, GetStockObject, HALFTONE, HBRUSH,
-        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, RDW_ALLCHILDREN,
-        RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, SRCCOPY, ScreenToClient,
-        SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, ClientToScreen,
+        DIB_RGB_COLORS, EndPaint, ExcludeClipRect, FillRect, GetDC, GetMonitorInfoW,
+        GetStockObject, HALFTONE, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        PAINTSTRUCT, PtInRect, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
+        RedrawWindow, SRCCOPY, ScreenToClient, SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
     },
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
@@ -89,6 +89,8 @@ pub enum Command {
     PasteFiles,
     /// ファイル転送モードで、手元のファイルがビューアーに落とされた。接続先での位置を添える。
     DropFiles(Vec<PathBuf>, (u16, u16)),
+    /// ファイル転送モードで、左ボタンを押したままビューアーの外へ出た。
+    DragOut,
 }
 /// 接続先へ送るキー操作 (アイコン, 説明, キー)。メニューの ID は添字 + 1。
 const COMMANDS: &[(char, &str, &[u32])] = &[
@@ -239,6 +241,11 @@ struct State {
     /// Ctrl+C と Ctrl+V を押したままか。キーリピートで何度も転送しないため。
     copy_held: bool,
     paste_held: bool,
+    /// 左ボタンを押してから、ビューアーの外へ出たことを知らせたか。
+    dragged_out: bool,
+    /// 接続先でドラッグしているファイルを調べる間、接続先の左ボタンを押したままにする。
+    /// 先に離すと、ファイルが接続先の画面の端に落ちる。
+    holding: bool,
     fonts: Option<Fonts>,
     tooltip: Option<Tooltip>,
     /// 説明を出している項目と、出す予定の項目 (メニューの ID)。
@@ -601,6 +608,8 @@ impl Controls {
             popup: None,
             copy_held: false,
             paste_held: false,
+            dragged_out: false,
+            holding: false,
             fonts: None,
             tooltip: Tooltip::new(hwnd),
             tip_shown: None,
@@ -943,7 +952,21 @@ impl Controls {
         self.state.last_position = (0, 0);
     }
 
+    /// 止めていた接続先の左ボタンの操作を、手元の状態に合わせる。
+    pub fn end_drag_hold(&mut self) {
+        if std::mem::take(&mut self.state.holding) {
+            self.state.pointer(self.state.buttons);
+        }
+    }
+
+    /// 接続先でのドラッグを手元に引き継ぐため、接続先の左ボタンを離す。
+    pub fn take_over_drag(&mut self) {
+        self.state.buttons = 0;
+        self.end_drag_hold();
+    }
+
     pub fn release(&mut self, remote: &InputSender) {
+        self.end_drag_hold();
         self.state.release();
         let _ = self.flush(remote);
     }
@@ -1033,6 +1056,7 @@ impl State {
 
     fn pointer(&mut self, buttons: u8) {
         let (x, y) = self.last_position;
+        let buttons = buttons | u8::from(self.holding);
         self.pending.push(Input::Pointer { x, y, buttons });
     }
 
@@ -1461,6 +1485,16 @@ fn menu_item_rect(hwnd: HWND, id: usize) -> Option<RECT> {
     Some(rect)
 }
 
+/// クライアント座標の `point` が、枠を含むウィンドウの外か。
+fn outside_window(hwnd: HWND, mut point: POINT) -> bool {
+    let mut window = RECT::default();
+    unsafe {
+        ClientToScreen(hwnd, &mut point).as_bool()
+            && GetWindowRect(hwnd, &mut window).is_ok()
+            && !PtInRect(&window, point).as_bool()
+    }
+}
+
 fn point(lparam: LPARAM) -> POINT {
     POINT {
         x: lparam.0 as i16 as i32,
@@ -1646,6 +1680,15 @@ unsafe extern "system" fn callback(
                 if state.move_pointer(hwnd, point(lparam), state.buttons != 0) {
                     state.pointer(state.buttons);
                 }
+                if state.file_mode == Some(true)
+                    && state.buttons == 1
+                    && !state.dragged_out
+                    && outside_window(hwnd, point(lparam))
+                {
+                    state.dragged_out = true;
+                    state.holding = true;
+                    state.command = Some(Command::DragOut);
+                }
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MBUTTONDOWN
             | WM_MBUTTONDBLCLK | WM_MBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK
@@ -1660,6 +1703,7 @@ unsafe extern "system" fn callback(
                 };
                 if state.move_pointer(hwnd, point(lparam), state.buttons != 0) {
                     if down {
+                        state.dragged_out &= button != 1;
                         state.buttons |= button;
                     } else {
                         state.buttons &= !button;

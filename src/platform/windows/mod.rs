@@ -1,6 +1,7 @@
 mod capture;
 mod clipboard;
 mod desktops;
+pub mod drag;
 pub use desktops::DesktopList;
 pub mod console;
 pub mod cursor;

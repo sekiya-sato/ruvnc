@@ -29,6 +29,8 @@ pub(super) enum Step {
     /// 接続先のクリップボードにファイルを入れた。接続先へ Ctrl+V を送る。
     /// 入れた後の接続先のクリップボードの変更番号 (自分で入れたファイルを受け取り直さないため)。
     Sent(u32),
+    /// 手元のドラッグに渡すファイルを受け取った。
+    Dragged,
 }
 
 /// コピーまたは貼り付けの転送の計画。
@@ -74,6 +76,50 @@ pub(super) fn plan_paste(peer: &FilePeer, locals: &[PathBuf]) -> io::Result<Step
         free,
         stage: Stage::Remote(stage),
     }))
+}
+
+/// 接続先でドラッグしているファイルを調べる時間。
+const DRAG_WAIT: Duration = Duration::from_millis(500);
+
+/// 接続先でドラッグしているファイルを受け取る。受け取り終わるのを待たずに手元のドラッグを
+/// 始められるよう、受け取った後のパスを先に `found` へ知らせる。
+/// ドラッグ中は確認を出せないため、確認の要る転送は断る。
+pub(super) fn receive_drag(
+    peer: &FilePeer,
+    found: &std::sync::mpsc::Sender<Vec<PathBuf>>,
+    progress: Arc<AtomicU64>,
+    total: &AtomicU64,
+    cancel: Arc<tokio::sync::Notify>,
+    threshold: u64,
+) -> io::Result<Step> {
+    let mut session = peer.session()?;
+    let items = session.dragged_files(DRAG_WAIT)?;
+    if items.is_empty() {
+        return Ok(Step::Nothing);
+    }
+    let stage = transfer::new_stage()?;
+    let paths = items
+        .iter()
+        .map(|item| transfer::received_path(&item.path, &stage))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| io::Error::other("受け取れない名前のファイルを含んでいます。"))?;
+    let _ = found.send(paths);
+    let plan = Plan::receive(&mut session, &items, &stage)?;
+    drop(session);
+    let size = plan.total_bytes();
+    if size > transfer::free_space(&stage) {
+        return Err(io::Error::other(
+            "手元の一時フォルダーの空き容量が足りません。",
+        ));
+    }
+    if size >= threshold || !plan.blocked.is_empty() {
+        return Err(io::Error::other(
+            "大きいか、転送できないものを含むため、ドラッグでは受け取りません。接続先で Ctrl+C を押してコピーしてください。",
+        ));
+    }
+    total.store(size, Ordering::Relaxed);
+    plan.run_cancellable(peer, false, Some(progress), Some(cancel))?;
+    Ok(Step::Dragged)
 }
 
 /// 計画どおりに転送し、転送先のクリップボードに入れる準備をする。

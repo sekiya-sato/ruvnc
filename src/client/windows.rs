@@ -280,6 +280,8 @@ pub(super) fn window(
     let mut drop_at = None::<(u16, u16)>;
     // 落とした場所をクリックした後、Ctrl+V を送る時刻。
     let mut paste_at = None::<Instant>;
+    // 接続先でドラッグしているファイルを受け取っている間の状態。
+    let mut dragging = None::<Dragging>;
     // 接続先のクリップボードの変更番号。前にコピーしたファイルを受け取り直さないため。
     let baseline = Arc::new(std::sync::atomic::AtomicU32::new(0));
     // タイトルにしばらく添える知らせ。
@@ -611,7 +613,53 @@ pub(super) fn window(
                         ),
                     }
                 }
+                Some(Command::DragOut) => match transfer.clone() {
+                    Some(peer)
+                        if updating.is_none() && transferring.is_none() && dialog.is_none() =>
+                    {
+                        progress.store(0, Ordering::Relaxed);
+                        progress_total = 0;
+                        preparing = false;
+                        let (state, worker) =
+                            Dragging::start(peer, progress.clone(), transfer_warn);
+                        dragging = Some(state);
+                        transferring = Some(worker);
+                    }
+                    _ => controls.end_drag_hold(),
+                },
                 None => (),
+            }
+            if let Some(state) = &dragging
+                && let Ok(files) = state.found.try_recv()
+            {
+                // 受け取り窓の上で離すので、接続先では何も起きない。
+                controls.take_over_drag();
+                controls.flush(&remote)?;
+                let hwnd = HWND(window.get_window_handle());
+                let dropped = if ruvnc::platform::windows::drag::left_button_down() {
+                    state.drag(hwnd, &files, &title, &progress)
+                } else {
+                    notice = Some((
+                        "[ボタンを押したまま、少し待ってから落としてください]".to_owned(),
+                        Instant::now(),
+                    ));
+                    Ok(false)
+                };
+                match dropped {
+                    Ok(true) => {
+                        notice = Some((
+                            format!("[{} 件を受け取りました]", files.len()),
+                            Instant::now(),
+                        ))
+                    }
+                    Ok(false) => state.cancel.notify_one(),
+                    Err(error) => {
+                        state.cancel.notify_one();
+                        controls.show_info("ruVNC File", &error.to_string());
+                    }
+                }
+                // ドラッグ中に書き換えたタイトルを戻す。
+                shown_title.clear();
             }
             if transferring
                 .as_ref()
@@ -622,7 +670,13 @@ pub(super) fn window(
                     .unwrap()
                     .join()
                     .map_err(|_| io::Error::other("file transfer worker stopped"))?;
+                if dragging.take().is_some() {
+                    controls.end_drag_hold();
+                }
                 match result {
+                    // 取り消したドラッグ。
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+                    Ok(Step::Dragged) => (),
                     Ok(Step::Planned(clip)) => {
                         let warning = size_warning(transfer_warn, &current);
                         let asked = controls.dialog(move |owner| {
@@ -777,6 +831,76 @@ pub(super) fn window(
         let _ = transfer.join();
     }
     result
+}
+
+/// 接続先でドラッグしているファイルを、手元のドラッグに引き継ぐための状態。
+struct Dragging {
+    /// 受け取った後のパス。ファイルをドラッグしていれば 1 回届く。
+    found: std::sync::mpsc::Receiver<Vec<PathBuf>>,
+    /// 受信の結果。終わるまでは空。
+    outcome: std::sync::Arc<std::sync::OnceLock<bool>>,
+    total: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    cancel: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl Dragging {
+    fn start(
+        peer: std::sync::Arc<ruvnc::transfer::FilePeer>,
+        progress: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        threshold: u64,
+    ) -> (Self, std::thread::JoinHandle<io::Result<Step>>) {
+        let (sender, found) = std::sync::mpsc::channel();
+        let state = Self {
+            found,
+            outcome: std::sync::Arc::default(),
+            total: std::sync::Arc::default(),
+            cancel: std::sync::Arc::default(),
+        };
+        let (outcome, total, cancel) = (
+            state.outcome.clone(),
+            state.total.clone(),
+            state.cancel.clone(),
+        );
+        let worker = std::thread::spawn(move || {
+            let result =
+                file_mode::receive_drag(&peer, &sender, progress, &total, cancel, threshold);
+            let _ = outcome.set(result.is_ok());
+            result
+        });
+        (state, worker)
+    }
+
+    /// 手元でドラッグする。離した後、受信が終わるまでタイトルに進み具合を出して待つ。
+    fn drag(
+        &self,
+        viewer: windows::Win32::Foundation::HWND,
+        files: &[PathBuf],
+        title: &str,
+        progress: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> io::Result<bool> {
+        use ruvnc::platform::windows::drag;
+        let (outcome, total) = (self.outcome.clone(), self.total.clone());
+        let (title, progress) = (title.to_owned(), progress.clone());
+        let shown = std::cell::RefCell::new(String::new());
+        drag::drag_files(viewer, files, move || {
+            let finished = outcome.get().copied();
+            let next = match finished {
+                Some(_) => title.clone(),
+                None => format!(
+                    "{title}  {}",
+                    file_mode::progress_label(
+                        progress.load(Ordering::Relaxed),
+                        total.load(Ordering::Relaxed)
+                    )
+                ),
+            };
+            if *shown.borrow() != next {
+                drag::set_title(viewer, &next);
+                *shown.borrow_mut() = next;
+            }
+            finished
+        })
+    }
 }
 
 /// 落とした場所をクリックしてから Ctrl+V を送るまでの間。接続先のウィンドウが前面に出るのを待つ。
