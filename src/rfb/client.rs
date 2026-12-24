@@ -139,6 +139,16 @@ pub struct ClipboardLink {
 }
 
 impl ClipboardLink {
+    /// 相手にこのテキストをそのまま送れるか。Extended Clipboard に対応しない相手には Latin-1 だけ。
+    pub fn can_send(&self, text: &str) -> io::Result<bool> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("clipboard state unavailable"))?;
+        Ok((state.peer.extended || text.chars().all(|c| u32::from(c) <= 0xff))
+            && state.peer.announce(text).is_some())
+    }
+
     /// ローカルのテキストを送る。None なら送らず、サーバーの要求にも応えない。
     /// 接続直後は、サーバーの対応がわかる最初の画面更新まで送るのを待つ。
     pub fn send(&self, text: Option<String>) -> io::Result<()> {

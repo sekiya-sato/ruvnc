@@ -41,6 +41,9 @@ impl From<TlsConfig> for TlsFiles {
     }
 }
 
+/// 接続先を書かないときの接続先。
+pub const DEFAULT_TARGET: &str = "127.0.0.1";
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub enum ClientSection {
@@ -81,6 +84,8 @@ pub struct ClientConfig {
     /// クリップボード共有の初期状態。省略時は有効。メニューで切り替えられる。
     pub clipboard: Option<bool>,
     pub stats: bool,
+    /// AI 操作 (`ruvnc mcp`) を許可して接続する。省略時は `false`。Windows ではメニューで切り替えられる。
+    pub mcp: bool,
     /// ログの追記先。相対パスは実行ファイルのフォルダーから。
     pub log_file: Option<PathBuf>,
     pub tls: TlsConfig,
@@ -243,7 +248,25 @@ impl Config {
     }
 }
 
+impl ClientSection {
+    pub fn connections(&self) -> &[ClientConfig] {
+        match self {
+            Self::Multiple(clients) => &clients.connections,
+            Self::Single(client) => std::slice::from_ref(client),
+        }
+    }
+}
+
 impl ClientConfig {
+    /// 選択画面、ウィンドウのタイトル、AI 操作で使う接続名。`name` がなければ `target`。
+    pub fn label(&self) -> &str {
+        self.name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .or(self.target.as_deref())
+            .unwrap_or(DEFAULT_TARGET)
+    }
+
     fn note(&self, ignored: &mut Vec<String>, prefix: &str) {
         note(ignored, prefix, &self.unknown);
         note(ignored, &format!("{prefix}tls."), &self.tls.unknown);

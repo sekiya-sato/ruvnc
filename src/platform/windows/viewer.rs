@@ -56,6 +56,7 @@ const VIRTUAL_DESKTOP_COMMAND: usize = 107;
 const FILE_MODE_COMMAND: usize = 108;
 const VIDEO_DELAY_COMMAND: usize = 109;
 const TOPMOST_COMMAND: usize = 110;
+const AGENT_COMMAND: usize = 111;
 /// 仮想デスクトップの一覧から選ぶ項目の ID (先頭)。
 const DESKTOP_ITEMS: usize = 300;
 /// 映像遅延のポップアップの項目。固定の量は `DELAY_FIXED + ms`。
@@ -239,6 +240,8 @@ struct State {
     file_mode: Option<bool>,
     /// 音声に合わせる映像遅延。None (音声なし) ならメニューに出さない。
     video_delay: Option<Arc<VideoDelay>>,
+    /// AI 操作 (`ruvnc mcp`) のオン/オフ。None ならメニューに出さない。
+    agent: Option<Arc<AtomicBool>>,
     /// 開いているポップアップメニュー。
     popup: Option<DialogTask<()>>,
     /// Ctrl+C と Ctrl+V を押したままか。キーリピートで何度も転送しないため。
@@ -569,6 +572,8 @@ pub struct MenuItems {
     pub file_mode: bool,
     /// 音声に合わせる映像遅延。音声を受けるときだけ渡す。
     pub video_delay: Option<Arc<VideoDelay>>,
+    /// AI 操作のオン/オフ。
+    pub agent: Option<Arc<AtomicBool>>,
 }
 
 impl Controls {
@@ -585,6 +590,7 @@ impl Controls {
             updates,
             file_mode,
             video_delay,
+            agent,
         } = items;
         let hwnd = HWND(window.get_window_handle());
         let mut state = Box::new(State {
@@ -609,6 +615,7 @@ impl Controls {
             desktops,
             file_mode: file_mode.then_some(false),
             video_delay,
+            agent,
             popup: None,
             copy_held: false,
             paste_held: false,
@@ -634,6 +641,9 @@ impl Controls {
             }
             if state.video_delay.is_some() {
                 items.push(VIDEO_DELAY_COMMAND);
+            }
+            if state.agent.is_some() {
+                items.push(AGENT_COMMAND);
             }
             if updates {
                 items.push(UPDATE_COMMAND);
@@ -1205,6 +1215,11 @@ impl State {
                 None,
                 toggle(self.video_delay.as_ref()?.choice() != DelayChoice::Off),
             ),
+            AGENT_COMMAND => (
+                '\u{E99A}',
+                None,
+                toggle(self.agent.as_ref()?.load(Ordering::Relaxed)),
+            ),
             UPDATE_COMMAND => ('\u{E777}', None, Look::Normal),
             STATUS_COMMAND => ('\u{E9D9}', None, Look::Normal),
             FILE_COMMAND => ('\u{E8B7}', None, Look::Normal),
@@ -1264,6 +1279,10 @@ impl State {
                     (true, true) => format!("{text}・再生中のみ (再生していないため遅延なし)"),
                 }
             }
+            AGENT_COMMAND => format!(
+                "AI 操作 {} (Claude や Codex などから MCP でこの接続を操作)",
+                on_off(self.agent.as_ref()?.load(Ordering::Relaxed))
+            ),
             UPDATE_COMMAND => "サーバ更新 (このクライアントの版をサーバーへ送る)".to_owned(),
             STATUS_COMMAND => "接続状態 (Status)".to_owned(),
             FILE_COMMAND => "ファイル転送 (File)".to_owned(),
@@ -1648,6 +1667,13 @@ unsafe extern "system" fn callback(
             && let Some(sharing) = &state.clipboard
         {
             sharing.fetch_xor(true, Ordering::Relaxed);
+            let _ = unsafe { DrawMenuBar(hwnd) };
+            return LRESULT(0);
+        }
+        if wparam.0 & 0xffff == AGENT_COMMAND
+            && let Some(agent) = &state.agent
+        {
+            agent.fetch_xor(true, Ordering::Relaxed);
             let _ = unsafe { DrawMenuBar(hwnd) };
             return LRESULT(0);
         }

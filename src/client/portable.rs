@@ -1,15 +1,19 @@
 use std::io;
+use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Instant;
 
 use minifb::{Key, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
 use ruvnc::rfb::{Client, Input, InputSender};
 
+use super::agent::{Agent, Inbox};
 use super::frames::{Frame, FrameStream};
 
 pub(super) fn window(
-    client: Client,
+    mut client: Client,
+    connection: &str,
     title: &str,
     view_only: bool,
+    mcp: bool,
     stats: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut frame = Frame::snapshot(&client, client.pixels().to_vec(), 0);
@@ -29,11 +33,22 @@ pub(super) fn window(
     window.set_target_fps(60);
     let remote = client.input_sender();
     let mut controls = Controls::default();
-    let frames = FrameStream::start(client)?;
+    // メニューがないので、AI 操作は設定か --mcp で許可したときだけ受け付ける。
+    let agent = if mcp {
+        let inbox = Arc::new(Inbox::new(Arc::new(AtomicBool::new(true))));
+        let received = inbox.clone();
+        client.on_clipboard(move |text| received.receive(&text));
+        let agent = Agent::start(connection, &client, view_only, inbox, None)?;
+        agent.shared().offer(&frame);
+        Some(agent)
+    } else {
+        None
+    };
+    let frames = FrameStream::start(client, agent.as_ref().map(Agent::shared))?;
     let mut sample = Instant::now();
     let mut last_sequence = 0;
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-        while window.is_open() {
+        while window.is_open() && !agent.as_ref().is_some_and(Agent::closing) {
             if let Some(next) = frames.next() {
                 frame = next?;
             }

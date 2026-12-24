@@ -3,6 +3,7 @@
 
 mod client;
 mod config;
+mod mcp;
 #[cfg(windows)]
 mod server;
 
@@ -47,6 +48,7 @@ fn run() -> AppResult {
             };
             client::run(args, config.client, &config.ignored)
         }
+        Some("mcp") => mcp::run(text_arguments(args)?),
         #[cfg(windows)]
         Some("server") => {
             let args = text_arguments(args)?;
@@ -198,9 +200,9 @@ fn worker_link(
 
 fn usage() {
     #[cfg(windows)]
-    println!("ruvnc client|server|gpu-probe|update-keygen|update-sign|update-verify");
+    println!("ruvnc client|server|mcp|gpu-probe|update-keygen|update-sign|update-verify");
     #[cfg(not(windows))]
-    println!("ruvnc client [host[:display] | host::port]");
+    println!("ruvnc client [NAME | host[:display] | host::port]\nruvnc mcp");
 }
 
 fn text_arguments(

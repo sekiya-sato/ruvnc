@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::agent::Shared;
+
 #[cfg(windows)]
 use ruvnc::platform::windows::{
     Wake,
@@ -79,7 +81,8 @@ pub(super) struct FrameStream {
 }
 
 impl FrameStream {
-    pub(super) fn start(mut client: Client) -> io::Result<Self> {
+    /// `agent` があれば、受け取った画面を AI 操作のためにも渡す。
+    pub(super) fn start(mut client: Client, agent: Option<Arc<Shared>>) -> io::Result<Self> {
         // Decoding always advances to preserve CopyRect and zlib state. Only presentation can
         // skip superseded frames or wait for its delay, so the network never waits on the UI.
         let pending = Arc::new(Mutex::new(DelayQueue::default()));
@@ -99,7 +102,13 @@ impl FrameStream {
                 #[cfg(not(windows))]
                 let mut sequence = 0_u64;
                 #[cfg(windows)]
-                let result = read_windows_frames(&mut client, &producer, &fallback, &wake);
+                let result = read_windows_frames(
+                    &mut client,
+                    &producer,
+                    &fallback,
+                    &wake,
+                    agent.as_deref(),
+                );
                 #[cfg(windows)]
                 if let Err(error) = result {
                     producer.lock().unwrap().fail(error);
@@ -114,6 +123,9 @@ impl FrameStream {
                             let mut pixels = queue.spare_pixels();
                             pixels.extend_from_slice(image);
                             let frame = Frame::snapshot(&client, pixels, sequence);
+                            if let Some(agent) = &agent {
+                                agent.offer(&frame);
+                            }
                             queue.push(frame, Instant::now());
                         }
                         Err(error) => {
@@ -318,6 +330,7 @@ fn read_windows_frames(
     producer: &Mutex<DelayQueue<Frame>>,
     fallback: &AtomicBool,
     wake: &Wake,
+    agent: Option<&Shared>,
 ) -> io::Result<()> {
     let mut decoder = if client.gpu_requested() {
         match ScreenDecoder::open() {
@@ -365,6 +378,9 @@ fn read_windows_frames(
         }
         let mut update = Frame::snapshot(client, pixels, sequence);
         update.video = frame.clone();
+        if let Some(agent) = agent {
+            agent.offer(&update);
+        }
         queue.push(update, Instant::now());
         drop(queue);
         wake.set();

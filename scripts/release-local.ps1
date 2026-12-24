@@ -99,6 +99,8 @@ function Get-RunningRelease([string]$Exe) {
 function Start-PreviousSessions([string]$Exe, $Sessions) {
     $failed = $false
     foreach ($session in $Sessions) {
+        # MCP サーバーは AI のツールが起動する。単独で起動し直しても使われない。
+        if ($session.Arguments -match '^"?mcp\b') { continue }
         try {
             $start = [System.Diagnostics.ProcessStartInfo]::new($Exe, $session.Arguments)
             $start.WorkingDirectory = Split-Path -Parent $Exe

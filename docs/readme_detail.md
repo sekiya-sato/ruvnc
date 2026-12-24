@@ -79,11 +79,11 @@ EXE と同じフォルダーに UTF-8 の `ruvnc.json` を置くと、`client` �
 }
 ```
 
-`target` は `host`、`host:display`、`host::port` の形式で、既定は `127.0.0.1` です。`encoding` は `auto`、`raw`、`zrle`、`tight`、`quality` は 0～9 の整数で既定は 6、`lossless` は真偽値です。同時指定時は `lossless: true` が優先されます。`tight` は 256 色以下の領域をパレットで、写真のような領域を JPEG で送ります。`quality` を指定しない場合は、UltraVNC の自動モードと同様に受信速度から回線を推定し、20 Mbit/s 未満では JPEG 画質を下げます (8 Mbit/s 以上は 5、3 Mbit/s 以上は 3、それ未満は 1)。推定が 50 Mbit/s 未満の回線では、更新 1 回の平均サイズと回線の推定から、回線の約 75% に収まる更新回数 (60～1 回/s の段階) を選び、一定の間隔で更新を要求します。動画などで画面が変わり続けても途中の画面は送らずに間引き、間隔をそろえて滑らかに見せます。残りの約 25% は音声と操作用に空けます。更新が大きくなると回数はすぐ下げ、余裕のある状態が 1 秒続いたら上げます。`quality` を指定したうえで回線に合わせて下げたい場合は `adaptive_quality: true` とします (`quality` が上限)。`adaptive_quality: false` で自動調整を止めます。`min_quality` は自動調整で下げる下限 (0～9、既定 1) です。推定値、更新の上限、現在の画質はメニューの状態表示で確認できます。状態表示の「受信」はサーバーから届いた更新の数、「表示」は実際に描いた回数です。状態表示やファイル転送などのダイアログ、ツールバーのメニューを開いている間も画面の表示は止まりません。ウィンドウの移動などで表示が止まっていた時間は計測から除きます。`audio`、`view_only`、`stats` は真偽値で既定は `false` です。`stats` を有効にすると、2 秒ごとに更新数・描画数・受信速度・回線の推定・更新の上限 (`pace`)・JPEG 画質をログに書きます。`log_file` はログの追記先のパスです。ダブルクリックやショートカットで起動したクライアントはコンソールを持たず、ログが残らないため、音声の途切れ (`Audio: buffer ran dry`) や画質・更新回数の変化 (`Screen: link about …`) を調べるときに指定します。`clipboard` は真偽値で既定は `true` (クリップボード共有を有効にして接続) です。`audio_port` は番号で、音声有効時の既定は画面と同じポートです。`video_delay` は音声に合わせて映像の表示を遅らせる量で、`"off"`、`"auto"`、`"auto-bt-small"`、`"auto-bt-medium"`、`"auto-bt-large"`、または 0～1000 の数値 (ms) を指定します。省略時はオフで、音声を有効にしたときだけ働きます (後述の「映像遅延」)。`video_delay_media_only` は真偽値で既定は `false` です。`true` にすると、接続先で動画や音楽を再生している間だけ映像を遅らせます。`update_signature` は EXE の更新署名ファイルのパスです。`transfer_warn_mb` は、ファイル転送を始める前に大きさを確かめる目安 (MiB、既定 1024) です。`wake_mac`、`wake_broadcast`、`wake_command`、`wake_wait` は [Wake-on-LAN](#wake-on-lan-で起こしてから接続する-wake_macwake_command) の設定です。
+`target` は `host`、`host:display`、`host::port` の形式で、既定は `127.0.0.1` です。`encoding` は `auto`、`raw`、`zrle`、`tight`、`quality` は 0～9 の整数で既定は 6、`lossless` は真偽値です。同時指定時は `lossless: true` が優先されます。`tight` は 256 色以下の領域をパレットで、写真のような領域を JPEG で送ります。`quality` を指定しない場合は、UltraVNC の自動モードと同様に受信速度から回線を推定し、20 Mbit/s 未満では JPEG 画質を下げます (8 Mbit/s 以上は 5、3 Mbit/s 以上は 3、それ未満は 1)。推定が 50 Mbit/s 未満の回線では、更新 1 回の平均サイズと回線の推定から、回線の約 75% に収まる更新回数 (60～1 回/s の段階) を選び、一定の間隔で更新を要求します。動画などで画面が変わり続けても途中の画面は送らずに間引き、間隔をそろえて滑らかに見せます。残りの約 25% は音声と操作用に空けます。更新が大きくなると回数はすぐ下げ、余裕のある状態が 1 秒続いたら上げます。`quality` を指定したうえで回線に合わせて下げたい場合は `adaptive_quality: true` とします (`quality` が上限)。`adaptive_quality: false` で自動調整を止めます。`min_quality` は自動調整で下げる下限 (0～9、既定 1) です。推定値、更新の上限、現在の画質はメニューの状態表示で確認できます。状態表示の「受信」はサーバーから届いた更新の数、「表示」は実際に描いた回数です。状態表示やファイル転送などのダイアログ、ツールバーのメニューを開いている間も画面の表示は止まりません。ウィンドウの移動などで表示が止まっていた時間は計測から除きます。`audio`、`view_only`、`stats` は真偽値で既定は `false` です。`stats` を有効にすると、2 秒ごとに更新数・描画数・受信速度・回線の推定・更新の上限 (`pace`)・JPEG 画質をログに書きます。`log_file` はログの追記先のパスです。ダブルクリックやショートカットで起動したクライアントはコンソールを持たず、ログが残らないため、音声の途切れ (`Audio: buffer ran dry`) や画質・更新回数の変化 (`Screen: link about …`) を調べるときに指定します。`clipboard` は真偽値で既定は `true` (クリップボード共有を有効にして接続) です。`mcp` は真偽値で既定は `false` です。`true` にすると、[AI からの操作](#ai-から操作する-ruvnc-mcp)を許可した状態で接続します。`audio_port` は番号で、音声有効時の既定は画面と同じポートです。`video_delay` は音声に合わせて映像の表示を遅らせる量で、`"off"`、`"auto"`、`"auto-bt-small"`、`"auto-bt-medium"`、`"auto-bt-large"`、または 0～1000 の数値 (ms) を指定します。省略時はオフで、音声を有効にしたときだけ働きます (後述の「映像遅延」)。`video_delay_media_only` は真偽値で既定は `false` です。`true` にすると、接続先で動画や音楽を再生している間だけ映像を遅らせます。`update_signature` は EXE の更新署名ファイルのパスです。`transfer_warn_mb` は、ファイル転送を始める前に大きさを確かめる目安 (MiB、既定 1024) です。`wake_mac`、`wake_broadcast`、`wake_command`、`wake_wait` は [Wake-on-LAN](#wake-on-lan-で起こしてから接続する-wake_macwake_command) の設定です。
 
 ### 接続先を複数登録する例
 
-`client.connections` に接続先を並べます。各項目の `target` は必須で、`name` は選択画面の表示名です。既存のクライアント設定は接続先ごとに指定できます。
+`client.connections` に接続先を並べます。各項目の `target` は必須で、`name` は選択画面の表示名です。`ruvnc.exe client 接続名` でも、その接続先を開けます。既存のクライアント設定は接続先ごとに指定できます。
 
 ```json
 {
@@ -208,7 +208,7 @@ Windows 版のサーバーとクライアントがともに 0.7.6 以降の場�
 
 サーバーとクライアントがともに 0.7.9 以降の場合は、サーバーで再生中の曲名・アーティスト名・ジャケット画像を、クライアントの Windows のメディア表示（音量表示やロック画面など）に表示します。ブラウザーで再生している YouTube などでは、動画のタイトル・チャンネル名・サムネイルが表示されます。曲が変わったときだけ送信し、256 KiB を超える画像は送信しません。曲の情報を公開していない再生アプリでは「ruVNC」と表示します。
 
-`client` で主に使うオプションは `--view-only`、`--audio`、`--video-delay off|auto|auto-bt-small|auto-bt-medium|auto-bt-large|MS`、`--video-delay-media-only`、`--encoding auto|raw|zrle|tight`、`--lossless`、`--adaptive-quality`、`--no-adaptive-quality`、`--min-quality N`、`--stats`、`--log-file FILE`、`--no-clipboard`、`--wake MAC` です。ポート指定は `host::port`、VNC のディスプレイ番号指定は `host:display` です。
+`client` で主に使うオプションは `--view-only`、`--audio`、`--video-delay off|auto|auto-bt-small|auto-bt-medium|auto-bt-large|MS`、`--video-delay-media-only`、`--encoding auto|raw|zrle|tight`、`--lossless`、`--adaptive-quality`、`--no-adaptive-quality`、`--min-quality N`、`--stats`、`--log-file FILE`、`--no-clipboard`、`--mcp`、`--name 接続名`、`--wake MAC` です。ポート指定は `host::port`、VNC のディスプレイ番号指定は `host:display` です。
 
 ### メニュー
 
@@ -228,6 +228,7 @@ Windows クライアントのウィンドウ上部のメニューはアイコン
 | クリップボード | クリップボード共有 | 共有の On/Off。On の間は色付き、Off の間は薄く表示 |
 | 重なった書類 | ファイル転送モード | 下記の[ファイル転送モード](#ファイル転送モード-ctrlc--ctrlv)の On/Off。On の間は Ctrl+C / Ctrl+V とドラッグ＆ドロップでファイルをやり取りできます。ファイル転送を使えるときだけ表示 |
 | ストップウォッチ | 映像遅延 | 音声に合わせて映像を遅らせる量を選ぶ ([映像遅延](#映像遅延-動画の音ずれを合わせる))。音声を受けるときだけ表示。オフ以外は色付き |
+| ロボット | AI 操作 | [AI からの操作](#ai-から操作する-ruvnc-mcp)を許可する。On の間は色付き |
 | 戻る矢印 | サーバ更新 | 相互 TLS で更新署名があるときだけ表示 |
 | 波形 | Status | 接続状態 |
 | フォルダー | File | ファイル転送 |
@@ -409,6 +410,89 @@ Windows サービスとして登録したサーバーは、既定で SYSTEM 権�
 - 電源オフ (シャットダウン) から起こす場合は、BIOS/UEFI で Wake on LAN を有効にし、Windows の「高速スタートアップ」をオフにします。
 - Wi-Fi 接続やモダンスタンバイの PC では、機種によって起動できません。有線 LAN を推奨します。
 - 起動後に接続を受け付けるには、サーバーを Windows サービスとして登録しておきます。
+
+### AI から操作する (`ruvnc mcp`)
+
+`ruvnc mcp` は、Claude や Codex などが起動する MCP サーバー (標準入出力) です。起動中のビューアーに同じ PC の中でつなぎ、接続名で指定した接続先の画面の取得、マウスとキーボードの操作、テキストの受け渡しをします。サーバー側の更新や設定は要らず、UltraVNC サーバーにも使えます。
+
+#### 準備
+
+1. `ruvnc.json` の接続先に `name` を付けます。いつも AI から使う接続先には `"mcp": true` を書きます。
+
+    ```json
+    {
+      "client": {
+        "connections": [
+          { "name": "作業 PC", "target": "192.0.2.10::5901", "mcp": true },
+          { "name": "検証機", "target": "192.0.2.11::5901" }
+        ]
+      }
+    }
+    ```
+
+2. AI のツールに、その `ruvnc.json` と同じフォルダーの EXE を登録します。
+
+    ```powershell
+    claude mcp add --transport stdio ruvnc -- C:\ruvnc\ruvnc.exe mcp
+    ```
+
+    ```powershell
+    codex mcp add ruvnc -- C:\ruvnc\ruvnc.exe mcp
+    ```
+
+    Codex の `config.toml` に書く場合は次のとおりです。
+
+    ```toml
+    [mcp_servers.ruvnc]
+    command = 'C:\ruvnc\ruvnc.exe'
+    args = ["mcp"]
+    ```
+
+3. ビューアーを起動し、AI に「作業 PC の画面を見て」のように接続名で頼みます。起動していない接続先は、AI が `connect` で開くこともできます。
+
+#### 許可と安全
+
+- AI が画面を見たり操作したりできるのは、ツールバーの **AI 操作** (ロボット) が On の接続だけです。起動時は `mcp` か `--mcp` を指定したときだけ On で、いつでも切り替えられます。Off にすると、送っている途中の操作も止まり、押したままのキーとボタンを離します。
+- **`ruvnc.json` にない接続先**を AI 操作つきで開くときは、つなぐ前に毎回 ruVNC が確認のダイアログを出します。既定は「いいえ」で、省略する設定はありません。`ruvnc client 接続先 --mcp` と自分で起動したときも同じです。承認は Windows だけの機能なので、Linux・macOS では `ruvnc.json` にある接続先だけを使えます。
+- `ruvnc.json` にあっても `mcp` が `true` でない接続先は、AI が `connect` で開いても AI 操作は Off のままです。
+- AI が入力を送っている間は、ウィンドウのタイトルに「[AI が操作中]」と出ます。手元のマウスとキーボードも使えますが、AI の操作と混ざります。
+- 閲覧専用の接続では画面の取得だけができます。クリップボード共有が Off なら、テキストの受け渡しは断ります。
+- 画面の内容は、使っている AI のサービスに送られます。見せたくないものがある間は Off にしてください。
+- ビューアーは 127.0.0.1 の空きポートで待ち受け、合言葉を利用者のフォルダーの `.ruvnc` に置きます。同じ利用者のプロセスだけがつなげます。ファイルはビューアーを閉じると消えます。
+
+#### `ruvnc.json` にない接続先を使う
+
+`connect` に接続先 (`192.0.2.20::5901` など) を渡すか、MCP の登録に `--connection 名前=接続先` を書きます。証明書などの起動引数を続けて書くと、`ruvnc.json` にない接続先を開くときに使います。
+
+```toml
+[mcp_servers.ruvnc]
+command = 'C:\ruvnc\ruvnc.exe'
+args = ["mcp", "--connection", "検証機=192.0.2.20::5901", "--tls-ca", 'C:\ruvnc\ca.pem', "--tls-cert", 'C:\ruvnc\client.pem', "--tls-key", 'C:\ruvnc\client-key.pem']
+```
+
+VNC パスワードは入力ダイアログで尋ねます。省きたいときは、MCP の登録の `env` に `RUVNC_PASSWORD` を書きます。`password` を書いていないほかの接続先でも使われます。
+
+#### 使える道具
+
+| 道具 | 動作 |
+| --- | --- |
+| `list_connections` | 接続名と、起動中か、AI 操作が On かの一覧 |
+| `connect` / `disconnect` | ビューアーを開く / `connect` で開いたビューアーを閉じる |
+| `screenshot` | 画面の画像。`region` で一部を拡大する |
+| `click` / `move_mouse` / `drag` / `scroll` | マウスの操作 |
+| `press_keys` | `ctrl+s`、`win+r` などのキー。空白で区切ると続けて押す |
+| `type_text` | 短い文字をキーとして送る。接続先の IME が On なら変換の対象になる |
+| `paste_text` | クリップボードに入れて Ctrl+V で貼り付ける。日本語や長い文章向け |
+| `read_clipboard` | 接続先でコピーされたテキスト。`copy` で Ctrl+C も送る |
+| `run_actions` | 複数の操作を 1 回で送り、最後に画面を返す |
+| `wait` | 画面が変わるまで、または落ち着くまで待つ |
+
+- 速く操作させるには、続けて行える操作を `run_actions` にまとめるのが最も効きます。1 つの操作でも `screenshot: true` を付けると、結果の画面まで 1 回で受け取れます。
+- 画像は長辺 1568 画素、約 115 万画素までに縮めます。操作の座標は、縮めた後の全画面の画像の上の位置です。
+- マウスポインターは画像に写りません。
+- `encoding` が `gpu` の接続は、AI 操作を On にすると、その接続の間は通常の方式に切り替わります。
+- `ruvnc mcp` が動いている間は EXE を上書きできません。更新するときは AI のツールを終了してください。
+- AI のツールを終了すると、`connect` で開いたビューアーも閉じることがあります。
 
 ### インターネット経由 (SSH のポート転送) で使う
 

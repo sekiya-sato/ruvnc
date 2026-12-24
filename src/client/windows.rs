@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 
 use ruvnc::rfb::Client;
 
+use super::agent::{Agent, Inbox};
 use super::file_mode::{self, Step};
 use super::frames::{Frame, FrameStream};
 
@@ -154,6 +155,8 @@ impl Drop for ReconnectTarget {
 pub(super) struct ViewerSession<'a> {
     pub(super) host: &'a str,
     pub(super) port: u16,
+    /// AI 操作で使う接続名。
+    pub(super) connection: &'a str,
     pub(super) title: String,
     pub(super) versions: String,
     pub(super) server_version: String,
@@ -166,6 +169,8 @@ pub(super) struct ViewerSession<'a> {
     /// 接続先でメディアを再生している間だけ映像を遅らせる初期値。
     pub(super) video_delay_media_only: bool,
     pub(super) clipboard: bool,
+    /// AI 操作 (`ruvnc mcp`) の初期状態。
+    pub(super) mcp: bool,
     pub(super) stats: bool,
     pub(super) update_peer: Option<ruvnc::update::UpdatePeer>,
     pub(super) transfer: Option<ruvnc::transfer::FilePeer>,
@@ -179,6 +184,7 @@ pub(super) fn window(
     let ViewerSession {
         host,
         port,
+        connection,
         title,
         versions,
         server_version,
@@ -188,6 +194,7 @@ pub(super) fn window(
         video_delay,
         video_delay_media_only,
         clipboard,
+        mcp,
         stats,
         update_peer,
         transfer,
@@ -237,7 +244,17 @@ pub(super) fn window(
         }
     });
     let remote = client.input_sender();
-    let sharing = ClipboardSharing::start(&mut client, clipboard, view_only);
+    let inbox = Arc::new(Inbox::new(Arc::new(mcp.into())));
+    let sharing = ClipboardSharing::start(&mut client, clipboard, view_only, inbox.clone());
+    let agent = Agent::start(
+        connection,
+        &client,
+        view_only,
+        inbox,
+        sharing.as_ref().map(|sharing| sharing.enabled.clone()),
+    )
+    .inspect_err(|error| ruvnc::log_error!("AI control unavailable: {error}"))
+    .ok();
     let transfer = transfer.filter(|_| !view_only).map(Arc::new);
     let video_delay = audio_playback.map(|_| {
         Arc::new(ruvnc::audio::VideoDelay::new(
@@ -254,6 +271,7 @@ pub(super) fn window(
             updates: update_peer.is_some(),
             file_mode: transfer.is_some(),
             video_delay: video_delay.clone(),
+            agent: agent.as_ref().map(|agent| agent.enabled().clone()),
         },
         sharing.as_ref().map(|sharing| sharing.enabled.clone()),
         current.virtual_desktops.clone(),
@@ -271,7 +289,8 @@ pub(super) fn window(
         usize::from(current.height),
     )?;
 
-    let frames = FrameStream::start(client)?;
+    let shared = agent.as_ref().map(Agent::shared);
+    let frames = FrameStream::start(client, shared.clone())?;
     let update_peer = update_peer.map(Arc::new);
     let mut updating = None::<std::thread::JoinHandle<io::Result<()>>>;
     let mut connection_error = None;
@@ -314,10 +333,11 @@ pub(super) fn window(
         let mut last_viewport = None;
         let mut presenter = None::<Presenter>;
         let mut gpu_failed = false;
+        let mut agent_pixels = false;
         // 「再表示」の後は、新しいフレームが来なくても今の画面を描き直す。
         let mut repaint = false;
         let mut turn_started = Instant::now();
-        while window.is_open() {
+        while window.is_open() && !agent.as_ref().is_some_and(Agent::closing) {
             frames.wait(IDLE_TURN);
             std::thread::sleep(MIN_TURN.saturating_sub(turn_started.elapsed()));
             turn_started = Instant::now();
@@ -455,6 +475,21 @@ pub(super) fn window(
             }
             if let Some(image) = next {
                 current = image;
+            }
+            if let Some(shared) = &shared {
+                // AI 操作をオンにした直後は、次の更新を待たずに今の画面を渡す。
+                shared.offer(&current);
+            }
+            if !agent_pixels
+                && current.video.is_some()
+                && let Some(agent) = &agent
+                && agent.enabled().load(Ordering::Relaxed)
+            {
+                // GPU の画面からは画素を取れないので、この接続では通常の方式に切り替える。
+                agent_pixels = true;
+                ruvnc::log_info!("AI control: switching from GPU video to regular encoding");
+                frames.request_gpu_fallback();
+                remote.request_full_update(current.width, current.height)?;
             }
             let (sent, received) = traffic.bytes();
             let elapsed = sample.elapsed().as_secs_f64();
@@ -792,6 +827,8 @@ pub(super) fn window(
                     )
                 } else if let Some((text, _)) = &notice {
                     format!("{title}  {text}")
+                } else if agent.as_ref().is_some_and(Agent::active) {
+                    format!("{title}  [AI が操作中]")
                 } else {
                     title.clone()
                 };
@@ -840,6 +877,7 @@ pub(super) fn window(
         Ok(())
     })();
     controls.release(&remote);
+    drop(agent);
     drop(frames);
     drop(sharing);
     if let Some(transfer) = transferring {
@@ -931,7 +969,12 @@ struct ClipboardSharing {
 }
 
 impl ClipboardSharing {
-    fn start(client: &mut Client, enabled: bool, view_only: bool) -> Option<Self> {
+    fn start(
+        client: &mut Client,
+        enabled: bool,
+        view_only: bool,
+        inbox: std::sync::Arc<Inbox>,
+    ) -> Option<Self> {
         use ruvnc::rfb::LocalClipboard;
         use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering, mpsc};
         use std::time::Duration;
@@ -945,6 +988,7 @@ impl ClipboardSharing {
         let (receiving, local) = (enabled.clone(), hub.clone());
         client.on_clipboard(move |text| {
             if receiving.load(Ordering::Relaxed) {
+                inbox.receive(&text);
                 local.set_text(id, text);
             }
         });

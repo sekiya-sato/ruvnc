@@ -1,3 +1,5 @@
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod agent;
 #[cfg(windows)]
 mod file_mode;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -14,7 +16,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::config::{ClientConfig, ClientSection, Config};
+use crate::config::{DEFAULT_TARGET, ClientConfig, ClientSection, Config};
 use ruvnc::rfb::{Client, ClientOptions};
 
 pub fn run(
@@ -33,10 +35,16 @@ pub fn run(
     };
     if matches!(target_override.as_deref(), Some("-h" | "--help")) {
         println!(
-            "ruvnc client [host[:display] | host::port] [--encoding auto|raw|zrle|tight|gpu] [--quality 0-9 | --lossless] [--adaptive-quality|--no-adaptive-quality] [--min-quality 0-9] [--stats|--no-stats] [--log-file FILE] [--password PASSWORD] [--view-only|--no-view-only] [--clipboard|--no-clipboard] [--snapshot FILE.ppm]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--audio [--audio-port PORT] [--video-delay off|auto|auto-bt-small|auto-bt-medium|auto-bt-large|MS] | --no-audio] [--update-signature FILE | --update-server]\nWake-on-LAN: --wake MAC | --no-wake"
+            "ruvnc client [NAME | host[:display] | host::port] [--encoding auto|raw|zrle|tight|gpu] [--quality 0-9 | --lossless] [--adaptive-quality|--no-adaptive-quality] [--min-quality 0-9] [--stats|--no-stats] [--log-file FILE] [--password PASSWORD] [--view-only|--no-view-only] [--clipboard|--no-clipboard] [--name NAME] [--mcp|--no-mcp] [--snapshot FILE.ppm]\nTLS: --tls-ca FILE --tls-cert FILE --tls-key FILE [--audio [--audio-port PORT] [--video-delay off|auto|auto-bt-small|auto-bt-medium|auto-bt-large|MS] | --no-audio] [--update-signature FILE | --update-server]\nWake-on-LAN: --wake MAC | --no-wake\nNAME is the name of an entry in client.connections. --mcp lets AI tools control this viewer through \"ruvnc mcp\"."
         );
         return Ok(());
     }
+    // 設定にない接続先か。引数で接続先を書かなければ、設定の接続先を使う。
+    let unlisted = !config.as_ref().is_some_and(|section| {
+        target_override
+            .as_deref()
+            .is_none_or(|target| configured(section, target))
+    });
     let Some(config) = select_configuration(config, target_override.as_deref())? else {
         return Ok(());
     };
@@ -44,10 +52,10 @@ pub fn run(
     ruvnc::transfer::mark_viewer_started();
     #[cfg(windows)]
     let remember_target = target_override.is_none();
-    let profile_name = config.name.filter(|name| !name.trim().is_empty());
-    let target = target_override
-        .or(config.target)
-        .unwrap_or_else(|| "127.0.0.1".to_owned());
+    let mut profile_name = config.name.filter(|name| !name.trim().is_empty());
+    let target = config
+        .target
+        .unwrap_or_else(|| DEFAULT_TARGET.to_owned());
     let mut snapshot = None;
     let mut view_only = config.view_only;
     let mut clipboard = config.clipboard.unwrap_or(true);
@@ -69,6 +77,7 @@ pub fn run(
             .unwrap_or(ClientOptions::default().min_quality),
     };
     let mut stats = config.stats;
+    let mut mcp = config.mcp;
     let mut log_file = config.log_file;
     let mut password = config.password;
     let mut tls = ruvnc::session::TlsFiles::from(config.tls);
@@ -106,6 +115,9 @@ pub fn run(
             "--log-file" => log_file = Some(args.next().ok_or("missing log file")?.into()),
             "--stats" => stats = true,
             "--no-stats" => stats = false,
+            "--name" => profile_name = Some(args.next().ok_or("missing connection name")?),
+            "--mcp" => mcp = true,
+            "--no-mcp" => mcp = false,
             "--password" => password = Some(args.next().ok_or("missing VNC password")?),
             "--tls-ca" => tls.ca = Some(args.next().ok_or("missing TLS CA")?.into()),
             "--tls-cert" => tls.cert = Some(args.next().ok_or("missing TLS certificate")?.into()),
@@ -149,6 +161,9 @@ pub fn run(
     }
     Config::log_ignored(ignored);
     let (host, port) = target_address(&target)?;
+    if mcp && unlisted && snapshot.is_none() && !update_now {
+        approve(&target)?;
+    }
     let wake_wait = config.wake_wait.unwrap_or(wake::DEFAULT_WAIT);
     if !(1..=wake::MAX_WAIT).contains(&wake_wait) {
         return Err(format!("wake_wait must be 1–{} seconds", wake::MAX_WAIT).into());
@@ -209,7 +224,8 @@ pub fn run(
         "ruVNC  Server {server_version}  Client {}",
         env!("CARGO_PKG_VERSION")
     );
-    let title = window_title(&server_version, profile_name.as_deref().unwrap_or(&target));
+    let connection = profile_name.as_deref().unwrap_or(&target);
+    let title = window_title(&server_version, connection);
     client.update(false)?;
     let (width, height) = (client.width, client.height);
     ruvnc::log_info!("Connected: {width}x{height} RFB framebuffer | {versions}");
@@ -262,6 +278,7 @@ pub fn run(
             windows::ViewerSession {
                 host,
                 port,
+                connection,
                 title,
                 versions,
                 server_version,
@@ -271,6 +288,7 @@ pub fn run(
                 video_delay,
                 video_delay_media_only,
                 clipboard,
+                mcp,
                 stats,
                 update_peer,
                 transfer,
@@ -287,7 +305,7 @@ pub fn run(
             video_delay,
             video_delay_media_only,
         );
-        portable::window(client, &title, view_only, stats)
+        portable::window(client, connection, &title, view_only, mcp, stats)
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
@@ -296,6 +314,7 @@ pub fn run(
             versions,
             view_only,
             clipboard,
+            mcp,
             audio_peer,
             transfer,
             video_delay,
@@ -313,9 +332,17 @@ fn select_configuration(
     config: Option<ClientSection>,
     target: Option<&str>,
 ) -> Result<Option<ClientConfig>, Box<dyn std::error::Error>> {
+    // 起動引数の接続先は、設定の接続先より優先する。
+    let given = |config: ClientConfig| ClientConfig {
+        target: target.map(str::to_owned).or(config.target.clone()),
+        ..config
+    };
     let mut choices = match config {
-        None => return Ok(Some(ClientConfig::default())),
-        Some(ClientSection::Single(client)) => return Ok(Some(*client)),
+        None => return Ok(Some(given(ClientConfig::default()))),
+        Some(ClientSection::Single(client)) if target.is_some_and(|name| named(&client, name)) => {
+            return Ok(Some(*client));
+        }
+        Some(ClientSection::Single(client)) => return Ok(Some(given(*client))),
         Some(ClientSection::Multiple(profiles)) => profiles.connections,
     };
     if choices.is_empty() {
@@ -330,13 +357,17 @@ fn select_configuration(
         addresses.push(target_address(address)?);
     }
     if let Some(target) = target {
+        if let Some(index) = choices.iter().position(|entry| named(entry, target)) {
+            return Ok(Some(choices.remove(index)));
+        }
         let (host, port) = target_address(target)?;
         let position = addresses
             .iter()
             .position(|(name, number)| host.eq_ignore_ascii_case(name) && port == *number);
-        return Ok(Some(position.map_or_else(ClientConfig::default, |index| {
-            choices.remove(index)
-        })));
+        return Ok(Some(given(position.map_or_else(
+            ClientConfig::default,
+            |index| choices.remove(index),
+        ))));
     }
     if choices.len() == 1 {
         return Ok(choices.pop());
@@ -355,11 +386,7 @@ fn select_configuration(
                 } else {
                     "VNC"
                 };
-                let label = config
-                    .name
-                    .as_deref()
-                    .filter(|name| !name.trim().is_empty())
-                    .unwrap_or(address);
+                let label = config.label();
                 format!("{label}\n{address}  ·  {protocol}")
             })
             .collect::<Vec<_>>();
@@ -370,6 +397,58 @@ fn select_configuration(
     }
     #[cfg(not(windows))]
     Err("give the target explicitly when multiple connections are configured".into())
+}
+
+/// 設定に、この接続名か接続先があるか。
+pub(crate) fn configured(section: &ClientSection, target: &str) -> bool {
+    let address = target_address(target).ok();
+    section.connections().iter().any(|entry| {
+        named(entry, target)
+            || address.is_some_and(|(host, port)| {
+                target_address(entry.target.as_deref().unwrap_or(DEFAULT_TARGET))
+                    .is_ok_and(|(own, number)| host.eq_ignore_ascii_case(own) && port == number)
+            })
+    })
+}
+
+/// 起動引数の接続先として使えるか。
+pub(crate) fn check_target(target: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if target.starts_with('-') || target.contains(|c: char| c.is_control() || c.is_whitespace()) {
+        return Err("invalid connection target".into());
+    }
+    target_address(target).map(drop)
+}
+
+/// 設定にない接続先を AI 操作つきで開く前に、必ず利用者の承認を得る。省略する方法は設けない。
+#[cfg(windows)]
+fn approve(target: &str) -> io::Result<()> {
+    let message = format!(
+        "設定 (ruvnc.json) にない接続先へ接続し、AI (MCP) による操作を許可しようとしています。\n\n接続先: {target}\n\n画面の内容が AI に送られ、キーボードとマウスの操作ができるようになります。心当たりがなければ「いいえ」を選んでください。\n\n接続を許可しますか？"
+    );
+    if ruvnc::platform::windows::confirm(&message) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the user declined AI control of a target that is not in ruvnc.json",
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+fn approve(_target: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "AI control of a target that is not in ruvnc.json needs approval, which is only available on Windows; add the target to ruvnc.json",
+    ))
+}
+
+/// 設定の接続名 `name` を指定されたか。
+fn named(config: &ClientConfig, name: &str) -> bool {
+    config
+        .name
+        .as_deref()
+        .is_some_and(|own| !own.trim().is_empty() && own.trim() == name.trim())
 }
 
 /// Window title: app name, server/client versions, then the connection's name or target.
@@ -444,4 +523,46 @@ fn write_ppm(path: &Path, width: u16, height: u16, pixels: &[u32]) -> io::Result
         file.write_all(&pixel.to_be_bytes()[1..])?;
     }
     file.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn select(json: &str, target: &str) -> ClientConfig {
+        let section = serde_json::from_str(json).unwrap();
+        select_configuration(Some(section), Some(target))
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_connection_can_be_chosen_by_name_or_address() {
+        let list = r#"{ "connections": [
+            { "name": "作業 PC", "target": "192.0.2.10::5901", "quality": 3 },
+            { "name": "b", "target": "192.0.2.11", "mcp": true }
+        ] }"#;
+        let named = select(list, "作業 PC");
+        assert_eq!(named.target.as_deref(), Some("192.0.2.10::5901"));
+        assert_eq!(named.quality, Some(3));
+        let addressed = select(list, "192.0.2.11:0");
+        assert_eq!(addressed.target.as_deref(), Some("192.0.2.11:0"));
+        assert!(addressed.mcp);
+        let other = select(list, "192.0.2.12");
+        assert_eq!(other.target.as_deref(), Some("192.0.2.12"));
+        assert_eq!((other.name, other.quality), (None, None));
+        // 一覧にない接続先を AI 操作つきで開くときは、承認が要る。
+        let section: ClientSection = serde_json::from_str(list).unwrap();
+        for listed in ["作業 PC", "192.0.2.10::5901", "192.0.2.11"] {
+            assert!(configured(&section, listed), "{listed}");
+        }
+        for other in ["192.0.2.10", "192.0.2.12", "c"] {
+            assert!(!configured(&section, other), "{other}");
+        }
+        assert!(check_target("--mcp").is_err() && check_target("a b").is_err());
+
+        let single = r#"{ "name": "one", "target": "192.0.2.10" }"#;
+        assert_eq!(select(single, "one").target.as_deref(), Some("192.0.2.10"));
+        assert_eq!(select(single, "two").target.as_deref(), Some("two"));
+    }
 }
