@@ -11,9 +11,10 @@ use windows::Win32::{
     Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, ClientToScreen,
         DIB_RGB_COLORS, EndPaint, ExcludeClipRect, FillRect, GetDC, GetMonitorInfoW,
-        GetStockObject, HALFTONE, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-        PAINTSTRUCT, PtInRect, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
-        RedrawWindow, SRCCOPY, ScreenToClient, SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
+        GetStockObject, HALFTONE, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+        MONITORINFO, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT, PtInRect, RDW_ALLCHILDREN,
+        RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, SRCCOPY, ScreenToClient,
+        SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
     },
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
@@ -258,6 +259,8 @@ struct State {
     /// 説明を出している項目と、出す予定の項目 (メニューの ID)。
     tip_shown: Option<usize>,
     tip_pending: Option<usize>,
+    /// 閉じる直前のウィンドウの位置。
+    last_placement: Option<Placement>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -362,15 +365,16 @@ impl OriginalViewport {
 }
 
 /// 接続先を選ぶ。`wake` が真の行には WOL ボタンを置き、押すと画面を開いたまま `send` を呼んで、
-/// 返された結果を表示する。
+/// 返された結果を表示する。`last` は前に選んだ行で、最初に選んでおく。
 pub fn choose_connection(
     labels: &[String],
     wake: &[bool],
+    last: Option<usize>,
     send: &dyn Fn(usize) -> String,
 ) -> io::Result<Option<usize>> {
     const PAGE_SIZE: usize = 8;
     let pages = labels.len().div_ceil(PAGE_SIZE);
-    let mut page = 0;
+    let mut page = last.unwrap_or_default() / PAGE_SIZE;
     loop {
         let first = page * PAGE_SIZE;
         let mut buttons: Vec<_> = labels
@@ -404,6 +408,9 @@ pub fn choose_connection(
             "接続先を選択",
             &page_text,
             &buttons,
+            last.and_then(|last| last.checked_sub(first))
+                .filter(|&row| row < PAGE_SIZE)
+                .map_or(0, |row| 200 + row as i32),
             Some(&wake_page),
         )?;
         match selected {
@@ -503,6 +510,88 @@ pub fn fit_to_work_area(window: &Window, width: u16, height: u16) -> io::Result<
         )
     }
     .map_err(io::Error::other)
+}
+
+/// ウィンドウの位置と大きさ。最大化や最小化を解いたときの値。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Placement {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub maximized: bool,
+}
+
+impl Placement {
+    /// タイトルバーをつかめる位置にあるか。モニターを外した後などに、画面の外へ出さない。
+    fn reachable(&self) -> bool {
+        const EDGE: i32 = 60;
+        const TITLE: i32 = 32;
+        let size = [self.right, self.bottom]
+            .into_iter()
+            .zip([self.left, self.top])
+            .all(|(end, start)| end.checked_sub(start).is_some_and(|size| size > 2 * EDGE));
+        let title = RECT {
+            left: self.left.saturating_add(EDGE),
+            top: self.top,
+            right: self.right.saturating_sub(EDGE),
+            bottom: self.top.saturating_add(TITLE),
+        };
+        size && !unsafe { MonitorFromRect(&title, MONITOR_DEFAULTTONULL) }.is_invalid()
+    }
+}
+
+fn placement(hwnd: HWND) -> Option<Placement> {
+    let mut found = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetWindowPlacement(hwnd, &mut found) }.ok()?;
+    let shown = found.showCmd as i32;
+    let RECT {
+        left,
+        top,
+        right,
+        bottom,
+    } = found.rcNormalPosition;
+    Some(Placement {
+        left,
+        top,
+        right,
+        bottom,
+        maximized: shown == SW_SHOWMAXIMIZED.0
+            || shown == SW_SHOWMINIMIZED.0 && found.flags.contains(WPF_RESTORETOMAXIMIZED),
+    })
+}
+
+/// 前の位置に戻す。今の画面の外なら何もしない。
+pub fn restore_placement(window: &Window, saved: Placement) {
+    if !saved.reachable() {
+        return;
+    }
+    let hwnd = HWND(window.get_window_handle());
+    let target = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        showCmd: if saved.maximized {
+            SW_SHOWMAXIMIZED.0
+        } else {
+            SW_SHOWNORMAL.0
+        } as u32,
+        rcNormalPosition: RECT {
+            left: saved.left,
+            top: saved.top,
+            right: saved.right,
+            bottom: saved.bottom,
+        },
+        ..Default::default()
+    };
+    // 拡大率の違うモニターへ移ると大きさが変わることがあるので、移った後にもう一度合わせる。
+    for _ in 0..2 {
+        let _ = unsafe { SetWindowPlacement(hwnd, &target) };
+        if placement(hwnd) == Some(saved) {
+            break;
+        }
+    }
 }
 
 /// ウィンドウに合わせて縦横比を保ったときの、原寸に対する倍率 (%)。
@@ -640,6 +729,7 @@ impl Controls {
             tooltip: Tooltip::new(hwnd),
             tip_shown: None,
             tip_pending: None,
+            last_placement: None,
         });
         let menu = unsafe { CreateMenu() }.map_err(io::Error::other)?;
         let setup = (|| -> windows::core::Result<()> {
@@ -765,6 +855,27 @@ impl Controls {
             }
             let _ = DrawMenuBar(self.hwnd);
         }
+    }
+
+    /// 前の接続の原寸表示と「最前面に固定」に戻す。
+    pub fn restore_view(&mut self, original: bool, topmost: bool) {
+        self.state.original = original;
+        if topmost != self.state.topmost {
+            self.state.toggle_topmost(self.hwnd);
+        }
+    }
+
+    pub fn original(&self) -> bool {
+        self.state.original
+    }
+
+    pub fn topmost(&self) -> bool {
+        self.state.topmost
+    }
+
+    /// ウィンドウの位置。閉じた後は、閉じる直前の位置。
+    pub fn placement(&self) -> Option<Placement> {
+        placement(self.hwnd).or(self.state.last_placement)
     }
 
     pub fn take_command(&mut self) -> Option<Command> {
@@ -898,8 +1009,9 @@ impl Controls {
         &self,
         peer: Arc<crate::transfer::FilePeer>,
         warning: super::SizeWarning,
+        folders: Arc<Mutex<super::TransferFolders>>,
     ) -> io::Result<DialogTask<io::Result<Option<super::Transfer>>>> {
-        self.dialog(move |owner| super::file_dialog::choose(owner, &peer, warning))
+        self.dialog(move |owner| super::file_dialog::choose(owner, &peer, warning, &folders))
     }
 
     /// ファイル転送モードがオンか。
@@ -1573,6 +1685,8 @@ unsafe extern "system" fn callback(
     // Windows invokes this on the viewer's UI thread. The subclass is removed before State is freed.
     let state = unsafe { &mut *(reference as *mut State) };
     match message {
+        // この後ウィンドウが破棄され、位置を調べられなくなる。
+        WM_CLOSE => state.last_placement = placement(hwnd),
         WM_MEASUREITEM => {
             // Menus send the item through lparam and 0 in wparam.
             let item = unsafe { &mut *(lparam.0 as *mut MEASUREITEMSTRUCT) };
@@ -1956,6 +2070,20 @@ mod tests {
         // 押している間にほかのウィンドウへ移っても、離したことは横取りして接続先へ送る。
         assert!(hook.grab(VK_A, 0x1e, true, true, false));
         assert!(!hook.grab(VK_A, 0x1e, false, false, false));
+    }
+
+    #[test]
+    fn a_window_far_outside_the_screens_is_not_restored() {
+        let at = |left, top| super::Placement {
+            left,
+            top,
+            right: left + 800,
+            bottom: top + 600,
+            maximized: false,
+        };
+        assert!(at(0, 0).reachable());
+        assert!(!at(1_000_000, 0).reachable());
+        assert!(!at(0, -1_000_000).reachable());
     }
 
     #[test]

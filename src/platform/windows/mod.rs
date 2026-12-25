@@ -20,7 +20,7 @@ pub use capture::Capture;
 pub use clipboard::{
     ClipboardHub, clipboard_has_files, clipboard_hub, clipboard_sequence, read_clipboard_files, write_clipboard_files,
 };
-pub use file_dialog::{SizeWarning, Transfer, confirm_clipboard, format_bytes};
+pub use file_dialog::{SizeWarning, Transfer, TransferFolders, confirm_clipboard, format_bytes};
 pub use modeless::DialogTask;
 pub(crate) use input::virtual_key;
 pub use input::{

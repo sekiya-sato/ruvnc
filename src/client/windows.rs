@@ -7,6 +7,7 @@ use ruvnc::remote::Client;
 use super::agent::{Agent, Inbox};
 use super::file_mode::{self, Step};
 use super::frames::{Frame, FrameStream};
+use super::memory;
 
 /// A turn of the viewer loop this long means a menu or dialog held it.
 const STALLED_TURN: std::time::Duration = std::time::Duration::from_millis(250);
@@ -174,6 +175,8 @@ pub(super) struct ViewerSession<'a> {
     pub(super) stats: bool,
     pub(super) update_peer: Option<ruvnc::update::UpdatePeer>,
     pub(super) transfer: Option<ruvnc::transfer::FilePeer>,
+    /// 前の接続で覚えた設定。
+    pub(super) remembered: memory::Settings,
 }
 
 pub(super) fn window(
@@ -198,6 +201,7 @@ pub(super) fn window(
         stats,
         update_peer,
         transfer,
+        remembered,
     } = session;
     use minifb::{ScaleMode, Window, WindowOptions};
     use ruvnc::platform::windows::{
@@ -206,7 +210,7 @@ pub(super) fn window(
         video::Presenter,
         viewer::{
             Command, Controls, MenuItems, enable_smooth_scaling, fit_to_work_area,
-            set_application_icon, sync_framebuffer_viewport,
+            restore_placement, set_application_icon, sync_framebuffer_viewport,
         },
     };
     use std::sync::Arc;
@@ -281,6 +285,25 @@ pub(super) fn window(
     let mut cursor = RemoteCursor::install(&window)?;
     cursor.show(current.cursor.clone())?;
     fit_to_work_area(&window, current.width, current.height)?;
+    if let Some(placement) = remembered.window {
+        restore_placement(&window, placement);
+    }
+    controls.restore_view(
+        remembered.original_size.unwrap_or_default(),
+        remembered.topmost.unwrap_or_default(),
+    );
+    let settings = |controls: &Controls| memory::Settings {
+        video_delay: video_delay.as_ref().map(|delay| delay.choice().to_string()),
+        video_delay_media_only: video_delay.as_ref().map(|delay| delay.media_only()),
+        clipboard: sharing
+            .as_ref()
+            .map(|sharing| sharing.enabled.load(Ordering::Relaxed)),
+        topmost: Some(controls.topmost()),
+        original_size: Some(controls.original()),
+        window: controls.placement(),
+    };
+    let mut recorder = memory::Recorder::new(connection, settings(&controls));
+    let folders = Arc::new(std::sync::Mutex::new(recorder.folders()));
     // 待つのは FrameStream::wait で行う。minifb の待ちは、受け取った入力を送る前に眠る。
     window.set_target_fps(0);
     sync_framebuffer_viewport(&window);
@@ -576,7 +599,7 @@ pub(super) fn window(
                 {
                     if let Some(peer) = transfer.clone() {
                         let warning = size_warning(transfer_warn, &current);
-                        match controls.choose_transfer(peer.clone(), warning) {
+                        match controls.choose_transfer(peer.clone(), warning, folders.clone()) {
                             Ok(task) => dialog = Some(Dialog::Transfer(task, peer)),
                             Err(error) => controls.show_info("ruVNC File", &error.to_string()),
                         }
@@ -777,19 +800,23 @@ pub(super) fn window(
             }
             if dialog.as_ref().is_some_and(Dialog::is_finished) {
                 match dialog.take().unwrap() {
-                    Dialog::Transfer(task, peer) => match task.join()? {
-                        Ok(Some(task)) => {
-                            progress.store(0, Ordering::Relaxed);
-                            progress_total = task.total_bytes();
-                            preparing = false;
-                            let counter = progress.clone();
-                            transferring = Some(std::thread::spawn(move || {
-                                task.run(&peer, counter).map(Step::Summary)
-                            }))
+                    Dialog::Transfer(task, peer) => {
+                        let chosen = task.join()?;
+                        recorder.save_folders(&folders);
+                        match chosen {
+                            Ok(Some(task)) => {
+                                progress.store(0, Ordering::Relaxed);
+                                progress_total = task.total_bytes();
+                                preparing = false;
+                                let counter = progress.clone();
+                                transferring = Some(std::thread::spawn(move || {
+                                    task.run(&peer, counter).map(Step::Summary)
+                                }))
+                            }
+                            Ok(None) => (),
+                            Err(error) => controls.show_info("ruVNC File", &error.to_string()),
                         }
-                        Ok(None) => (),
-                        Err(error) => controls.show_info("ruVNC File", &error.to_string()),
-                    },
+                    }
                     Dialog::Clipboard(task) => match task.join()? {
                         (Ok(true), clip) => {
                             if let Some(peer) = transfer.clone() {
@@ -817,6 +844,7 @@ pub(super) fn window(
             }
             if title_checked.elapsed() >= TITLE_INTERVAL {
                 title_checked = Instant::now();
+                recorder.observe(settings(&controls));
                 if notice
                     .as_ref()
                     .is_some_and(|(_, since)| since.elapsed() >= NOTICE_TIME)
@@ -879,6 +907,7 @@ pub(super) fn window(
         }
         Ok(())
     })();
+    recorder.finish(settings(&controls));
     controls.release(&remote);
     drop(agent);
     // 離したキーとボタンが届いてから切る。

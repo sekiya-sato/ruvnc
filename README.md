@@ -122,6 +122,8 @@ claude mcp add --scope user --transport stdio ruvnc -- C:\ruvnc\ruvnc.exe mcp
 
 設定は、EXE と同じフォルダーの `ruvnc.json` にまとめて書けます。接続先を複数登録すると、起動時の選択画面で選べます。`wake_mac` に接続先 PC の MAC アドレスを書くと、その行に WOL ボタンが出ます。
 
+映像遅延、最前面に固定、ウィンドウの位置、ファイル転送のフォルダーなど、画面で変えた設定は接続先ごとに `%USERPROFILE%\.ruvnc\client-state.json` へ保存し、次の接続で使います。詳しくは[利用ガイド](docs/readme_detail.md#ビューアーが覚える設定)を参照してください。
+
 ```json
 {
   "client": {

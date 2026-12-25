@@ -7,6 +7,8 @@ mod frames;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod portable;
 #[cfg(windows)]
+mod memory;
+#[cfg(windows)]
 mod wake;
 #[cfg(windows)]
 mod windows;
@@ -62,7 +64,10 @@ pub fn run(
     let mut protocol = config.protocol;
     let mut snapshot = None;
     let mut view_only = config.view_only;
-    let mut clipboard = config.clipboard.unwrap_or(true);
+    // 起動引数で決めた値。前の接続で覚えた値より優先する。
+    let mut clipboard = None;
+    let mut video_delay = None;
+    let mut video_delay_media_only = None;
     let mut options = ClientOptions {
         encoding: config
             .encoding
@@ -88,13 +93,12 @@ pub fn run(
     let mut tls = ruvnc::session::TlsFiles::from(config.tls);
     let mut audio = config.audio;
     let mut audio_port = config.audio_port;
-    let mut video_delay = config
+    let configured_delay = config
         .video_delay
         .as_ref()
         .map(|value| value.choice())
         .transpose()?
         .unwrap_or_default();
-    let mut video_delay_media_only = config.video_delay_media_only;
     let mut signature = config.update_signature;
     let mut update_now = false;
     #[cfg(windows)]
@@ -140,17 +144,19 @@ pub fn run(
                 audio_port = None;
             }
             "--audio-port" => audio_port = Some(args.next().ok_or("missing audio port")?.parse()?),
-            "--video-delay" => video_delay = args.next().ok_or("missing video delay")?.parse()?,
-            "--video-delay-media-only" => video_delay_media_only = true,
-            "--no-video-delay-media-only" => video_delay_media_only = false,
+            "--video-delay" => {
+                video_delay = Some(args.next().ok_or("missing video delay")?.parse()?)
+            }
+            "--video-delay-media-only" => video_delay_media_only = Some(true),
+            "--no-video-delay-media-only" => video_delay_media_only = Some(false),
             "--update-signature" => {
                 signature = Some(args.next().ok_or("missing release signature")?.into())
             }
             "--update-server" => update_now = true,
             "--view-only" => view_only = true,
             "--no-view-only" => view_only = false,
-            "--clipboard" => clipboard = true,
-            "--no-clipboard" => clipboard = false,
+            "--clipboard" => clipboard = Some(true),
+            "--no-clipboard" => clipboard = Some(false),
             "--snapshot" => snapshot = Some(args.next().ok_or("missing snapshot path")?),
             other => return Err(format!("unknown argument: {other}").into()),
         }
@@ -158,6 +164,24 @@ pub fn run(
     if options.quality.is_some_and(|value| value > 9) || options.min_quality > 9 {
         return Err("quality and min_quality must be 0–9".into());
     }
+    #[cfg(windows)]
+    let remembered = if snapshot.is_none() && !update_now {
+        memory::settings(profile_name.as_deref().unwrap_or(&target))
+    } else {
+        memory::Settings::default()
+    };
+    #[cfg(windows)]
+    {
+        clipboard = clipboard.or(remembered.clipboard);
+        video_delay = video_delay.or(remembered
+            .video_delay
+            .as_deref()
+            .and_then(|value| value.parse().ok()));
+        video_delay_media_only = video_delay_media_only.or(remembered.video_delay_media_only);
+    }
+    let clipboard = clipboard.or(config.clipboard).unwrap_or(true);
+    let video_delay = video_delay.unwrap_or(configured_delay);
+    let video_delay_media_only = video_delay_media_only.unwrap_or(config.video_delay_media_only);
     if let Some(path) = &log_file {
         ruvnc::log::set_file(path)?;
         ruvnc::log_info!(
@@ -313,6 +337,7 @@ pub fn run(
                 stats,
                 update_peer,
                 transfer,
+                remembered,
             },
         )
     }
@@ -435,8 +460,13 @@ fn select_configuration(
                 Err(error) => format!("{} に WOL を送信できません: {error}", config.label()),
             }
         };
+        let last = memory::last_connection()
+            .and_then(|name| choices.iter().position(|config| config.label() == name));
         let selected =
-            ruvnc::platform::windows::viewer::choose_connection(&labels, &wake, &send)?;
+            ruvnc::platform::windows::viewer::choose_connection(&labels, &wake, last, &send)?;
+        if let Some(index) = selected {
+            memory::save_last_connection(choices[index].label());
+        }
         Ok(selected.map(|index| choices.remove(index)))
     }
     #[cfg(not(windows))]

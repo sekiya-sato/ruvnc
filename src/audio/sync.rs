@@ -103,6 +103,20 @@ impl DelayChoice {
     }
 }
 
+impl std::fmt::Display for DelayChoice {
+    /// 設定に書く形。`parse` で元に戻せる。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Off => f.write_str("off"),
+            Self::Auto(Bluetooth::None) => f.write_str("auto"),
+            Self::Auto(Bluetooth::Small) => f.write_str("auto-bt-small"),
+            Self::Auto(Bluetooth::Medium) => f.write_str("auto-bt-medium"),
+            Self::Auto(Bluetooth::Large) => f.write_str("auto-bt-large"),
+            Self::Fixed(ms) => write!(f, "{ms}"),
+        }
+    }
+}
+
 impl std::str::FromStr for DelayChoice {
     type Err = String;
 
@@ -265,6 +279,17 @@ impl AutoDelay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_written_choice_reads_back() {
+        let auto = Bluetooth::ALL.map(DelayChoice::Auto);
+        for choice in [DelayChoice::Off, DelayChoice::Fixed(250)]
+            .into_iter()
+            .chain(auto)
+        {
+            assert_eq!(choice.to_string().parse(), Ok(choice));
+        }
+    }
 
     #[test]
     fn choices_round_trip_through_the_shared_state() {

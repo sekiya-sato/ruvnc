@@ -4,8 +4,8 @@ use std::{
     ffi::OsString,
     io,
     os::windows::ffi::OsStringExt,
-    path::PathBuf,
-    sync::{Arc, atomic::AtomicU64},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError, atomic::AtomicU64},
 };
 use windows::{
     Win32::{
@@ -20,8 +20,8 @@ use windows::{
                 TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW, TaskDialogIndirect,
             },
             Shell::{
-                FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
-                SIGDN_FILESYSPATH,
+                FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem,
+                SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
             },
         },
     },
@@ -45,6 +45,23 @@ impl Transfer {
     pub fn total_bytes(&self) -> u64 {
         self.plan.total_bytes()
     }
+}
+
+/// 前に選んだフォルダー。次に選ぶときの初期値に使う。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TransferFolders {
+    /// 接続先の、送信先のフォルダー。
+    pub remote_send: Option<String>,
+    /// 接続先の、受信するファイルを選んだフォルダー。
+    pub remote_receive: Option<String>,
+    /// 手元の、送信するものを選んだフォルダー。
+    pub local_send: Option<String>,
+    /// 手元の、受信先のフォルダー。
+    pub local_receive: Option<String>,
+}
+
+fn text(path: Option<&Path>) -> Option<String> {
+    Some(path?.to_str()?.to_owned())
 }
 
 /// 大きい転送を始める前に確かめるための目安。
@@ -157,7 +174,10 @@ pub(super) fn choose(
     hwnd: HWND,
     peer: &FilePeer,
     warning: SizeWarning,
+    folders: &Mutex<TransferFolders>,
 ) -> io::Result<Option<Transfer>> {
+    let folders = || folders.lock().unwrap_or_else(PoisonError::into_inner);
+    let start = folders().clone();
     let mut session = peer.session()?;
     let (plan, confirmed) = match dialog(
         hwnd,
@@ -188,31 +208,45 @@ pub(super) fn choose(
                 )?;
                 return Ok(None);
             }
-            let Some(directory) = remote_folder(hwnd, &mut session)? else {
+            let Some(directory) = remote_folder(hwnd, &mut session, start.remote_send.as_deref())?
+            else {
                 return Ok(None);
             };
+            folders().remote_send = Some(directory.clone());
+            let initial = start.local_send.as_deref();
             let locals = if choice == SEND_FOLDER {
-                pick_folder(hwnd, "送信するフォルダー")?
+                pick_folder(hwnd, "送信するフォルダー", initial)?
                     .into_iter()
                     .collect()
             } else {
-                open_files(hwnd)?
+                open_files(hwnd, initial)?
             };
-            if locals.is_empty() {
+            let Some(first) = locals.first() else {
                 return Ok(None);
+            };
+            if let Some(parent) = text(first.parent()) {
+                folders().local_send = Some(parent);
             }
             (Plan::send(&mut session, &directory, &locals)?, false)
         }
         RECEIVE => {
-            let selection = remote_selection(hwnd, &mut session)?;
+            let (selection, directory) =
+                remote_selection(hwnd, &mut session, start.remote_receive.as_deref())?;
+            if directory.is_some() {
+                folders().remote_receive = directory;
+            }
+            let initial = start.local_receive.as_deref();
             match selection.as_slice() {
                 [] => return Ok(None),
                 [item] if !item.folder => {
                     // 1 ファイルなら名前を付けて保存する。上書きは保存ダイアログで確認する。
                     let name = item.path.rsplit('\\').next().unwrap_or_default();
-                    let Some(local) = save_file(hwnd, name)? else {
+                    let Some(local) = save_file(hwnd, name, initial)? else {
                         return Ok(None);
                     };
+                    if let Some(parent) = text(local.parent()) {
+                        folders().local_receive = Some(parent);
+                    }
                     let plan = Plan::receive_as(item.path.clone(), local, item.size);
                     // 上書きの確認は済んでいるが、大きいときは確かめる。
                     if plan.total_bytes() >= warning.threshold {
@@ -234,9 +268,13 @@ pub(super) fn choose(
                     (plan, true)
                 }
                 _ => {
-                    let Some(directory) = pick_folder(hwnd, "受信先のフォルダー")? else {
+                    let Some(directory) = pick_folder(hwnd, "受信先のフォルダー", initial)?
+                    else {
                         return Ok(None);
                     };
+                    if let Some(directory) = text(Some(&directory)) {
+                        folders().local_receive = Some(directory);
+                    }
                     (Plan::receive(&mut session, &selection, &directory)?, false)
                 }
             }
@@ -348,39 +386,75 @@ const TOGGLE_FOLDER: i32 = 105;
 const ENTRY: i32 = 200;
 
 /// サーバーの送信先フォルダーを選ぶ。
-fn remote_folder(hwnd: HWND, session: &mut FileSession<'_>) -> io::Result<Option<String>> {
-    match browse(hwnd, session, true)? {
+fn remote_folder(
+    hwnd: HWND,
+    session: &mut FileSession<'_>,
+    initial: Option<&str>,
+) -> io::Result<Option<String>> {
+    match browse(hwnd, session, true, initial)? {
         Browse::Folder(folder) => Ok(Some(folder)),
-        Browse::Selection(_) | Browse::Cancel => Ok(None),
+        Browse::Selection(..) | Browse::Cancel => Ok(None),
     }
 }
 
-/// サーバーから受信するファイルとフォルダーを選ぶ。
-fn remote_selection(hwnd: HWND, session: &mut FileSession<'_>) -> io::Result<Vec<RemoteItem>> {
-    match browse(hwnd, session, false)? {
-        Browse::Selection(selection) => Ok(selection),
-        Browse::Folder(_) | Browse::Cancel => Ok(Vec::new()),
+/// サーバーから受信するファイルとフォルダーを選ぶ。選び終えたときに開いていたフォルダーも返す。
+fn remote_selection(
+    hwnd: HWND,
+    session: &mut FileSession<'_>,
+    initial: Option<&str>,
+) -> io::Result<(Vec<RemoteItem>, Option<String>)> {
+    match browse(hwnd, session, false, initial)? {
+        Browse::Selection(selection, folder) => Ok((selection, Some(folder))),
+        Browse::Folder(_) | Browse::Cancel => Ok((Vec::new(), None)),
     }
 }
 
 enum Browse {
     Folder(String),
-    Selection(Vec<RemoteItem>),
+    /// 選んだものと、選び終えたときに開いていたフォルダー。
+    Selection(Vec<RemoteItem>, String),
     Cancel,
 }
 
-/// サーバーのフォルダーをたどる。`pick_folder` なら送信先のフォルダーを、
-/// そうでなければ受信するファイルとフォルダー (複数可) を選ぶ。
-fn browse(hwnd: HWND, session: &mut FileSession<'_>, pick_folder: bool) -> io::Result<Browse> {
+/// ドライブ一覧 (空文字) から `folder` までの、途中のフォルダー。
+fn trail_to(folder: &str) -> Vec<String> {
     let mut trail = vec![String::new()];
+    let mut parts = folder.split('\\').filter(|part| !part.is_empty());
+    if let Some(drive) = parts.next() {
+        let mut path = format!("{drive}\\");
+        trail.push(path.clone());
+        for part in parts {
+            path = format!("{}{part}", with_separator(&path));
+            trail.push(path.clone());
+        }
+    }
+    trail
+}
+
+/// サーバーのフォルダーをたどる。`pick_folder` なら送信先のフォルダーを、
+/// そうでなければ受信するファイルとフォルダー (複数可) を選ぶ。`initial` から始める。
+fn browse(
+    hwnd: HWND,
+    session: &mut FileSession<'_>,
+    pick_folder: bool,
+    initial: Option<&str>,
+) -> io::Result<Browse> {
+    let mut trail = trail_to(initial.unwrap_or_default());
+    // 前のフォルダーがなくなっていれば、開ける親まで黙って戻る。
+    let mut opening = true;
     // 選んだもの (パス, フォルダーか)。フォルダーを移っても残る。
     let mut selected: Vec<RemoteItem> = Vec::new();
     loop {
         let current = trail.last().unwrap().clone();
         let entries = match session.list(&current) {
-            Ok(entries) => entries,
+            Ok(entries) => {
+                opening = false;
+                entries
+            }
             Err(error) if trail.len() > 1 => {
-                dialog(hwnd, "フォルダーを開けません", &error.to_string(), &[])?;
+                if !opening {
+                    dialog(hwnd, "フォルダーを開けません", &error.to_string(), &[])?;
+                }
                 trail.pop();
                 continue;
             }
@@ -477,7 +551,9 @@ fn browse(hwnd: HWND, session: &mut FileSession<'_>, pick_folder: bool) -> io::R
                 &buttons,
             )? {
                 USE_FOLDER => return Ok(Browse::Folder(current)),
-                RECEIVE_SELECTED => return Ok(Browse::Selection(without_nested(selected))),
+                RECEIVE_SELECTED => {
+                    return Ok(Browse::Selection(without_nested(selected), current));
+                }
                 TOGGLE_FOLDER => toggle(&mut selected, current.clone(), true, 0),
                 PARENT => {
                     trail.pop();
@@ -528,15 +604,17 @@ fn without_nested(selected: Vec<RemoteItem>) -> Vec<RemoteItem> {
 }
 
 fn dialog(hwnd: HWND, heading: &str, content: &str, choices: &[(i32, String)]) -> io::Result<i32> {
-    command_dialog(hwnd, "ruVNC File", heading, content, choices, None)
+    command_dialog(hwnd, "ruVNC File", heading, content, choices, 0, None)
 }
 
+/// `default` は最初に選んでおく項目の ID。0 なら先頭。
 pub(super) fn command_dialog(
     hwnd: HWND,
     title: &str,
     heading: &str,
     content: &str,
     choices: &[(i32, String)],
+    default: i32,
     wake: Option<&WakePage>,
 ) -> io::Result<i32> {
     let title = wide(title);
@@ -567,6 +645,7 @@ pub(super) fn command_dialog(
         pszContent: PCWSTR(content.as_ptr()),
         pButtons: buttons.as_ptr(),
         cButtons: buttons.len() as u32,
+        nDefaultButton: default,
         pfCallback: wake.map(|_| super::wake_button::notify as _),
         lpCallbackData: wake.map_or(0, |page| std::ptr::from_ref(page) as isize),
         ..Default::default()
@@ -577,8 +656,16 @@ pub(super) fn command_dialog(
     Ok(selected)
 }
 
+/// 最初に開くフォルダー。なければ (なくなっていても) Windows の既定に任せる。
+fn initial_folder(folder: &Option<Vec<u16>>) -> PCWSTR {
+    folder
+        .as_ref()
+        .map_or_else(PCWSTR::null, |folder| PCWSTR(folder.as_ptr()))
+}
+
 /// 送信するファイルを選ぶ (複数可)。
-fn open_files(hwnd: HWND) -> io::Result<Vec<PathBuf>> {
+fn open_files(hwnd: HWND, initial: Option<&str>) -> io::Result<Vec<PathBuf>> {
+    let initial = initial.map(wide);
     let mut buffer = vec![0u16; 1 << 20];
     let title = wide("送信するファイル (複数選択可)");
     let mut options = OPENFILENAMEW {
@@ -586,6 +673,7 @@ fn open_files(hwnd: HWND) -> io::Result<Vec<PathBuf>> {
         hwndOwner: hwnd,
         lpstrFile: PWSTR(buffer.as_mut_ptr()),
         nMaxFile: buffer.len() as u32,
+        lpstrInitialDir: initial_folder(&initial),
         lpstrTitle: PCWSTR(title.as_ptr()),
         Flags: OFN_EXPLORER
             | OFN_NOCHANGEDIR
@@ -618,7 +706,8 @@ fn multi_select_paths(buffer: &[u16]) -> Vec<PathBuf> {
 }
 
 /// 受信するファイルの保存先を選ぶ。同じ名前のファイルがあれば上書きを確かめる。
-fn save_file(hwnd: HWND, name: &str) -> io::Result<Option<PathBuf>> {
+fn save_file(hwnd: HWND, name: &str, initial: Option<&str>) -> io::Result<Option<PathBuf>> {
+    let initial = initial.map(wide);
     let mut filename = vec![0u16; 32_768];
     for (slot, unit) in filename.iter_mut().zip(name.encode_utf16()) {
         *slot = unit;
@@ -629,6 +718,7 @@ fn save_file(hwnd: HWND, name: &str) -> io::Result<Option<PathBuf>> {
         hwndOwner: hwnd,
         lpstrFile: PWSTR(filename.as_mut_ptr()),
         nMaxFile: filename.len() as u32,
+        lpstrInitialDir: initial_folder(&initial),
         lpstrTitle: PCWSTR(title.as_ptr()),
         Flags: OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT,
         ..Default::default()
@@ -666,7 +756,7 @@ impl Drop for Com {
 }
 
 /// ローカルのフォルダーを選ぶ。
-fn pick_folder(hwnd: HWND, title: &str) -> io::Result<Option<PathBuf>> {
+fn pick_folder(hwnd: HWND, title: &str, initial: Option<&str>) -> io::Result<Option<PathBuf>> {
     let _com =
         Com(
             unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
@@ -683,6 +773,14 @@ fn pick_folder(hwnd: HWND, title: &str) -> io::Result<Option<PathBuf>> {
         dialog
             .SetTitle(PCWSTR(title.as_ptr()))
             .map_err(io::Error::other)?;
+        let initial = initial.map(wide);
+        // なくなったフォルダーなら、Windows の既定の場所を開く。
+        if let Some(folder) = &initial
+            && let Ok(item) =
+                SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(folder.as_ptr()), None)
+        {
+            let _ = dialog.SetFolder(&item);
+        }
         match dialog.Show(Some(hwnd)) {
             Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => {
                 return Ok(None);
@@ -696,5 +794,17 @@ fn pick_folder(hwnd: HWND, title: &str) -> io::Result<Option<PathBuf>> {
         let path = name.to_string();
         CoTaskMemFree(Some(name.0 as *const _));
         Ok(Some(PathBuf::from(path.map_err(io::Error::other)?)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trail_to;
+
+    #[test]
+    fn a_remembered_folder_can_be_left_one_level_at_a_time() {
+        assert_eq!(trail_to(""), [""]);
+        assert_eq!(trail_to("C:\\"), ["", "C:\\"]);
+        assert_eq!(trail_to(r"C:\a\b"), ["", "C:\\", r"C:\a", r"C:\a\b"]);
     }
 }
