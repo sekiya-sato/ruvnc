@@ -46,7 +46,7 @@
 
 - **サーバーの遠隔更新**: クライアントから新版を送ると、サーバーが Ed25519 の署名と版番号を確かめてから差し替えます。新版が起動できなければ旧版に戻し、入力済みのパスワードも引き継ぎます。
 - **Windows サービス**として登録すれば、Windows の起動直後から待ち受け、UAC の確認画面も接続元から操作できます。Ctrl+Alt+Del も送れます。
-- **Wake-on-LAN**: 接続先の選択画面のボタンで、同じ LAN にあるスリープ中や電源オフの PC を起こせます。
+- **Wake-on-LAN**: 接続先に MAC アドレスを書いておくと、選択画面に **WOL** ボタンが出て、同じ LAN にあるスリープ中や電源オフの PC を起こせます (1.0.0 以降)。
 
 [サーバー更新と署名](docs/readme_detail.md#サーバー更新と署名) · [Windows サービス](docs/readme_detail.md#windows-サービスとしてインストールする) · [Wake-on-LAN](docs/readme_detail.md#wake-on-lan-で起こしてから接続する-wake_mac)
 
@@ -89,16 +89,18 @@ UltraVNC の Server と Viewer とは、VNC パスワードを使う互換モー
 
 ## 接続モードと使える機能
 
-| 機能 | UltraVNC 互換モード | ruVNC 相互 TLS モード |
-| --- | --- | --- |
-| 画面表示・キーボード・マウス | ○ | ○ |
-| クリップボード (テキスト) | ○ (相手が Extended Clipboard 対応なら UTF-8) | ○ |
-| 仮想デスクトップの切り替え | ○ (キー操作で切り替え) | ○ (ruVNC 0.8.0 以降は一覧から選べる) |
-| 通信の暗号化と証明書の確認 | — | ○ |
-| システム音声・映像遅延・メディア操作 | — | ○ |
-| ファイル転送・ファイル転送モード | — | ○ (ドラッグ＆ドロップは ruVNC 0.8.11 以降) |
-| サーバーの遠隔更新 | — | ○ |
-| AI からの操作 (MCP) | ○ | ○ |
+| 機能 | UltraVNC 互換モード | ruVNC 相互 TLS モード | Brynhildr 2 |
+| --- | --- | --- | --- |
+| 画面表示・キーボード・マウス | ○ | ○ | ○ |
+| クリップボード (テキスト) | ○ (相手が Extended Clipboard 対応なら UTF-8) | ○ | — |
+| 仮想デスクトップの切り替え | ○ (キー操作で切り替え) | ○ (ruVNC 0.8.0 以降は一覧から選べる) | ○ (キー操作で切り替え) |
+| 通信の暗号化と証明書の確認 | — | ○ | — |
+| システム音声・映像遅延・メディア操作 | — | ○ | — |
+| ファイル転送・ファイル転送モード | — | ○ (ドラッグ＆ドロップは ruVNC 0.8.11 以降) | — |
+| サーバーの遠隔更新 | — | ○ | — |
+| AI からの操作 (MCP) | ○ | ○ | ○ (クリップボードと日本語の入力は不可) |
+
+Wake-on-LAN は接続前に送るため、どの接続モードでも使えます。
 
 ## すぐに試す
 
@@ -118,7 +120,37 @@ Claude Code から操作するには、次のように登録し、ビューア�
 claude mcp add --scope user --transport stdio ruvnc -- C:\ruvnc\ruvnc.exe mcp
 ```
 
-設定は `ruvnc.json` にまとめて書けます。接続先を複数登録すると、起動時に選べます。セットアップ、JSON 設定、起動引数、ビルドの手順は [ruVNC 利用ガイド](docs/readme_detail.md)を参照してください。
+設定は、EXE と同じフォルダーの `ruvnc.json` にまとめて書けます。接続先を複数登録すると、起動時の選択画面で選べます。`wake_mac` に接続先 PC の MAC アドレスを書くと、その行に WOL ボタンが出ます。
+
+```json
+{
+  "client": {
+    "connections": [
+      {
+        "name": "自宅 PC",
+        "target": "192.0.2.10::5901",
+        "wake_mac": "AA:BB:CC:DD:EE:FF",
+        "audio": true,
+        "tls": {
+          "ca": "ca.pem",
+          "cert": "client.pem",
+          "key": "client-key.pem"
+        }
+      },
+      {
+        "name": "会議室 PC (Brynhildr)",
+        "protocol": "brynhildr",
+        "target": "192.0.2.20:55500",
+        "wake_mac": "AA-BB-CC-DD-EE-01"
+      }
+    ]
+  }
+}
+```
+
+MAC アドレスは、接続先 PC の PowerShell で `Get-NetAdapter` を実行すると `MacAddress` 列で確認できます。
+
+セットアップ、JSON 設定、起動引数、ビルドの手順は [ruVNC 利用ガイド](docs/readme_detail.md)を参照してください。
 
 ## 動作環境
 

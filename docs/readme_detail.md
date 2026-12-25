@@ -6,6 +6,8 @@ Rust 製のリモートデスクトップです。Windows 11 x64 では共通の
 
 - Windows の主ディスプレイを DXGI で取得し、画面、キーボード、マウスを転送します。既定ポートは TCP 5900 です。
 - UltraVNC 互換モードは RFB と VNC パスワードを使用します。ruVNC の相互 TLS モードでは、システム音声 (映像遅延で音ずれを合わせられます)、ファイル転送とファイル転送モード、署名付きサーバー更新を利用できます。
+- Windows のクライアントは Brynhildr 2 のサーバーにも接続できます。Claude や Codex などの AI に、起動中のビューアーの操作を任せることもできます (MCP)。
+- 接続先の選択画面の WOL ボタンで、スリープ中の PC を起こせます。
 - Android と iPhone からは、サーバーの Web クライアント (PWA) で接続できます。
 - クライアントのメニューから Win、Alt+Tab などを送ったり、接続先の仮想デスクトップを切り替えたりできます。Scroll Lock を有効にすると Win キー (Win+Shift+S などの組み合わせを含む)、Alt+Tab、Print Screen などの特殊キーも手元で処理せず接続先へ送ります。
 - 主ディスプレイを既定で転送し、サーバーの --display で転送する画面を選べます。複数画面を1枚に合成する機能と、仮想ディスプレイドライバーの配備は後続項目です。
@@ -50,7 +52,7 @@ Windows の `ruvnc.exe` は GUI アプリとしてビルドしているため、
 .\scripts\release-local.ps1
 ```
 
-テスト、リリースビルド、版番号の確認、`data\update-private.pk8` による更新署名と検証を行います。その後、`ruvnc.exe`、`ruvnc.exe.sig`、`update-public.bin` を `target\release-deploy` にコピーします。既存の EXE は `ruvnc.exe.prev` に退避し、`ruvnc.json` と証明書には触れません。`target\deploy-service-5901` の `client` と `server`、`target\commonclient` の EXE も更新します。配布先は `-Destination` または環境変数 `RUVNC_RELEASE_DESTINATION` で変えられます。`-SkipTests`、`-AllowDirty`、`-NoDeployFolder` で各手順を省略できます。配布先の `ruvnc.exe` が起動中の場合は、終了するよう表示して中止します。
+テスト、リリースビルド、版番号の確認、`data\update-private.pk8` による更新署名と検証を行います。その後、`ruvnc.exe`、`ruvnc.exe.sig`、`update-public.bin` を `target\release-deploy` にコピーします。既存の EXE は `ruvnc.exe.prev` に退避し、`ruvnc.json` と証明書には触れません。`target\deploy-service-5901` の `client` と `server`、`target\commonclient` の EXE も更新します。配布先は `-Destination` または環境変数 `RUVNC_RELEASE_DESTINATION` で変えられます。`-SkipTests`、`-AllowDirty`、`-NoDeployFolder` で各手順を省略できます。
 
 配布先で起動中の ruVNC は、ビルドと署名検証が済んでから停止します。配布先の署名を確認後、同じ引数で再起動します。0.7.0 以降は接続先の選択画面から接続した場合も、選んだ接続先に再接続します。パスワードの入力が必要な設定では再起動後も入力を求めます。再起動時の作業ディレクトリは配布先です。
 
@@ -108,7 +110,7 @@ EXE と同じフォルダーに UTF-8 の `ruvnc.json` を置くと、`client` �
 }
 ```
 
-1件だけなら自動で接続し、複数件なら接続先の選択画面を開きます。従来どおり `client.target` で1件を指定する書き方も使えます。`client 192.0.2.10::5900` のように CLI から接続先を指定すると、選択画面を省略し、一致する登録先の設定を使います。先頭で示した従来形式の設定と `connections` は同じ `client` に併記せず、使う形式を選んでください。
+1件だけなら自動で接続し、複数件なら接続先の選択画面を開きます。`wake_mac` を書いた接続先には、選択画面に [WOL ボタン](#wake-on-lan-で起こしてから接続する-wake_mac)が出ます。従来どおり `client.target` で1件を指定する書き方も使えます。`client 192.0.2.10::5900` のように CLI から接続先を指定すると、選択画面を省略し、一致する登録先の設定を使います。先頭で示した従来形式の設定と `connections` は同じ `client` に併記せず、使う形式を選んでください。
 
 ### 複数のサーバーでクライアント証明書を共通にする例
 
@@ -410,7 +412,7 @@ Windows サービスとして登録したサーバーは、既定で SYSTEM 権�
 
 ### Wake-on-LAN で起こしてから接続する (`wake_mac`)
 
-`client.connections` の接続先に `wake_mac` (接続先 PC の有線 LAN の MAC アドレス) を書くと、接続先の選択画面で、その行の右に **WOL** ボタンが出ます。押すと Wake-on-LAN のマジックパケット (UDP ポート 9) を 1 回送り、選択画面は開いたままです。PC が起動するまでしばらく待ってから、接続先を選んでください。接続するときに自動では送りません。
+`client.connections` の接続先に `wake_mac` (接続先 PC の有線 LAN の MAC アドレス) を書くと、接続先の選択画面で、その行の右に **WOL** ボタンが出ます (Windows のクライアント 1.0.0 以降)。押すと Wake-on-LAN のマジックパケット (UDP ポート 9) を 1 回送り、選択画面は開いたままです。PC が起動するまでしばらく待ってから、接続先を選んでください。接続するときに自動では送りません。
 
 ```json
 {
@@ -436,7 +438,8 @@ Windows サービスとして登録したサーバーは、既定で SYSTEM 権�
 - マジックパケットはルーターを越えず、SSH のポート転送 (TCP のみ) も通りません。同じ LAN の PC に使えます。
 - 選択画面の結果は、パケットを送れたかどうかだけを示します。PC が起動したかどうかは確認しません。
 - 接続先が 1 件だけのときや、起動引数で接続先を指定したときは、選択画面が出ないためボタンも使えません。
-- 0.10.0 以前の `wake_command`、`wake_wait`、`--wake`、`--no-wake` は廃止しました。JSON に残っている項目は無視します。
+- 別の LAN にある PC を起こす場合は、その LAN で常に動いている機器から、`wakeonlan` などのコマンドで送ってください (例: `ssh user@gateway.example wakeonlan AA:BB:CC:DD:EE:FF`)。
+- 0.10.0 以前の `wake_command`、`wake_wait`、`--wake`、`--no-wake` は 1.0.0 で廃止しました。JSON に残っている項目は無視しますが、起動引数に残っているとエラーになります。
 
 接続先 PC 側では、次の設定が必要です。
 
