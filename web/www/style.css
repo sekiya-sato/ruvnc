@@ -116,6 +116,35 @@ label.check input { width: 20px; height: 20px; padding: 0; }
 #menu button { padding: 8px 10px; }
 #menu button.on { background: #1a73e8; border-color: #1a73e8; }
 #menu button:disabled { opacity: 0.5; }
+/* ソフトウェアキーボードに隠れないよう、上に置く。 */
+#composer {
+  position: absolute;
+  left: 50%;
+  top: max(8px, env(safe-area-inset-top));
+  transform: translateX(-50%);
+  width: min(480px, calc(100% - 16px));
+  padding: 10px;
+  border-radius: 12px;
+  background: rgba(32, 33, 36, 0.97);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 2;
+}
+#composerHint { margin: 0; color: #9aa0a6; font-size: 0.85rem; }
+#composerText {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid #3c4043;
+  border-radius: 8px;
+  background: #26292e;
+  color: inherit;
+  font: inherit;
+  font-size: 16px;
+  resize: vertical;
+}
+#composer .row { display: flex; gap: 6px; }
+#composerSend { flex: 1; background: #1a73e8; border-color: #1a73e8; }
 #stats { margin: 6px 0 0; color: #9aa0a6; font-size: 0.85rem; }
 #toast {
   position: absolute;
@@ -128,4 +157,5 @@ label.check input { width: 20px; height: 20px; padding: 0; }
   background: rgba(32, 33, 36, 0.92);
   max-width: 90%;
   pointer-events: none;
+  z-index: 3;
 }

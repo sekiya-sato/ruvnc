@@ -77,9 +77,19 @@
     </section>
     <button data-action="menu">閉じる</button>
   </div>
+  <div id="composer" hidden>
+    <p id="composerHint"></p>
+    <textarea id="composerText" rows="3" aria-labelledby="composerHint"></textarea>
+    <div class="row">
+      <button data-action="send" id="composerSend"></button>
+      <button data-action="close">閉じる</button>
+    </div>
+  </div>
   <nav id="bar">
     <button data-action="menu" title="メニュー">≡</button>
     <button data-action="keyboard" title="キーボード">⌨</button>
+    <button data-action="voice" title="音声・文章の入力">🎤</button>
+    <button data-action="paste" title="手元のクリップボードを相手に貼り付ける">Paste</button>
     <button data-mod="ctrl">Ctrl</button>
     <button data-mod="alt">Alt</button>
     <button data-mod="shift">Shift</button>

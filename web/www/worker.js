@@ -10,6 +10,8 @@ let closed = false;
 let drawPending = false;
 let tickTimer = 0;
 let statsTimer = 0;
+let probeTimer = 0;
+const PROBE_TIMEOUT = 5000;
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
@@ -46,7 +48,8 @@ const MESSAGES = [
   [/too many/i, '接続数が上限に達しています'],
 ];
 
-function finish(reason) {
+/// 接続を終える。`lost` は通信が途切れたことによる終了で、つなぎ直せば続けられる見込みがある。
+function finish(reason, lost = false) {
   if (closed) return;
   for (const [pattern, text] of MESSAGES) {
     if (pattern.test(reason)) reason = `${text} (${reason})`;
@@ -59,8 +62,9 @@ function finish(reason) {
   socket = null;
   clearTimeout(tickTimer);
   clearInterval(statsTimer);
+  clearTimeout(probeTimer);
   if (wasm) wasm.close();
-  postMessage({ type: 'closed', reason });
+  postMessage({ type: 'closed', reason, lost });
 }
 
 function resize() {
@@ -158,7 +162,7 @@ async function open(message) {
   try {
     await load();
   } catch (error) {
-    finish(`WebAssembly を読み込めません: ${error}`);
+    finish(`WebAssembly を読み込めません: ${error}`, true);
     return;
   }
   const password = encoder.encode(message.password);
@@ -172,6 +176,7 @@ async function open(message) {
   socket.binaryType = 'arraybuffer';
   socket.onmessage = (event) => {
     if (closed) return;
+    clearTimeout(probeTimer);
     const bytes = new Uint8Array(event.data);
     write(bytes);
     let result = wasm.receive(bytes.length, performance.now());
@@ -187,10 +192,10 @@ async function open(message) {
   };
   statsTimer = setInterval(() => { if (!closed) stats(); }, 2000);
   socket.onclose = (event) => {
-    finish(event.code === 1000 || event.code === 1005 ? '接続が閉じられました' : `接続が切れました (${event.code})`);
+    finish(event.code === 1000 || event.code === 1005 ? '接続が閉じられました' : `接続が切れました (${event.code})`, true);
   };
   socket.onerror = () => {
-    finish('サーバーに接続できません。SSH のトンネルを確認してください。');
+    finish('サーバーに接続できません。VPN または SSH のトンネルを確認してください。', true);
   };
 }
 
@@ -221,10 +226,18 @@ onmessage = (event) => {
     case 'refresh':
       wasm.request_full_update();
       break;
+    case 'probe': // 裏に回っていた間に、気付かないまま接続が切れていないかを確かめる。
+      wasm.request_full_update();
+      clearTimeout(probeTimer);
+      probeTimer = setTimeout(() => finish('サーバーの応答がありません', true), PROBE_TIMEOUT);
+      break;
     case 'clipboard': {
       const bytes = encoder.encode(message.text);
       write(bytes);
-      postMessage({ type: 'clipboardSent', ok: wasm.cut_text(bytes.length) === 1 });
+      const ok = wasm.cut_text(bytes.length) === 1;
+      // 送れなかったときに貼り付けると、相手の古い内容が入ってしまう。
+      if (ok) for (const [keysym, down] of message.keys) wasm.key(keysym, down ? 1 : 0);
+      postMessage({ type: 'clipboardSent', ok, pasted: message.keys.length > 0 });
       break;
     }
     case 'close':

@@ -9,6 +9,9 @@ const WHEEL_DOWN = 16;
 const TAP_MOVE = 10;
 const LONG_PRESS = 500;
 const SCROLL_STEP = 28;
+const RETRY_DELAYS = [0, 1000, 2000, 4000, 8000, 8000, 8000]; // ミリ秒
+const CONNECT_TIMEOUT = 10000;
+const STABLE_TIME = 10000;
 
 const KEYSYMS = {
   Backspace: 0xff08, Tab: 0xff09, Enter: 0xff0d, Escape: 0xff1b, Delete: 0xffff,
@@ -27,6 +30,11 @@ const BUTTON_KEYS = {
 const view = { width: 0, height: 0, scale: 1, x: 0, y: 0 };
 const cursor = { x: 0, y: 0, hotX: 0, hotY: 0, width: 0, height: 0 };
 let worker = null;
+let ready = false; // 接続が済み、入力を送れる
+let nextScreen = null; // 接続が済んだら表示する canvas
+let session = null; // 再接続に使う情報
+let retryTimer = 0;
+let connectTimer = 0;
 let mode = localStorage.getItem('mode') || 'touch';
 let buttons = 0;
 let remoteText = null;
@@ -42,7 +50,7 @@ function keysymFor(character) {
 }
 
 function send(message) {
-  if (worker) worker.postMessage(message);
+  if (ready) worker.postMessage(message);
 }
 
 function toast(text, ms = 2500) {
@@ -350,14 +358,19 @@ function onWheel(event) {
 
 // ---- キーボード ----
 
-function withModifiers(keys) {
-  const active = Object.keys(sticky).filter((name) => sticky[name]);
+/// ツールバーで選んだ修飾キー (と `always`) を掛けたキー列を作る。選択は解除する。
+function chord(keys, always = []) {
+  const active = Object.keys(sticky).filter((name) => sticky[name] || always.includes(name));
   const message = [];
   for (const name of active) message.push([MODIFIERS[name], true]);
   for (const keysym of keys) message.push([keysym, true], [keysym, false]);
   for (const name of active.reverse()) message.push([MODIFIERS[name], false]);
-  send({ type: 'keys', keys: message });
   for (const name of active) setSticky(name, false);
+  return message;
+}
+
+function withModifiers(keys) {
+  send({ type: 'keys', keys: chord(keys) });
 }
 
 function typeText(text) {
@@ -453,38 +466,99 @@ function connect(event) {
   setMode($('mode').value);
   status('接続しています…', true);
   $('go').disabled = true;
+  session = { password, connected: false, attempts: 0, since: 0 };
+  start(quality, adaptive);
+}
 
-  // 転送済みの canvas は使い回せないため、接続ごとに作り直す。
-  const old = $('screen');
-  const screen = document.createElement('canvas');
-  screen.id = 'screen';
-  old.replaceWith(screen);
-  const offscreen = screen.transferControlToOffscreen();
+/// Worker を作って接続する。
+function start(quality, adaptive) {
+  // 転送済みの canvas は使い回せないため、接続ごとに作り直す。つながるまでは前の画面を残す。
+  nextScreen = document.createElement('canvas');
+  const offscreen = nextScreen.transferControlToOffscreen();
   const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  worker = new Worker('worker.js');
-  worker.onmessage = onWorkerMessage;
-  worker.onerror = (error) => closed(`Worker のエラー: ${error.message}`);
-  worker.postMessage(
-    { type: 'open', url: `${protocol}//${location.host}/ws`, password, quality, adaptive, canvas: offscreen },
+  const current = new Worker('worker.js');
+  worker = current;
+  // 止めた Worker から遅れて届いたものは無視する。
+  current.onmessage = (event) => { if (worker === current) onWorkerMessage(event); };
+  // 通信できず worker.js を取得できないときは message がない。つなぎ直しの対象にする。
+  current.onerror = (error) => {
+    if (worker !== current) return;
+    if (error.message) closed(`Worker のエラー: ${error.message}`);
+    else lost('サーバーに接続できません。VPN または SSH のトンネルを確認してください。');
+  };
+  current.postMessage(
+    { type: 'open', url: `${protocol}//${location.host}/ws`, password: session.password, quality, adaptive, canvas: offscreen },
     [offscreen],
   );
 }
 
-function closed(reason) {
+function stopWorker() {
   if (worker) worker.terminate();
   worker = null;
-  document.title = 'ruVNC';
-  $('menu').hidden = true;
-  remoteText = null;
-  $('copyButton').disabled = true;
-  setDesktops({ names: [], current: -1 });
-  releaseKeys();
+  ready = false;
+  nextScreen = null;
+  clearTimeout(retryTimer);
+  clearTimeout(connectTimer);
+  pressedKeys.clear();
   buttons = 0;
   touches.clear();
   gesture = null;
+}
+
+function closed(reason) {
+  stopWorker();
+  session = null;
+  document.title = 'ruVNC';
+  $('menu').hidden = true;
+  closeComposer();
+  $('toast').hidden = true;
+  remoteText = null;
+  $('copyButton').disabled = true;
+  setDesktops({ names: [], current: -1 });
   showViewer(false);
   $('go').disabled = false;
   status(reason);
+}
+
+// ---- 再接続 ----
+// スマートフォンのブラウザは、裏に回ったページの通信を止める。切れたら画面を残したまま、
+// 表示中につなぎ直す。パスワードはこのページのメモリーだけに持ち、切断か断念で捨てる。
+
+function lost(reason) {
+  if (!session || !session.connected) {
+    closed(reason);
+    return;
+  }
+  // つながった直後に切れることを繰り返す場合は、回数を数え続けて断念する。
+  if (session.since && performance.now() - session.since > STABLE_TIME) session.attempts = 0;
+  session.since = 0;
+  session.reason = reason;
+  stopWorker();
+  if (session.attempts >= RETRY_DELAYS.length) {
+    closed(`再接続できませんでした。${reason}`);
+    return;
+  }
+  toast('再接続しています…', 600000);
+  if (document.hidden) return; // 表示されたときに onVisible がつなぎ直す。
+  retryTimer = setTimeout(reconnect, RETRY_DELAYS[session.attempts]);
+}
+
+function reconnect() {
+  clearTimeout(retryTimer);
+  if (!session || worker || document.hidden) return;
+  session.attempts++;
+  connectTimer = setTimeout(() => lost('サーバーの応答がありません'), CONNECT_TIMEOUT);
+  start(Number($('menuQuality').value), $('menuAdaptive').checked);
+}
+
+function onVisible() {
+  if (document.hidden || !session || !session.connected) return;
+  if (ready) {
+    send({ type: 'probe' });
+  } else if (!worker) {
+    session.attempts = 0;
+    reconnect();
+  }
 }
 
 function onWorkerMessage(event) {
@@ -493,13 +567,23 @@ function onWorkerMessage(event) {
     case 'status':
       status(message.text, true);
       break;
-    case 'connected':
+    case 'connected': {
+      const again = session.connected;
+      clearTimeout(connectTimer);
+      session.connected = true;
+      session.since = performance.now();
+      ready = true;
+      nextScreen.id = 'screen';
+      $('screen').replaceWith(nextScreen);
+      nextScreen = null;
       document.title = message.name ? `${message.name} - ruVNC` : 'ruVNC';
       $('password').value = '';
       showViewer(true);
-      resized(message.width, message.height, true);
-      toast(message.name || '接続しました');
+      // つなぎ直したときは、拡大と表示位置を保つ。
+      resized(message.width, message.height, !again);
+      toast(again ? '再接続しました' : message.name || '接続しました');
       break;
+    }
     case 'resized':
       resized(message.width, message.height, false);
       break;
@@ -510,7 +594,7 @@ function onWorkerMessage(event) {
       receivedText(message.text);
       break;
     case 'clipboardSent':
-      toast(message.ok ? '相手のクリップボードに送りました' : '送れませんでした (大きすぎるか、相手が受け付けていません)');
+      toast(message.ok ? (message.pasted ? '相手に貼り付けました' : '相手のクリップボードに送りました') : '送れませんでした (大きすぎるか、相手が受け付けていません)');
       break;
     case 'desktops':
       setDesktops(message);
@@ -519,12 +603,14 @@ function onWorkerMessage(event) {
       showStats(message);
       break;
     case 'closed':
-      closed(message.reason);
+      if (message.lost) lost(message.reason);
+      else closed(message.reason);
       break;
   }
 }
 
 function resized(width, height, first) {
+  const same = !first && width === view.width && height === view.height;
   view.width = width;
   view.height = height;
   const screen = $('screen');
@@ -534,7 +620,8 @@ function resized(width, height, first) {
     cursor.x = Math.round(width / 2);
     cursor.y = Math.round(height / 2);
   }
-  fit();
+  if (same) applyView();
+  else fit();
 }
 
 function setCursor({ width, height, hotX, hotY, rgba }) {
@@ -566,9 +653,17 @@ function receivedText(text) {
     .catch(() => toast('相手のクリップボードを受け取りました (≡ の「相手 → 手元」でコピー)'));
 }
 
-async function pasteToRemote() {
+/// テキストを相手のクリップボードに入れる。`paste` なら続けて Ctrl+V を送る。
+function sendClipboard(text, paste) {
+  send({ type: 'clipboard', text, keys: paste ? chord([keysymFor('v')], ['ctrl']) : [] });
+}
+
+/// 手元のクリップボードを送る。ブラウザが読み取りを許さなければ、入力欄に貼り付けてもらう。
+/// (HTTPS でも localhost でもないページでは navigator.clipboard がない)
+async function pasteToRemote(paste) {
+  const kind = paste ? 'paste' : 'clipboard';
   if (!navigator.clipboard || !navigator.clipboard.readText) {
-    toast('このブラウザではクリップボードを読めません');
+    openComposer(kind);
     return;
   }
   try {
@@ -577,10 +672,70 @@ async function pasteToRemote() {
       toast('手元のクリップボードにテキストがありません');
       return;
     }
-    send({ type: 'clipboard', text });
+    sendClipboard(text, paste);
   } catch {
-    toast('クリップボードの読み取りが許可されていません');
+    openComposer(kind);
   }
+}
+
+// ---- 音声・文章の入力欄 ----
+// 音声入力は認識の途中で文字を何度も書き換えるため、見える欄で受けて、確定してから送る。
+
+const COMPOSER = {
+  type: ['キーボードのマイクで話すか、文章を入力してください', '相手に入力'],
+  paste: ['下の欄を長押しして貼り付けてください', '相手に貼り付け'],
+  clipboard: ['下の欄を長押しして貼り付けてください', '相手のクリップボードへ'],
+};
+let composerKind = 'type';
+
+function openComposer(kind) {
+  composerKind = kind;
+  [$('composerHint').textContent, $('composerSend').textContent] = COMPOSER[kind];
+  $('menu').hidden = true;
+  $('composer').hidden = false;
+  $('composerText').focus();
+}
+
+function closeComposer() {
+  $('composerText').value = '';
+  $('composer').hidden = true;
+}
+
+function sendComposer(text) {
+  if (!text) return;
+  if (!ready) {
+    toast('接続していないため送れません');
+    return;
+  }
+  if (composerKind === 'type') {
+    send({ type: 'keys', keys: [...text].flatMap((c) => [[keysymFor(c), true], [keysymFor(c), false]]) });
+    // 続けて話せるように、欄は開いたままにする。
+    $('composerText').value = '';
+    $('composerText').focus();
+  } else {
+    sendClipboard(text, composerKind === 'paste');
+    closeComposer();
+  }
+}
+
+function onComposerClick(event) {
+  const button = event.target.closest('button');
+  if (!button) return;
+  if (button.dataset.action === 'close') {
+    closeComposer();
+    return;
+  }
+  // 変換や音声認識の途中なら、フォーカスを外して確定させてから読む。
+  $('composerText').blur();
+  sendComposer($('composerText').value);
+}
+
+function onComposerPaste(event) {
+  if (composerKind === 'type') return;
+  const text = event.clipboardData.getData('text/plain');
+  if (!text) return;
+  event.preventDefault();
+  sendComposer(text.replace(/\r\n/g, '\n'));
 }
 
 async function copyFromRemote() {
@@ -628,7 +783,7 @@ function onMenu(event) {
     send({ type: 'desktop', index: Number(button.dataset.desktop) });
     $('menu').hidden = true;
   } else if (button.dataset.action === 'paste') {
-    pasteToRemote();
+    pasteToRemote(false);
   } else if (button.dataset.action === 'copy') {
     copyFromRemote();
   } else if (button.dataset.action === 'menu') {
@@ -658,6 +813,11 @@ function onBar(event) {
     const keys = $('keys');
     if (document.activeElement === keys) keys.blur();
     else keys.focus();
+  } else if (action === 'voice') {
+    if ($('composer').hidden || composerKind !== 'type') openComposer('type');
+    else closeComposer();
+  } else if (action === 'paste') {
+    pasteToRemote(true);
   } else if (action === 'cad') {
     send({ type: 'keys', keys: [[0xffe3, true], [0xffe9, true], [0xffff, true], [0xffff, false], [0xffe9, false], [0xffe3, false]] });
   } else if (action === 'mode') {
@@ -667,7 +827,8 @@ function onBar(event) {
     fit();
     send({ type: 'refresh' });
   } else if (action === 'disconnect') {
-    send({ type: 'close' });
+    if (ready) send({ type: 'close' });
+    else closed('切断しました');
   }
 }
 
@@ -698,14 +859,19 @@ function init() {
   // ツールバーのボタンでキーボードのフォーカスを失わないようにする。
   $('bar').addEventListener('pointerdown', (event) => event.preventDefault());
   $('bar').addEventListener('click', onBar);
+  $('composer').addEventListener('click', onComposerClick);
+  $('composerText').addEventListener('paste', onComposerPaste);
   window.addEventListener('resize', () => { if (view.width) applyView(); });
   // 物理キーボードは、テキスト欄にフォーカスがなくても受け取る。
   document.addEventListener('keydown', (event) => {
-    if (!$('viewer').hidden && document.activeElement !== keys) onKeyDown(event);
+    if (!$('viewer').hidden && document.activeElement !== keys && document.activeElement !== $('composerText')) onKeyDown(event);
   });
   document.addEventListener('keyup', (event) => {
     if (!$('viewer').hidden && document.activeElement !== keys) onKeyUp(event);
   });
+  document.addEventListener('visibilitychange', onVisible);
+  window.addEventListener('pageshow', onVisible);
+  window.addEventListener('online', onVisible);
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
