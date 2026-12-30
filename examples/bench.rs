@@ -6,6 +6,7 @@
 //!   bench server --port 15990 --scene scroll [--image screen_1920x1200.bgra]
 //!   bench client 127.0.0.1::15991 --seconds 20 [--lossless | --quality 0-9] [--adaptive-quality]
 //!          [--scene NAME] [--image FILE]   (as given to the server)
+//!   bench codec [--image FILE] [--quality 0-9]   圧縮と展開だけの 1 画面あたりの時間と量
 //!
 //! 各フレームの左上 (128x8) に生成時刻 (ミリ秒の下位 32 ビット) を白黒のブロックで書く。
 //! クライアントは同じ PC の時計で読み取り、画面が変わってから受け取り終えるまでの時間を求める。
@@ -31,9 +32,11 @@ fn main() {
     let result = match args.first().map(String::as_str) {
         Some("server") => run_server(&args[1..]),
         Some("client") => run_client(&args[1..]),
+        Some("codec") => run_codec(&args[1..]),
         _ => Err(invalid(
             "usage: bench server --port N --scene static|typing|scroll|window|video|mixed [--image FILE] \
-             | bench client HOST::PORT [--seconds N] [--lossless|--quality N] [--adaptive-quality]",
+             | bench client HOST::PORT [--seconds N] [--lossless|--quality N] [--adaptive-quality] \
+             | bench codec [--image FILE] [--quality N]",
         )),
     };
     if let Err(error) = result {
@@ -482,6 +485,96 @@ impl Desktop for Scene {
         }
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------- codec
+
+/// 回線もスレッドも通さず、サーバーと同じタイル分けで 1 画面を圧縮し、展開する時間を測る。
+fn run_codec(args: &[String]) -> io::Result<()> {
+    use ruvnc_rfb_core::PixelFormat;
+    use ruvnc_rfb_core::codec::{Decoder, EncodeOptions, Encoder, TIGHT};
+
+    let quality: usize = value(args, "--quality")
+        .unwrap_or("6")
+        .parse()
+        .map_err(|_| invalid("invalid --quality"))?;
+    // サーバーが画質レベル 0〜9 に割り当てる JPEG の画質。
+    let quality = *[20, 30, 40, 50, 60, 70, 78, 85, 92, 96]
+        .get(quality)
+        .ok_or_else(|| invalid("invalid --quality"))?;
+    let (width, height, screen) = match value(args, "--image") {
+        Some(path) => load_image(path)?,
+        None => synthetic_image(1920, 1080),
+    };
+    let stride = usize::from(width);
+    let mut random = Lcg(11);
+    let photo: Vec<u32> = (0..screen.len())
+        .map(|i| photo((i % stride) as u32, (i / stride) as u32, &mut random))
+        .collect();
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    for (name, image, quality) in [
+        ("screen", &screen, Some(quality)),
+        ("screen-lossless", &screen, None),
+        ("photo", &photo, Some(quality)),
+        ("photo-lossless", &photo, None),
+    ] {
+        let options = EncodeOptions {
+            encoding: TIGHT,
+            quality,
+            format: PixelFormat::RGB,
+        };
+        let (mut encoder, mut decoder) = (Encoder::default(), Decoder::default());
+        let mut shown = vec![0; image.len()];
+        let (mut encode, mut decode, mut bytes) = (Vec::new(), Vec::new(), 0);
+        for _ in 0..15 {
+            let mut wire = Vec::new();
+            let started = Instant::now();
+            for tile in whole.even_tiles(256, 64) {
+                encoder.rectangle(&mut wire, options, tile, stride, image)?;
+            }
+            encode.push(started.elapsed());
+            bytes = wire.len();
+            let mut input = wire.as_slice();
+            let started = Instant::now();
+            while !input.is_empty() {
+                let mut header = [0; 8];
+                io::Read::read_exact(&mut input, &mut header)?;
+                let rect = Rect::decode(header);
+                let mut encoding = [0; 4];
+                io::Read::read_exact(&mut input, &mut encoding)?;
+                decoder.rectangle(
+                    &mut input,
+                    i32::from_be_bytes(encoding),
+                    rect,
+                    stride,
+                    usize::from(height),
+                    &mut shown,
+                )?;
+            }
+            decode.push(started.elapsed());
+        }
+        let error = shown
+            .iter()
+            .zip(image)
+            .flat_map(|(a, b)| [0, 8, 16].map(|s| (a >> s & 255).abs_diff(b >> s & 255)))
+            .map(u64::from)
+            .sum::<u64>() as f64
+            / (image.len() * 3) as f64;
+        encode.sort_unstable();
+        decode.sort_unstable();
+        println!(
+            "{name:16} {width}x{height}  encode {:6.2} ms  decode {:6.2} ms  {:7.1} KB  mean error {error:.3}",
+            encode[encode.len() / 2].as_secs_f64() * 1000.0,
+            decode[decode.len() / 2].as_secs_f64() * 1000.0,
+            bytes as f64 / 1024.0,
+        );
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- client

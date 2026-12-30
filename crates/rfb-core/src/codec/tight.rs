@@ -1,4 +1,8 @@
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
+use zune_jpeg::JpegDecoder;
+#[cfg(not(target_arch = "wasm32"))]
+use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
 
 impl Decoder {
     pub fn tight(
@@ -26,7 +30,7 @@ impl Decoder {
             9 => {
                 let length = read_compact_length(input)?;
                 read_payload(input, length, 0x3f_ffff, &mut self.payload)?;
-                return decode_jpeg(&self.payload, rect, stride, pixels);
+                return decode_jpeg(&self.payload, rect, stride, pixels, &mut self.decoded);
             }
             0..=7 => (),
             _ => return Err(invalid("unsupported Tight subencoding")),
@@ -160,7 +164,69 @@ fn put_rgb(data: &[u8], rect: Rect, stride: usize, pixels: &mut [u32]) {
     }
 }
 
-fn decode_jpeg(data: &[u8], rect: Rect, stride: usize, pixels: &mut [u32]) -> io::Result<()> {
+/// Tight の JPEG を展開して画面へ書く。`buffer` は次の矩形でも使い回す。
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_jpeg(
+    data: &[u8],
+    rect: Rect,
+    stride: usize,
+    pixels: &mut [u32],
+    buffer: &mut Vec<u8>,
+) -> io::Result<()> {
+    // 途中で切れた JPEG は、欠けた部分を灰色で補わずにエラーにする。
+    let options = DecoderOptions::default()
+        .set_strict_mode(true)
+        .set_max_width(usize::from(rect.width))
+        .set_max_height(usize::from(rect.height))
+        .jpeg_set_out_colorspace(ColorSpace::BGRA);
+    let mut jpeg = JpegDecoder::new_with_options(ZCursor::new(data), options);
+    jpeg.decode_headers().map_err(invalid_error)?;
+    let info = jpeg
+        .info()
+        .ok_or_else(|| invalid("missing Tight JPEG dimensions"))?;
+    if (info.width, info.height) != (rect.width, rect.height) {
+        return Err(invalid("Tight JPEG dimensions do not match its rectangle"));
+    }
+    let gray = match jpeg.input_colorspace() {
+        Some(ColorSpace::Luma) => true,
+        Some(ColorSpace::YCbCr | ColorSpace::RGB) => false,
+        _ => return Err(invalid("unsupported Tight JPEG color format")),
+    };
+    if gray {
+        jpeg.set_options(options.jpeg_set_out_colorspace(ColorSpace::Luma));
+    }
+    let size = rect.area() * if gray { 1 } else { 4 };
+    if jpeg.output_buffer_size() != Some(size) {
+        return Err(invalid("unexpected Tight JPEG output size"));
+    }
+    buffer.resize(size, 0);
+    jpeg.decode_into(buffer).map_err(invalid_error)?;
+    if gray {
+        for (pixel, &sample) in rect.rows_mut(stride, pixels).flatten().zip(&*buffer) {
+            *pixel = rgb24([sample; 3]);
+        }
+    } else {
+        for (target, row) in rect
+            .rows_mut(stride, pixels)
+            .zip(buffer.chunks_exact(usize::from(rect.width) * 4))
+        {
+            for (pixel, bytes) in target.iter_mut().zip(row.as_chunks::<4>().0) {
+                *pixel = u32::from_le_bytes(*bytes) & 0xff_ffff;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Tight の JPEG を展開して画面へ書く (Web クライアント用)。
+#[cfg(target_arch = "wasm32")]
+fn decode_jpeg(
+    data: &[u8],
+    rect: Rect,
+    stride: usize,
+    pixels: &mut [u32],
+    _buffer: &mut Vec<u8>,
+) -> io::Result<()> {
     let mut jpeg = jpeg_decoder::Decoder::new(data);
     jpeg.set_max_decoding_buffer_size(rect.area() * 3);
     jpeg.read_info().map_err(invalid_error)?;
@@ -365,6 +431,82 @@ mod tests {
             height: 64,
         };
         Palette::default().build(rect, 64, rgb, PALETTE_MAX)
+    }
+
+    /// 新しい展開の結果を、以前から使っている jpeg-decoder と画素ごとに比べる。
+    #[test]
+    fn jpeg_matches_the_reference_decoder() {
+        use jpeg_encoder::{ColorType, SamplingFactor};
+        // 端数のある大きさも、サーバーが送るタイルと同じく混ぜる。
+        for (width, height) in [(256, 64), (257, 65), (86, 64), (511, 127), (1, 1), (17, 3)] {
+            let count = usize::from(width) * usize::from(height);
+            let rgb: Vec<u8> = (0..count)
+                .flat_map(|i| {
+                    let (x, y) = (i % usize::from(width), i / usize::from(width));
+                    [(x * 2) as u8, (y * 3) as u8, (x + y) as u8]
+                })
+                .collect();
+            let gray: Vec<u8> = (0..count).map(|i| (i / 3) as u8).collect();
+            for (data, color) in [(&rgb, ColorType::Rgb), (&gray, ColorType::Luma)] {
+                for sampling in [
+                    SamplingFactor::F_1_1,
+                    SamplingFactor::F_2_1,
+                    SamplingFactor::F_2_2,
+                ] {
+                    let mut wire = Vec::new();
+                    let mut encoder = jpeg_encoder::Encoder::new(&mut wire, 78);
+                    encoder.set_sampling_factor(sampling);
+                    encoder.encode(data, width, height, color).unwrap();
+                    let expected = jpeg_decoder::Decoder::new(wire.as_slice())
+                        .decode()
+                        .unwrap();
+                    let rect = Rect {
+                        x: 2,
+                        y: 1,
+                        width,
+                        height,
+                    };
+                    let stride = usize::from(width) + 3;
+                    let mut screen = vec![0x0012_3456; stride * (usize::from(height) + 2)];
+                    decode_jpeg(&wire, rect, stride, &mut screen, &mut Vec::new()).unwrap();
+                    let mut worst = 0;
+                    let shown = rect.rows(stride, &screen).flatten();
+                    for (i, pixel) in shown.enumerate() {
+                        let [zero, shown @ ..] = pixel.to_be_bytes();
+                        assert_eq!(zero, 0);
+                        for (k, sample) in shown.into_iter().enumerate() {
+                            let wanted = match color {
+                                ColorType::Luma => expected[i],
+                                _ => expected[i * 3 + k],
+                            };
+                            worst = worst.max(sample.abs_diff(wanted));
+                        }
+                    }
+                    assert!(worst <= 8, "{width}x{height} {sampling:?}: {worst}");
+                    let outside = screen.iter().filter(|&&p| p == 0x0012_3456).count();
+                    assert!(outside >= screen.len() - count, "矩形の外を書き換えた");
+                    // 途中で切れたデータは、以前と同じくエラーになる。
+                    if count > 4096 {
+                        let cut = &wire[..wire.len() / 2];
+                        assert!(
+                            jpeg_decoder::Decoder::new(cut).decode().is_err(),
+                            "以前の復号"
+                        );
+                        assert!(
+                            decode_jpeg(cut, rect, stride, &mut screen, &mut Vec::new()).is_err()
+                        );
+                    }
+                    // 矩形と大きさの違う JPEG は受け付けない。
+                    let other = Rect {
+                        width: width + 1,
+                        ..rect
+                    };
+                    assert!(
+                        decode_jpeg(&wire, other, stride, &mut screen, &mut Vec::new()).is_err()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

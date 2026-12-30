@@ -11,8 +11,18 @@ server = ["dep:jpeg-encoder", "dep:getrandom", "dep:subtle"]
 
 [dependencies]
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
-jpeg-decoder = { version = "0.3.2", default-features = false }
 des = { version = "0.8.1", features = ["zeroize"] }
 jpeg-encoder = { version = "0.6.1", features = ["simd"], optional = true }
 getrandom = { version = "0.3.4", features = ["std"], optional = true }
 subtle = { version = "2.6", optional = true }
+
+# WASM では zune-jpeg の速さがほとんど出ず (約 8%)、配信サイズが 200 KB 増えるため使い分ける。
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+zune-jpeg = { version = "0.5.19", default-features = false, features = ["x86", "neon", "std"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+jpeg-decoder = { version = "0.3.2", default-features = false }
+
+[dev-dependencies]
+# 展開結果を比べる相手。
+jpeg-decoder = { version = "0.3.2", default-features = false }

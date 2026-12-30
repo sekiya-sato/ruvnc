@@ -5,10 +5,13 @@
       [--scenes typing,scroll,window,video,static] [--links 512:100,3000:40] [--seconds 20]
       [--image screen_1920x1200.bgra] [--mode jpeg|lossless|adaptive] [--out results.jsonl]
 
-A link is DOWN_KBPS:RTT_MS. Each run starts a bench server, a relay and a bench client.
+A link is DOWN_KBPS:RTT_MS; 0:0 connects without the relay, as on a fast LAN. Each run starts
+a bench server, a relay and a bench client. On Windows, server_cpu and client_cpu are the
+processor time of each process in ms per second of the run, start-up and first screen included.
 """
 
 import argparse
+import ctypes
 import json
 import subprocess
 import sys
@@ -17,7 +20,19 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SERVER_PORT, RELAY_PORT = 15990, 15991
-COLUMNS = ("first_ms", "fps", "kbps", "kb_per_frame", "latency_p50", "latency_p95", "quality")
+COLUMNS = ("first_ms", "fps", "kbps", "kb_per_frame", "latency_p50", "latency_p95", "quality",
+           "server_cpu", "client_cpu")
+
+
+def cpu_ms(process):
+    """終わったプロセスも含めた、ユーザーとカーネルの CPU 時間の合計 (ミリ秒)。"""
+    if sys.platform != "win32":
+        return None
+    times = [ctypes.c_ulonglong() for _ in range(4)]
+    handle = ctypes.c_void_p(int(process._handle))
+    if not ctypes.windll.kernel32.GetProcessTimes(handle, *map(ctypes.byref, times)):
+        return None
+    return (times[2].value + times[3].value) / 10_000
 
 
 def run(binary, scene, down, rtt, args):
@@ -25,28 +40,33 @@ def run(binary, scene, down, rtt, args):
     if args.image:
         server_args += ["--image", args.image]
     server = subprocess.Popen(server_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    relay = subprocess.Popen(
+    relay = None if down == 0 else subprocess.Popen(
         [sys.executable, "-I", str(ROOT / "scripts" / "wan-relay.py"), "127.0.0.1",
          str(SERVER_PORT), "--local-port", str(RELAY_PORT), "--rtt-ms", str(rtt),
          "--down-kbps", str(down), "--up-kbps", str(max(128, down // 4))],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(1.0)
-    client_args = [binary, "client", f"127.0.0.1::{RELAY_PORT}",
+    client_args = [binary, "client", f"127.0.0.1::{RELAY_PORT if relay else SERVER_PORT}",
                    "--seconds", "0" if scene == "static" else str(args.seconds)]
     client_args += ["--scene", scene] + (["--image", args.image] if args.image else [])
     client_args += {"jpeg": [], "lossless": ["--lossless"],
                     "adaptive": ["--adaptive-quality"]}[args.mode]
+    client = subprocess.Popen(client_args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, encoding="utf-8", errors="replace")
+    started = time.monotonic()
     try:
-        result = subprocess.run(client_args, capture_output=True, text=True,
-                                encoding="utf-8", errors="replace",
-                                timeout=args.seconds + 120)
-        if result.returncode != 0:
-            return {"error": result.stderr.strip()[:200]}
-        return json.loads(result.stdout.strip().splitlines()[-1])
+        output, errors = client.communicate(timeout=args.seconds + 120)
+        if client.returncode != 0:
+            return {"error": errors.strip()[:200]}
+        elapsed = time.monotonic() - started
+        cpu = {name: round(used / elapsed, 1)
+               for name, process in (("server_cpu", server), ("client_cpu", client))
+               if (used := cpu_ms(process)) is not None}
+        return {**json.loads(output.strip().splitlines()[-1]), **cpu}
     except subprocess.TimeoutExpired:
         return {"error": "timeout"}
     finally:
-        for process in (relay, server):
+        for process in filter(None, (client, relay, server)):
             process.kill()
             process.wait()
 
