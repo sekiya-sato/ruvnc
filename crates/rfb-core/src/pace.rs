@@ -24,6 +24,9 @@ pub const PACE_HEADROOM: f64 = 0.9;
 /// A faster rate must fit this long before it is taken; slower rates apply at once.
 pub const PACE_RAISE_AFTER: Duration = Duration::from_secs(1);
 
+/// 更新の間隔がこれより長い回線では、要求を先行させない。
+pub const OVERLAP_MAX_INTERVAL: Duration = Duration::from_millis(66);
+
 /// Link speed estimated from the time spent waiting for update data, smoothed like the
 /// UltraVNC viewer (ClientConnection, avg_kbitsPerSecond).
 #[derive(Default)]
@@ -61,12 +64,18 @@ pub struct FramePacer {
     pub step: Option<usize>,
     /// Since when a faster step has fitted.
     faster_since: Option<Duration>,
+    /// 直前の更新のバイト数。
+    last_bytes: f64,
+    /// 直近の更新が平均よりずっと小さいときの、そのバイト量に見合う間隔。
+    light: Option<Duration>,
 }
 
 impl FramePacer {
     /// Records an update and returns the interval between requests, if pacing applies.
     pub fn record(&mut self, bytes: u64, kbps: Option<f64>, now: Duration) -> Option<Duration> {
         let bytes = bytes as f64;
+        let recent = bytes.max(std::mem::replace(&mut self.last_bytes, bytes));
+        self.light = None;
         // Sizes rise quickly, so a scene change slows down at once, and fall slowly.
         self.frame_bytes = Some(match self.frame_bytes {
             None => bytes,
@@ -77,7 +86,8 @@ impl FramePacer {
             (self.step, self.faster_since) = (None, None);
             return None;
         };
-        let ideal_ms = self.frame_bytes.unwrap_or(bytes) * 8.0 / (kbps * LINK_SHARE);
+        let carry_ms = |bytes: f64| bytes * 8.0 / (kbps * LINK_SHARE);
+        let ideal_ms = carry_ms(self.frame_bytes.unwrap_or(bytes));
         let fit = |ms: f64| {
             PACE_STEPS_MS
                 .iter()
@@ -101,12 +111,34 @@ impl FramePacer {
             Some(_) => self.faster_since = None,
             None => self.step = Some(slower),
         }
+        // 画面全体の後の文字入力などは、平均が下がるまで待たせない。続いた 2 回分が小さければ、
+        // そのバイト量を送れる間隔まで縮める。半分より近い差では、間隔をそろえるほうを優先する。
+        let light = PACE_STEPS_MS[fit(carry_ms(recent))];
+        self.light = self
+            .step
+            .filter(|&step| light * 2 <= PACE_STEPS_MS[step])
+            .map(|_| Duration::from_millis(light));
         self.interval()
     }
 
     pub fn interval(&self) -> Option<Duration> {
-        self.step
-            .map(|step| Duration::from_millis(PACE_STEPS_MS[step]))
+        self.light.or_else(|| {
+            self.step
+                .map(|step| Duration::from_millis(PACE_STEPS_MS[step]))
+        })
+    }
+}
+
+/// 先に出しておく差分要求の数。`counted` は、サーバーが要求を 1 件ずつ数えること。
+///
+/// 2 件目は往復の待ちを埋める。更新 1 回に時間のかかる遅い回線では、古い画面が 1 枚分
+/// 余計に並んで操作への反応が遅れるので、1 件に戻す。
+pub fn request_window(counted: bool, kbps: Option<f64>, interval: Option<Duration>) -> u8 {
+    let quick = interval.is_none_or(|interval| interval <= OVERLAP_MAX_INTERVAL);
+    if counted && kbps.is_some() && quick {
+        2
+    } else {
+        1
     }
 }
 
@@ -138,6 +170,16 @@ mod tests {
         assert_eq!(link.kbps, Some(9000.0));
         link.record(100_000, Duration::from_millis(10)); // 80,000: an outlier
         assert_eq!(link.kbps, Some(26750.0));
+    }
+
+    #[test]
+    fn requests_overlap_only_on_counting_servers_and_quick_links() {
+        let ms = |ms| Some(Duration::from_millis(ms));
+        assert_eq!(request_window(true, Some(100_000.0), None), 2);
+        assert_eq!(request_window(true, Some(10_000.0), ms(40)), 2);
+        assert_eq!(request_window(true, Some(512.0), ms(500)), 1);
+        assert_eq!(request_window(true, None, None), 1);
+        assert_eq!(request_window(false, Some(100_000.0), None), 1);
     }
 
     #[test]
@@ -175,13 +217,27 @@ mod tests {
         // A scene change: the average jumps to 120 KB and the rate drops right away.
         let slow = pacer.record(200_000, Some(6000.0), now);
         assert_eq!(slow, Some(Duration::from_millis(250)));
-        // Small frames again: the rate stays until the faster one has fitted for a second.
+        // Somewhat smaller frames: the rate stays until the faster one has fitted for a second.
         for _ in 0..10 {
-            assert_eq!(pacer.record(10_000, Some(6000.0), now), slow);
+            assert_eq!(pacer.record(80_000, Some(6000.0), now), slow);
         }
         let later = now + PACE_RAISE_AFTER;
-        let fast = pacer.record(10_000, Some(6000.0), later).unwrap();
-        assert!(fast < Duration::from_millis(100), "{fast:?}");
+        let fast = pacer.record(80_000, Some(6000.0), later).unwrap();
+        assert!(fast < Duration::from_millis(200), "{fast:?}");
+    }
+
+    #[test]
+    fn small_updates_after_a_large_one_wait_only_for_their_own_bytes() {
+        let now = Duration::ZERO;
+        let mut pacer = FramePacer::default();
+        let full = pacer.record(300_000, Some(1000.0), now);
+        assert_eq!(full, Some(Duration::from_secs(1)));
+        // 1 回だけ小さくても、交互に大小が続く画面かもしれないので縮めない。
+        assert_eq!(pacer.record(300, Some(1000.0), now), full);
+        let typing = pacer.record(300, Some(1000.0), now);
+        assert_eq!(typing, Some(Duration::from_millis(16)));
+        // 大きな更新に戻れば、すぐ元の間隔に戻る。
+        assert_eq!(pacer.record(300_000, Some(1000.0), now), full);
     }
 
     #[test]

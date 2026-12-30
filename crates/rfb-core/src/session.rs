@@ -9,10 +9,11 @@ use std::time::Duration;
 
 use crate::clipboard::{self, CLIENT_CUT_TEXT, EXTENDED_CLIPBOARD, Peer};
 use crate::codec::{
-    COPY_RECT, CURSOR, DESKTOP_SIZE, Decoder, EXTENDED_DESKTOP_SIZE, LAST_RECT, RAW, TIGHT, ZRLE,
+    COPY_RECT, CURSOR, DESKTOP_SIZE, Decoder, EXTENDED_DESKTOP_SIZE, LAST_RECT, RAW,
+    REQUEST_WINDOW, TIGHT, ZRLE,
 };
 use crate::desktops::{self, VIRTUAL_DESKTOPS, VirtualDesktops};
-use crate::pace::{FramePacer, LinkSpeed, QUALITY_HOLD, quality_for};
+use crate::pace::{FramePacer, LinkSpeed, QUALITY_HOLD, quality_for, request_window};
 use crate::{MAX_RECTANGLES, MAX_TEXT, Password, PixelFormat, Rect, framebuffer_area, invalid};
 
 /// 1 辺の上限。これより大きいカーソルは不正として扱う。
@@ -146,6 +147,9 @@ pub struct ClientSession {
     not_before: Option<Duration>,
     /// 間隔を空けるために送らずにいる差分要求がある。
     request_pending: bool,
+    /// まだ応えられていない要求の数と、サーバーが要求を 1 件ずつ数えること。
+    requests: u8,
+    window: bool,
 }
 
 impl ClientSession {
@@ -185,6 +189,8 @@ impl ClientSession {
             requested_at: None,
             not_before: None,
             request_pending: false,
+            requests: 0,
+            window: false,
         })
     }
 
@@ -228,10 +234,27 @@ impl ClientSession {
         match self.not_before {
             Some(at) if at > self.now => Some(at - self.now),
             _ => {
-                self.request_pending = false;
-                self.request(true);
-                None
+                self.fill_requests();
+                self.not_before
+                    .filter(|_| self.request_pending)
+                    .map(|at| at.saturating_sub(self.now))
             }
+        }
+    }
+
+    fn request_limit(&self) -> u8 {
+        request_window(self.window, self.link.kbps, self.pacer.interval())
+    }
+
+    /// 差分要求を上限まで送る。間隔を空ける分は `tick` に任せる。
+    fn fill_requests(&mut self) {
+        self.request_pending = false;
+        while self.requests < self.request_limit() {
+            if self.not_before.is_some_and(|at| at > self.now) {
+                self.request_pending = true;
+                break;
+            }
+            self.request(true);
         }
     }
 
@@ -557,11 +580,8 @@ impl ClientSession {
                         self.measure_from = self.received;
                         // 次の差分要求を先に送り、この更新を描く間にサーバーが次の画面を用意できるようにする。
                         // 回線が細いときは、回線に収まる間隔まで待つ。
-                        if self.not_before.is_none_or(|at| at <= self.now) {
-                            self.request(true);
-                        } else {
-                            self.request_pending = true;
-                        }
+                        self.requests = self.requests.saturating_sub(1);
+                        self.fill_requests();
                         self.state = State::Update((count != u16::MAX).then_some(count));
                     }
                     2 => {
@@ -638,6 +658,9 @@ impl ClientSession {
         self.events.push(Event::Frame);
         self.state = State::Normal;
         self.pace();
+        if self.window {
+            self.fill_requests();
+        }
     }
 
     /// 受け取った更新から回線を推定し、次の要求の時刻と JPEG の画質を決める。
@@ -677,6 +700,7 @@ impl ClientSession {
 
     fn rectangle(&mut self, encoding: i32, rect: Rect, mut payload: &[u8]) -> io::Result<()> {
         match encoding {
+            REQUEST_WINDOW => self.window = true,
             CURSOR => {
                 self.cursor = cursor_image(rect, payload)?;
                 self.events.push(Event::Cursor);
@@ -752,6 +776,7 @@ impl ClientSession {
             LAST_RECT,
             EXTENDED_CLIPBOARD,
             VIRTUAL_DESKTOPS,
+            REQUEST_WINDOW,
             COMPRESS_LEVEL_1,
         ];
         let count = (formats.len() + usize::from(quality.is_some())) as u16;
@@ -767,8 +792,17 @@ impl ClientSession {
         let [hh, hl] = self.height.to_be_bytes();
         self.output
             .extend_from_slice(&[3, u8::from(incremental), 0, 0, 0, 0, wh, wl, hh, hl]);
+        self.requests = if self.window {
+            self.requests.saturating_add(1)
+        } else {
+            1
+        };
         if incremental {
             self.requested_at = Some(self.now);
+            if self.request_limit() > 1 {
+                // 先行する要求も一定の間隔で送る。
+                self.not_before = self.pacer.interval().map(|interval| self.now + interval);
+            }
         }
     }
 }
@@ -786,7 +820,7 @@ pub fn rect_length(encoding: i32, rect: Rect, data: &[u8]) -> io::Result<Option<
         TIGHT => tight_length(rect, data)?,
         CURSOR if width == 0 && height == 0 => Some(0),
         CURSOR => Some(rect.area() * 4 + mask),
-        DESKTOP_SIZE | LAST_RECT => Some(0),
+        DESKTOP_SIZE | LAST_RECT | REQUEST_WINDOW => Some(0),
         EXTENDED_DESKTOP_SIZE => data.first().map(|&screens| 4 + usize::from(screens) * 16),
         _ => {
             return Err(invalid(format!(

@@ -1066,6 +1066,125 @@ fn full_update_request_resyncs_the_desktop() {
     worker.join().unwrap();
 }
 
+/// 要求を 1 件ずつ数えるサーバーは、読み取りを待たずに届いた要求にも同じ回数だけ応え、
+/// 拡張を求めないビューアーには従来どおりまとめて応える。
+#[test]
+fn counted_requests_are_answered_one_by_one() {
+    use super::codec::REQUEST_WINDOW;
+    struct Counter([u32; 1]);
+    impl Desktop for Counter {
+        fn size(&self) -> (u16, u16) {
+            (1, 1)
+        }
+        fn name(&self) -> &str {
+            "counter"
+        }
+        fn pixels(&self) -> &[u32] {
+            &self.0
+        }
+        fn refresh(&mut self) -> io::Result<bool> {
+            thread::sleep(Duration::from_millis(20));
+            self.0[0] += 1;
+            Ok(true)
+        }
+    }
+    for (counted, answers) in [(true, 4), (false, 1)] {
+        let (server, mut stream) = local_pair();
+        let worker = serve_quietly(server, Box::new(Counter([0])));
+        Version::read(&mut stream).unwrap();
+        Version::V38.write(&mut stream).unwrap();
+        auth::client(
+            &mut stream,
+            Version::V38,
+            &Password::new(b"testvnc").unwrap(),
+        )
+        .unwrap();
+        let mut message = vec![1];
+        let ids: &[i32] = if counted { &[0, REQUEST_WINDOW] } else { &[0] };
+        message.extend([2, 0, 0, ids.len() as u8]);
+        message.extend(ids.iter().flat_map(|id| id.to_be_bytes()));
+        // 全画面 1 件と差分 3 件を続けて送る。
+        for incremental in [0, 1, 1, 1] {
+            message.extend([3, incremental, 0, 0, 0, 0, 0, 1, 0, 1]);
+        }
+        stream.write_all(&message).unwrap();
+        let mut init = [0; 24 + 7];
+        stream.read_exact(&mut init).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut acknowledged = 0;
+        // まとめて応える場合の回数は、届いた時刻によって変わる。
+        for _ in 0..answers {
+            let mut header = [0; 4];
+            stream.read_exact(&mut header).unwrap();
+            for _ in 0..header[3] {
+                let mut rect = [0; 12];
+                stream.read_exact(&mut rect).unwrap();
+                if rect[8..] == REQUEST_WINDOW.to_be_bytes() {
+                    acknowledged += 1;
+                } else {
+                    stream.read_exact(&mut [0; 4]).unwrap();
+                }
+            }
+        }
+        assert_eq!(acknowledged, i32::from(counted));
+        assert!(
+            !counted || stream.read(&mut [0]).is_err(),
+            "余分な応答が届いた"
+        );
+        drop(stream);
+        worker.join().unwrap();
+    }
+}
+
+/// 画面側が全画面の要求を挟んでも、要求の数え方がずれて止まることがない。
+#[test]
+fn full_requests_from_the_window_do_not_stall_counted_updates() {
+    struct Noise(Vec<u32>, u32);
+    impl Desktop for Noise {
+        fn size(&self) -> (u16, u16) {
+            (256, 128)
+        }
+        fn name(&self) -> &str {
+            "noise"
+        }
+        fn pixels(&self) -> &[u32] {
+            &self.0
+        }
+        fn refresh(&mut self) -> io::Result<bool> {
+            self.1 += 1;
+            for (i, pixel) in self.0.iter_mut().enumerate() {
+                *pixel = (i as u32 ^ self.1).wrapping_mul(2_654_435_761) >> 8;
+            }
+            Ok(true)
+        }
+    }
+    let (server, client) = local_pair();
+    let worker = serve_quietly(server, Box::new(Noise(vec![0; 256 * 128], 0)));
+    let (done, finished) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let options = ClientOptions {
+            quality: None,
+            ..ClientOptions::default()
+        };
+        let mut client =
+            Client::with_options(client, &Password::new(b"testvnc").unwrap(), options).unwrap();
+        client.update(false).unwrap();
+        for i in 0..300 {
+            if i % 7 == 0 {
+                client.input_sender().request_full_update(256, 128).unwrap();
+            }
+            client.update(true).unwrap();
+        }
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(Duration::from_secs(20))
+        .expect("画面の更新が止まった");
+    worker.join().unwrap();
+}
+
 /// 一覧を返すデスクトップなら、最初の画面更新より前に一覧が届く。返さないデスクトップ
 /// (古いサーバーと同じ) なら何も届かない。
 #[test]

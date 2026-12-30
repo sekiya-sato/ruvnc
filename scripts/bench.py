@@ -19,7 +19,6 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SERVER_PORT, RELAY_PORT = 15990, 15991
 COLUMNS = ("first_ms", "fps", "kbps", "kb_per_frame", "latency_p50", "latency_p95", "quality",
            "server_cpu", "client_cpu")
 
@@ -36,17 +35,18 @@ def cpu_ms(process):
 
 
 def run(binary, scene, down, rtt, args):
-    server_args = [binary, "server", "--port", str(SERVER_PORT), "--scene", scene]
+    server_port, relay_port = args.port, args.port + 1
+    server_args = [binary, "server", "--port", str(server_port), "--scene", scene]
     if args.image:
         server_args += ["--image", args.image]
     server = subprocess.Popen(server_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     relay = None if down == 0 else subprocess.Popen(
         [sys.executable, "-I", str(ROOT / "scripts" / "wan-relay.py"), "127.0.0.1",
-         str(SERVER_PORT), "--local-port", str(RELAY_PORT), "--rtt-ms", str(rtt),
+         str(server_port), "--local-port", str(relay_port), "--rtt-ms", str(rtt),
          "--down-kbps", str(down), "--up-kbps", str(max(128, down // 4))],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(1.0)
-    client_args = [binary, "client", f"127.0.0.1::{RELAY_PORT if relay else SERVER_PORT}",
+    client_args = [binary, "client", f"127.0.0.1::{relay_port if relay else server_port}",
                    "--seconds", "0" if scene == "static" else str(args.seconds)]
     client_args += ["--scene", scene] + (["--image", args.image] if args.image else [])
     client_args += {"jpeg": [], "lossless": ["--lossless"],
@@ -79,6 +79,8 @@ def main():
     parser.add_argument("--links", default="256:150,512:100,1000:80,3000:40,10000:20")
     parser.add_argument("--seconds", type=float, default=20)
     parser.add_argument("--image")
+    parser.add_argument("--port", type=int, default=15990,
+                        help="server port; the relay uses the next one. Vary it to run in parallel")
     parser.add_argument("--mode", choices=("jpeg", "lossless", "adaptive"), default="jpeg")
     parser.add_argument("--out")
     args = parser.parse_args()

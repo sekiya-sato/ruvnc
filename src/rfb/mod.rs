@@ -32,7 +32,11 @@ pub enum Input {
 }
 
 #[derive(Clone)]
-pub struct InputSender(Arc<Mutex<client::CountingSocket>>);
+pub struct InputSender(
+    Arc<Mutex<client::CountingSocket>>,
+    /// 読み取り側がまだ数えていない、`request_full_update` の要求の数。
+    Arc<std::sync::atomic::AtomicU8>,
+);
 
 impl InputSender {
     pub fn send(&self, event: Input) -> io::Result<()> {
@@ -55,6 +59,7 @@ impl InputSender {
     pub fn request_full_update(&self, width: u16, height: u16) -> io::Result<()> {
         let [wh, wl] = width.to_be_bytes();
         let [hh, hl] = height.to_be_bytes();
+        self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.write(&[3, 0, 0, 0, 0, 0, wh, wl, hh, hl])
     }
 

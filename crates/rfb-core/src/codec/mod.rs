@@ -31,6 +31,9 @@ pub const GPU_VIDEO: i32 = 0xC072_4750_u32 as i32;
 pub const GPU_REQUEST_WINDOW: i32 = 0xC072_4751_u32 as i32;
 pub const GPU_REQUEST_WINDOW_ACK: u32 = 1 << 31;
 pub const GPU_MAX_REQUESTS: u8 = 2;
+/// 画面の要求をまとめず、1 件に 1 回ずつ応える ruVNC の拡張。対応するサーバーは、大きさ 0 の同じ番号の
+/// 矩形を 1 回返す。それまでは、まとめられて応答が減ることがあるので 1 件ずつ要求する。
+pub const REQUEST_WINDOW: i32 = 0xC072_5257_u32 as i32;
 pub const MAX_VIDEO_PAYLOAD: usize = 16 * 1024 * 1024;
 
 pub struct Decoder {

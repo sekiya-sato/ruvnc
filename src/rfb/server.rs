@@ -364,6 +364,9 @@ struct UpdateSession<'a, W: Write> {
     encodings: Encodings,
     /// The union of the requested areas not answered yet.
     pending: Option<Rect>,
+    /// まだ応えていない要求の数。`Encodings::request_window` のときだけ数え、それ以外は 0。
+    requests: u8,
+    window_acknowledged: bool,
     /// The viewer shows the complete framebuffer as of the last change.
     synced: bool,
     /// The pending area must be sent even if nothing changed (non-incremental request).
@@ -410,6 +413,8 @@ impl<'a, W: Write> UpdateSession<'a, W> {
             format: PixelFormat::RGB,
             encodings: Encodings::default(),
             pending: None,
+            requests: 0,
+            window_acknowledged: false,
             synced: false,
             force: false,
             resizing: false,
@@ -452,6 +457,11 @@ impl<'a, W: Write> UpdateSession<'a, W> {
                 if !encodings.video_window {
                     self.video_requests = 0;
                 }
+                if !encodings.request_window {
+                    self.requests = 0;
+                } else if !self.encodings.request_window {
+                    self.requests = u8::from(self.pending.is_some());
+                }
                 self.encodings = encodings;
                 self.cursor_sent = None;
             }
@@ -491,6 +501,9 @@ impl<'a, W: Write> UpdateSession<'a, W> {
                     if !incremental {
                         // 取り込み済みの画像が古いままでも、今の画面を送れるようにする。
                         self.desktop.resync();
+                    }
+                    if self.encodings.request_window {
+                        self.requests = self.requests.saturating_add(1);
                     }
                     self.pending = Some(self.pending.map_or(rect, |previous| previous.union(rect)));
                     self.force |= !incremental || !self.synced;
@@ -644,7 +657,16 @@ impl<'a, W: Write> UpdateSession<'a, W> {
         let send_build_time = self.encodings.build_time
             && !self.build_time_sent
             && count < usize::from(MAX_RECTANGLES);
-        write_header(&mut self.writer, count as u16 + u16::from(send_build_time))?;
+        let count = count + usize::from(send_build_time);
+        let acknowledge = self.encodings.request_window
+            && !self.window_acknowledged
+            && count < usize::from(MAX_RECTANGLES);
+        write_header(&mut self.writer, count as u16 + u16::from(acknowledge))?;
+        if acknowledge {
+            self.writer.write_all(&[0; 8])?;
+            self.writer.write_all(&REQUEST_WINDOW.to_be_bytes())?;
+            self.window_acknowledged = true;
+        }
         if send_build_time {
             write_build_time(&mut self.writer)?;
             self.build_time_sent = true;
@@ -666,7 +688,8 @@ impl<'a, W: Write> UpdateSession<'a, W> {
             self.synced = full;
             self.resizing = false;
         }
-        self.pending = None;
+        self.requests = self.requests.saturating_sub(1);
+        self.pending = (self.requests > 0).then_some(rect);
         self.force = false;
         #[cfg(windows)]
         {
@@ -783,9 +806,16 @@ impl<'a, W: Write> UpdateSession<'a, W> {
             return Err(invalid("viewer requires reconnection for desktop resize"));
         };
         write_size(&mut self.writer, self.width, self.height, encoding, 0, 0)?;
-        self.pending = None;
+        // 大きさの通知も 1 件分の応答。残りの要求には、新しい画面の全体で応える。
+        self.requests = self.requests.saturating_sub(1);
+        self.pending = (self.requests > 0).then_some(Rect {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+        });
         self.synced = false;
-        self.force = false;
+        self.force = self.pending.is_some();
         self.resizing = true;
         self.cursor_sent = None;
         self.mirror.valid = false;
@@ -919,6 +949,8 @@ struct Encodings {
     extended_clipboard: bool,
     build_time: bool,
     virtual_desktops: bool,
+    /// 要求をまとめず、1 件に 1 回ずつ応える。
+    request_window: bool,
     #[cfg(windows)]
     video: bool,
     #[cfg(windows)]
@@ -944,6 +976,7 @@ impl Encodings {
                 clipboard::EXTENDED_CLIPBOARD => preferences.extended_clipboard = true,
                 BUILD_TIME => preferences.build_time = true,
                 desktops::VIRTUAL_DESKTOPS => preferences.virtual_desktops = true,
+                REQUEST_WINDOW => preferences.request_window = true,
                 #[cfg(windows)]
                 OPEN_H264 if !selected => h264 = true,
                 #[cfg(windows)]
@@ -961,6 +994,8 @@ impl Encodings {
         {
             preferences.video = h264 && trial;
             preferences.video_window &= preferences.video;
+            // H.264 は専用の数え方 (GPU_REQUEST_WINDOW) を使う。
+            preferences.request_window &= !preferences.video;
         }
         Ok(preferences)
     }

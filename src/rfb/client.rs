@@ -1,4 +1,4 @@
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::{
     Arc, Mutex,
@@ -13,7 +13,7 @@ use super::{
     IO_TIMEOUT, InputSender, MAX_RECTANGLES, Password, PixelFormat, Rect, Version, auth, configure,
     framebuffer_area, invalid, read_array, read_text, read_u32,
 };
-use ruvnc_rfb_core::pace::{FramePacer, LinkSpeed, QUALITY_HOLD, quality_for};
+use ruvnc_rfb_core::pace::{FramePacer, LinkSpeed, QUALITY_HOLD, quality_for, request_window};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Encoding {
@@ -79,8 +79,10 @@ pub struct Client {
     counts: [u64; 6],
     encoding: &'static str,
     cursor: Option<Arc<CursorShape>>,
-    /// Outstanding requests. Legacy encodings coalesce requests; GPU mode can negotiate two.
+    /// Outstanding requests. Servers that count requests (REQUEST_WINDOW, GPU mode) take two.
     requests: u8,
+    /// サーバーが REQUEST_WINDOW に応えた。
+    window: bool,
     formats: Vec<i32>,
     configured_quality: Option<u8>,
     quality: Option<u8>,
@@ -250,6 +252,13 @@ impl Client {
             BUILD_TIME,
             desktops::VIRTUAL_DESKTOPS,
         ]);
+        #[cfg(windows)]
+        let gpu = matches!(options.encoding, Encoding::Gpu);
+        #[cfg(not(windows))]
+        let gpu = false;
+        if !gpu {
+            formats.push(REQUEST_WINDOW);
+        }
         if options.quality.is_some_and(|quality| quality > 9) {
             return Err(invalid("JPEG quality must be between 0 and 9"));
         }
@@ -263,7 +272,10 @@ impl Client {
         ))?;
 
         Ok(Self {
-            input: InputSender(Arc::new(Mutex::new(stream.get_ref().try_clone()?))),
+            input: InputSender(
+                Arc::new(Mutex::new(stream.get_ref().try_clone()?)),
+                Arc::default(),
+            ),
             stream,
             decoder: Decoder::default(),
             width,
@@ -276,6 +288,7 @@ impl Client {
             encoding: "—",
             cursor: None,
             requests: 0,
+            window: false,
             formats,
             configured_quality: options.quality,
             quality: options.quality,
@@ -443,9 +456,16 @@ impl Client {
         request[2..].copy_from_slice(&rect.encode());
         self.input.write(&request)?;
         if incremental {
-            self.requested_at = Some(Instant::now());
+            let now = Instant::now();
+            self.requested_at = Some(now);
+            if self.window && self.request_limit() > 1 {
+                // 先行する要求も一定の間隔で送る。
+                self.not_before = self.pacer.interval().map(|interval| now + interval);
+            }
         }
-        self.requests = if incremental {
+        self.requests = if self.window {
+            self.requests.saturating_add(1)
+        } else if incremental {
             (self.requests + 1).min(self.request_limit())
         } else {
             1
@@ -458,12 +478,44 @@ impl Client {
         if self.video_window {
             return GPU_MAX_REQUESTS;
         }
-        1
+        request_window(self.window, self.link.kbps, self.pacer.interval())
     }
 
+    /// 送ってよい時刻になっている差分要求を、上限まで送る。
     fn fill_requests(&mut self) -> io::Result<()> {
-        while self.requests < self.request_limit() {
+        while self.requests < self.request_limit()
+            && self.not_before.is_none_or(|at| at <= Instant::now())
+        {
             self.request(true)?;
+        }
+        Ok(())
+    }
+
+    /// 更新を待つ間に次の要求の時刻が来たら、先に送る。更新が届き始めたら戻る。
+    fn request_while_waiting(&mut self) -> io::Result<()> {
+        while self.window && self.requests < self.request_limit() {
+            self.fill_requests()?;
+            let Some(at) = self
+                .not_before
+                .filter(|_| self.requests < self.request_limit())
+            else {
+                break;
+            };
+            let wait = at.saturating_duration_since(Instant::now());
+            // 長さ 0 の期限は設定できない。
+            self.socket()
+                .set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+            match self.stream.fill_buf() {
+                Ok(_) => break,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
@@ -477,6 +529,9 @@ impl Client {
             self.request(incremental)?;
         }
         loop {
+            if incremental {
+                self.request_while_waiting()?;
+            }
             self.socket()
                 .set_read_timeout(if incremental { None } else { Some(IO_TIMEOUT) })?;
             let kind = read_array::<1>(&mut self.stream).map_err(|error| match error.kind() {
@@ -489,14 +544,18 @@ impl Client {
             })?;
             match kind[0] {
                 0 => {
+                    // 画面側から送った全画面の要求にも、サーバーは 1 回ずつ応える。
+                    let extra = self.input.1.swap(0, Ordering::AcqRel);
+                    if self.window {
+                        self.requests = self.requests.saturating_add(extra);
+                    }
                     self.requests = self.requests.saturating_sub(1);
                     self.clipboard_ready()?;
                     self.socket().set_read_timeout(Some(IO_TIMEOUT))?;
-                    let started = Instant::now();
                     // Ask for the next incremental update before decoding this one, so the
                     // server captures and encodes the next frame while this one is decoded
                     // and presented. GPU mode can negotiate a second request to overlap RTT.
-                    if incremental && self.not_before.is_none_or(|at| at <= started) {
+                    if incremental {
                         self.fill_requests()?;
                     }
                     let before =
@@ -515,10 +574,7 @@ impl Client {
                         continue;
                     }
                     #[cfg(windows)]
-                    if incremental
-                        && self.video_window
-                        && self.not_before.is_none_or(|at| at <= Instant::now())
-                    {
+                    if incremental && self.video_window {
                         self.fill_requests()?;
                     }
                     return Ok(&self.pixels);
@@ -638,6 +694,7 @@ impl Client {
                         self.server_build_time = String::from_utf8(time.to_vec()).ok();
                     }
                 }
+                REQUEST_WINDOW => self.window = self.formats.contains(&REQUEST_WINDOW),
                 CURSOR => self.cursor = Some(Arc::new(read_cursor(&mut self.stream, rect)?)),
                 #[cfg(windows)]
                 OPEN_H264 => {
