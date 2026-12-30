@@ -6,6 +6,7 @@ pub use desktops::DesktopList;
 pub mod console;
 pub mod cursor;
 mod file_dialog;
+mod gdi;
 mod input;
 mod menu_bar;
 mod modeless;

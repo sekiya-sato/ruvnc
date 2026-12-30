@@ -17,6 +17,7 @@ use crate::rfb::{
     CursorShape, Damage, Desktop, Input, MAX_CURSOR_SIDE, MoveRect, Rect, framebuffer_area,
 };
 
+use super::gdi;
 use super::input::{Injector, KEEP_AWAKE, wake_display, wake_monitor};
 
 fn desktop_access_lost(error: &windows::core::Error) -> bool {
@@ -42,6 +43,10 @@ pub(super) fn output_size(display: Option<u32>) -> io::Result<(u16, u16)> {
     let height = u16::try_from(bounds.bottom - bounds.top).map_err(io::Error::other)?;
     framebuffer_area(width, height)?;
     Ok((width, height))
+}
+
+fn is_black(pixels: &[u32]) -> bool {
+    !pixels.is_empty() && pixels.iter().all(|&pixel| pixel == 0)
 }
 
 pub struct Capture {
@@ -71,10 +76,46 @@ pub struct Capture {
     input_rejected: bool,
     /// 画面の複製を作った時刻。作り直した直後の再表示では作り直さない。
     opened: Instant,
+    /// 取り込む範囲 (デスクトップ座標)。
+    bounds: RECT,
+    /// 今の複製から DXGI の画像が届いた。
+    received: bool,
+    /// 画像が届かないため、モニターの点灯を試した。
+    woke: bool,
+    /// DXGI の画像が使えず、GDI で取り込んでいる。
+    gdi: Option<Gdi>,
+    /// DXGI が変化を知らせない間の確認。次に確かめる時刻と、前回 GDI で読んだ画像。
+    idle: (Instant, Vec<u32>),
+    /// DXGI の真っ黒な画像を、次に GDI と比べる時刻。
+    next_black_check: Instant,
+}
+
+/// GDI での取り込みの状態。
+struct Gdi {
+    /// 次に取り込む時刻。
+    next: Instant,
+    /// 次に DXGI の複製を作り直す時刻。
+    reopen: Instant,
+    /// 直前の取り込みに失敗した。ログを繰り返さないために使う。
+    failed: bool,
 }
 
 /// 接続時に画面を取り込めるようになるまで待つ時間。
 const CONNECT_WAIT: Duration = Duration::from_secs(8);
+/// 点灯を試してもこの間複製を開けなければ、GDI で取り込む。
+const GDI_OPEN_WAIT: Duration = Duration::from_secs(2);
+/// 複製を開いてもこの間画像が届かなければ、モニターを点灯させる。正常なら最初の画像はすぐ届く。
+const FIRST_FRAME_WAKE: Duration = Duration::from_millis(400);
+/// 複製を開いてもこの間画像が届かなければ、GDI で取り込む。
+const FIRST_FRAME_WAIT: Duration = Duration::from_secs(1);
+/// GDI で取り込む最短の間隔。毎回画面全体を読むため、DXGI より間を空ける。
+const GDI_INTERVAL: Duration = Duration::from_millis(66);
+/// GDI で取り込んでいる間、DXGI の複製を作り直して復帰を試す間隔。
+const GDI_REOPEN: Duration = Duration::from_secs(10);
+/// DXGI が変化を知らせない間、画面が本当に止まっているかを GDI で確かめる間隔。
+const IDLE_CHECK: Duration = Duration::from_secs(5);
+/// DXGI の真っ黒な画像を GDI と比べる最短の間隔。
+const BLACK_CHECK: Duration = Duration::from_secs(1);
 /// 再表示で画面の複製を作り直す最短の間隔。
 const RESYNC_INTERVAL: Duration = Duration::from_secs(1);
 /// 作り直した複製から最初の画像が届くまで待つ時間。
@@ -96,12 +137,12 @@ impl Capture {
         loop {
             let error = match Self::open(view_only, allow_sas, display) {
                 Ok(capture) => {
-                    if woke {
-                        crate::log_info!(
-                            "screen capture ready after {:.1}s",
-                            started.elapsed().as_secs_f64()
-                        );
-                    }
+                    crate::log_info!(
+                        "screen capture opened: {}x{} after {:.1}s",
+                        capture.width,
+                        capture.height,
+                        started.elapsed().as_secs_f64()
+                    );
                     return Ok(capture);
                 }
                 Err(error) => error,
@@ -109,7 +150,14 @@ impl Capture {
             if stop_on_access_lost && is_desktop_access_lost(&error) {
                 return Err(error);
             }
+            if started.elapsed() >= GDI_OPEN_WAIT
+                && !is_desktop_access_lost(&error)
+                && let Ok(capture) = Self::open_gdi(view_only, allow_sas, display, &error)
+            {
+                return Ok(capture);
+            }
             if started.elapsed() >= CONNECT_WAIT {
+                crate::log_error!("screen capture could not be opened: {error}");
                 return Err(error);
             }
             if !woke {
@@ -131,6 +179,28 @@ impl Capture {
     }
 
     pub fn open(view_only: bool, allow_sas: bool, display: Option<u32>) -> io::Result<Self> {
+        Self::create(view_only, allow_sas, display, true)
+    }
+
+    /// DXGI の複製を開けないときに、GDI だけで始める。複製は取り込みながら開き直しを試す。
+    fn open_gdi(
+        view_only: bool,
+        allow_sas: bool,
+        display: Option<u32>,
+        error: &io::Error,
+    ) -> io::Result<Self> {
+        let mut capture = Self::create(view_only, allow_sas, display, false)?;
+        gdi::grab(capture.bounds)?;
+        capture.start_gdi(&format!("DXGI capture is unavailable ({error})"));
+        Ok(capture)
+    }
+
+    fn create(
+        view_only: bool,
+        allow_sas: bool,
+        display: Option<u32>,
+        duplicate: bool,
+    ) -> io::Result<Self> {
         let (adapter, output, desc) = select_output(display)?;
         let bounds = desc.DesktopCoordinates;
         let width = u16::try_from(bounds.right - bounds.left).map_err(io::Error::other)?;
@@ -156,7 +226,10 @@ impl Capture {
         let device = device.ok_or_else(|| io::Error::other("missing D3D11 device"))?;
         let context = context.ok_or_else(|| io::Error::other("missing D3D11 context"))?;
         let output: IDXGIOutput1 = output.cast().map_err(io::Error::other)?;
-        let duplication = unsafe { output.DuplicateOutput(&device) }.map_err(io::Error::other)?;
+        let duplication = duplicate
+            .then(|| unsafe { output.DuplicateOutput(&device) })
+            .transpose()
+            .map_err(io::Error::other)?;
 
         let (source_width, source_height) = if matches!(
             desc.Rotation,
@@ -186,7 +259,7 @@ impl Capture {
 
         Ok(Self {
             context,
-            duplication: Some(duplication),
+            duplication,
             staging: staging.ok_or_else(|| io::Error::other("missing staging texture"))?,
             source_width: usize::from(source_width),
             source_height: usize::from(source_height),
@@ -208,6 +281,12 @@ impl Capture {
             recovery: None,
             input_rejected: false,
             opened: Instant::now(),
+            bounds,
+            received: false,
+            woke: false,
+            gdi: None,
+            idle: (Instant::now() + IDLE_CHECK, Vec::new()),
+            next_black_check: Instant::now(),
             injector: (!view_only)
                 .then(|| Injector::new(bounds, allow_sas))
                 .transpose()?,
@@ -338,10 +417,17 @@ impl Capture {
             return Ok(false);
         }
         *next_try = now + Duration::from_millis(50);
+        let started_at = *started;
         match Self::open(self.view_only, self.allow_sas, self.display) {
             Ok(mut new) => {
                 new.video_bitrate = self.video_bitrate;
                 new.gpu_only = self.gpu_only;
+                crate::log_info!(
+                    "screen capture reopened: {}x{} after {:.1}s",
+                    new.width,
+                    new.height,
+                    now.duration_since(started_at).as_secs_f64()
+                );
                 *self = new;
                 Ok(false)
             }
@@ -352,8 +438,27 @@ impl Capture {
                 *next_try = now + Duration::from_millis(250);
                 Ok(false)
             }
-            Err(error) if now.duration_since(*started) >= Duration::from_secs(3) => Err(error),
-            Err(_) => Ok(false),
+            Err(error) => {
+                let waited = now.duration_since(started_at);
+                if waited >= GDI_OPEN_WAIT
+                    && let Ok(mut new) =
+                        Self::open_gdi(self.view_only, self.allow_sas, self.display, &error)
+                {
+                    new.video_bitrate = self.video_bitrate;
+                    new.gpu_only = self.gpu_only;
+                    *self = new;
+                    return Ok(false);
+                }
+                if waited >= CONNECT_WAIT {
+                    return Err(error);
+                }
+                // モニターの消灯や構成の変更が落ち着くまで待つ。長引くときは点灯させる。
+                if waited >= FIRST_FRAME_WAKE {
+                    *next_try = now + Duration::from_millis(250);
+                    wake_monitor();
+                }
+                Ok(false)
+            }
         }
     }
 
@@ -363,6 +468,11 @@ impl Capture {
     /// すると古い画像が残る。作り直した複製の最初のフレームは画面全体を含むため、それで
     /// 置き換える。作り直せないときは今の画像を残し、開き直しを続ける。
     pub(super) fn resync(&mut self) -> bool {
+        if let Some(gdi) = &mut self.gdi {
+            // DXGI の画像は届かないので、GDI で読み直す。
+            gdi.next = Instant::now();
+            return self.poll_gdi();
+        }
         if self.recovery.is_some()
             || self.duplication.is_none()
             || self.opened.elapsed() < RESYNC_INTERVAL
@@ -426,6 +536,148 @@ impl Capture {
         self.pixels.clear();
         self.video_frame = None;
         self.reopen()
+    }
+
+    fn start_gdi(&mut self, reason: &str) {
+        crate::log_error!("{reason}; capturing with GDI until DXGI recovers");
+        let now = Instant::now();
+        self.idle.1 = Vec::new();
+        self.video_frame = None;
+        self.gdi = Some(Gdi {
+            next: now,
+            reopen: now + GDI_REOPEN,
+            failed: false,
+        });
+    }
+
+    /// DXGI から新しい画像が届かなかったときの処理。
+    ///
+    /// モニターがない、消えているなどの理由で、エラーにならないまま画像が届かないことがある。
+    /// そのままではビューアーが最初の画像を待ち続けるため、点灯を試してから GDI に切り替える。
+    fn without_frame(&mut self) -> bool {
+        if self.gdi.is_none() {
+            if self.received {
+                self.check_idle();
+            } else {
+                let waited = self.opened.elapsed();
+                if waited >= FIRST_FRAME_WAKE && !self.woke {
+                    crate::log_info!("no desktop image from DXGI yet; waking the monitor");
+                    self.woke = true;
+                    wake_monitor();
+                }
+                if waited >= FIRST_FRAME_WAIT {
+                    self.start_gdi("DXGI returned no desktop image");
+                }
+            }
+        }
+        self.gdi.is_some() && self.poll_gdi()
+    }
+
+    /// 画面が変わっているのに DXGI が知らせてこなければ、GDI に切り替える。
+    /// 色の扱いが違うことがあるため、DXGI の画像とではなく GDI の画像どうしを比べる。
+    fn check_idle(&mut self) {
+        let now = Instant::now();
+        if now < self.idle.0 {
+            return;
+        }
+        self.idle.0 = now + IDLE_CHECK;
+        let Ok(pixels) = gdi::grab(self.bounds) else {
+            return;
+        };
+        if !self.idle.1.is_empty() && self.idle.1 != pixels {
+            self.start_gdi("the screen changes but DXGI reports nothing");
+        } else {
+            self.idle.1 = pixels;
+        }
+    }
+
+    /// GDI で画面全体を読む。前回から変わっていれば true を返す。
+    fn poll_gdi(&mut self) -> bool {
+        let Some(gdi) = &mut self.gdi else {
+            return false;
+        };
+        let started = Instant::now();
+        if started < gdi.next {
+            return false;
+        }
+        let changed = match gdi::grab(self.bounds) {
+            Ok(pixels) => {
+                gdi.failed = false;
+                let changed = pixels != self.pixels;
+                if changed {
+                    self.pixels = pixels;
+                    self.damage = None;
+                }
+                changed
+            }
+            Err(error) => {
+                if !gdi.failed {
+                    crate::log_error!("GDI capture failed: {error}");
+                    gdi.failed = true;
+                }
+                false
+            }
+        };
+        // 読み取りが遅い PC では、読み取りだけで時間を使い切らないように間を空ける。
+        let now = Instant::now();
+        gdi.next = now + GDI_INTERVAL.max((now - started) * 3);
+        if now >= gdi.reopen {
+            gdi.reopen = now + GDI_REOPEN;
+            self.retry_duplication();
+        }
+        changed
+    }
+
+    /// GDI で取り込みながら、DXGI の複製だけを作り直す。画像が届けば DXGI に戻る。
+    fn retry_duplication(&mut self) {
+        // 同じ出力の複製は同時に一つしか作れないため、先に古い複製を手放す。
+        self.duplication = None;
+        // 開けない間も GDI で続け、次の間隔でまた試す。
+        let Ok(fresh) = Self::open(true, self.allow_sas, self.display) else {
+            return;
+        };
+        if fresh.bounds != self.bounds || fresh.rotation != self.rotation {
+            // 画面の構成が変わった。通常の開き直しで大きさから取り直す。
+            drop(fresh);
+            self.recovery = Some((Instant::now(), Instant::now()));
+            return;
+        }
+        self.context = fresh.context;
+        self.staging = fresh.staging;
+        self.duplication = fresh.duplication;
+        self.opened = fresh.opened;
+    }
+
+    /// DXGI から届いた画像を取り込む。真っ黒なら GDI で確かめる。
+    fn receive(&mut self, frame: &DXGI_OUTDUPL_FRAME_INFO, resource: IDXGIResource) -> io::Result<bool> {
+        self.received = true;
+        self.idle = (Instant::now() + IDLE_CHECK, Vec::new());
+        // GDI の画像との差分にならないよう、GDI から戻るときは全体を写す。
+        let previous = self.gdi.is_some().then(|| std::mem::take(&mut self.pixels));
+        self.damage = self.collect_damage(frame.TotalMetadataBufferSize);
+        self.copy_texture(resource)?;
+        let black = is_black(&self.pixels);
+        if let Some(previous) = previous {
+            if black && !is_black(&previous) {
+                self.pixels = previous;
+                return Ok(self.poll_gdi());
+            }
+            crate::log_info!("DXGI recovered; GDI capture stopped");
+            self.gdi = None;
+            return Ok(true);
+        }
+        let now = Instant::now();
+        if black && now >= self.next_black_check {
+            self.next_black_check = now + BLACK_CHECK;
+            if let Ok(pixels) = gdi::grab(self.bounds)
+                && !is_black(&pixels)
+            {
+                self.start_gdi("DXGI returned a black image");
+                self.pixels = pixels;
+                self.damage = None;
+            }
+        }
+        Ok(true)
     }
 
     fn copy_texture(&mut self, resource: IDXGIResource) -> io::Result<()> {
@@ -585,6 +837,7 @@ impl Desktop for Capture {
 
     fn supports_video(&self) -> bool {
         self.video_bitrate.is_some()
+            && self.gdi.is_none()
             && matches!(
                 self.rotation,
                 DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED
@@ -633,15 +886,21 @@ impl Desktop for Capture {
         if self.recovery.is_some() {
             return self.reopen();
         }
+        // GDI で取り込んでいる間は、複製を開き直せずに持っていないことがある。
+        let Some(duplication) = &self.duplication else {
+            return Ok(self.without_frame());
+        };
         let mut frame = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
-        match unsafe {
-            self.active_duplication()
-                .AcquireNextFrame(0, &mut frame, &mut resource)
-        } {
+        match unsafe { duplication.AcquireNextFrame(0, &mut frame, &mut resource) } {
             Ok(()) => (),
-            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(false),
-            Err(error) if desktop_access_lost(&error) => return self.reset_duplication(),
+            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                return Ok(self.without_frame());
+            }
+            Err(error) if desktop_access_lost(&error) => {
+                crate::log_info!("screen capture lost ({error}); reopening");
+                return self.reset_duplication();
+            }
             Err(error) => return Err(io::Error::other(error)),
         }
 
@@ -649,12 +908,11 @@ impl Desktop for Capture {
         let updated = frame.LastPresentTime != 0;
         self.update_cursor(frame);
         let result = if updated {
-            self.damage = self.collect_damage(frame.TotalMetadataBufferSize);
             resource
                 .ok_or_else(|| io::Error::other("DXGI returned no desktop resource"))
-                .and_then(|resource| self.copy_texture(resource))
+                .and_then(|resource| self.receive(&frame, resource))
         } else {
-            Ok(())
+            Ok(false)
         };
         let release = unsafe { self.active_duplication().ReleaseFrame() };
         if result
@@ -664,9 +922,13 @@ impl Desktop for Capture {
         {
             return self.reset_duplication();
         }
-        result
-            .and(release.map_err(io::Error::other))
-            .map(|()| updated)
+        let changed = result?;
+        release.map_err(io::Error::other)?;
+        Ok(if updated {
+            changed
+        } else {
+            self.without_frame()
+        })
     }
 
     fn clipboard(&self) -> Option<crate::rfb::ClipboardAccess> {
@@ -806,4 +1068,17 @@ fn select_output(
         "DXGI primary display is unavailable".into(),
         |name| format!("DXGI display {name} is unavailable"),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_complete_zero_image_is_black() {
+        assert!(is_black(&[0; 4]));
+        assert!(!is_black(&[0, 0, 1, 0]));
+        // まだ届いていない画像は黒とみなさない。
+        assert!(!is_black(&[]));
+    }
 }

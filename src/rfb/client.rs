@@ -479,7 +479,15 @@ impl Client {
         loop {
             self.socket()
                 .set_read_timeout(if incremental { None } else { Some(IO_TIMEOUT) })?;
-            match read_array::<1>(&mut self.stream)?[0] {
+            let kind = read_array::<1>(&mut self.stream).map_err(|error| match error.kind() {
+                // そのままでは「接続できなかった」という OS の文言になり、原因を取り違える。
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "connected, but the server sent no screen image in time",
+                ),
+                _ => error,
+            })?;
+            match kind[0] {
                 0 => {
                     self.requests = self.requests.saturating_sub(1);
                     self.clipboard_ready()?;

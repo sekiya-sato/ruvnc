@@ -131,11 +131,15 @@ pub fn serve(
                     (socket, peer, audio_acceptor.clone())
                 }
             };
-            let Ok(slot) = slots.clone().try_acquire_owned() else { continue; };
+            let who = crate::log::endpoints(peer, socket.local_addr().ok());
+            let Ok(slot) = slots.clone().try_acquire_owned() else {
+                crate::log_error!("{who}: rejected (too many connections)");
+                continue;
+            };
+            crate::log_info!("{who}: TCP accepted; waiting for TLS");
             let service = service.clone();
             tokio::spawn(async move {
                 let _slot = slot;
-                let who = crate::log::endpoints(peer, socket.local_addr().ok());
                 let started = std::time::Instant::now();
                 let mut channel = "TLS";
                 let result = service.handle(socket, acceptor, &who, &mut channel).await;
@@ -159,7 +163,9 @@ where
     ) -> io::Result<()> {
         socket.set_nodelay(true)?;
         rfb::enable_keepalive(&socket)?;
-        let mut tls = tokio::time::timeout(TIMEOUT, acceptor.accept(socket)).await??;
+        let mut tls = tokio::time::timeout(TIMEOUT, acceptor.accept(socket))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))??;
         let session = tls.get_ref().1;
         let alpn = session.alpn_protocol();
         *channel = match alpn {
@@ -327,16 +333,28 @@ where
         tokio::pin!(relay);
         let service = self.clone();
         let mut rfb = tokio::task::spawn_blocking(move || {
-            rfb::serve_initialized(
+            let mut sent = false;
+            let result = rfb::serve_initialized(
                 local,
                 &service.password,
-                || (service.desktop)(),
                 || {
-                    crate::log_info!("{who}: VNC authentication succeeded; session started");
+                    crate::log_info!("{who}: VNC authentication succeeded; opening the screen");
+                    (service.desktop)()
+                },
+                || {
+                    crate::log_info!("{who}: session started");
                     active.ready.store(true, Ordering::Release)
                 },
-                || {},
-            )
+                || {
+                    if !std::mem::replace(&mut sent, true) {
+                        crate::log_info!("{who}: sent first framebuffer");
+                    }
+                },
+            );
+            if !sent {
+                crate::log_error!("{who}: ended before the first framebuffer was sent");
+            }
+            result
         });
         tokio::select! {
             result = &mut rfb => {

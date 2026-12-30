@@ -108,6 +108,8 @@ pub struct SecureCapture {
     cursor: Option<Arc<CursorShape>>,
     next_check: Instant,
     next_open: Instant,
+    /// 開き直しに失敗したことを記録済み。ログを繰り返さないために使う。
+    open_failed: bool,
     desktop: String,
     /// 画面を取り込めない間に入力を送る。消灯中の画面を操作で起こすために使う。
     fallback: Option<Injector>,
@@ -143,6 +145,7 @@ impl SecureCapture {
             cursor: None,
             next_check: Instant::now() + CHECK_INTERVAL,
             next_open: Instant::now(),
+            open_failed: false,
             desktop,
             fallback: None,
             desktops: super::DesktopList::default(),
@@ -247,9 +250,16 @@ impl Desktop for SecureCapture {
                         self.frozen = vec![0; usize::from(width) * usize::from(height)];
                     }
                     self.fallback = None;
+                    self.open_failed = false;
                     self.capture = Some(capture);
                 }
-                Err(_) => {
+                Err(error) => {
+                    if !std::mem::replace(&mut self.open_failed, true) {
+                        crate::log_error!(
+                            "UAC: capture unavailable on {}: {error}; retrying",
+                            self.desktop
+                        );
+                    }
                     self.next_open = now + RETRY_INTERVAL;
                     return Ok(false);
                 }
