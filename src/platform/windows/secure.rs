@@ -23,7 +23,7 @@ use windows::Win32::{
 };
 
 use super::Capture;
-use super::capture::{is_desktop_access_lost, output_bounds, output_size};
+use super::capture::{GDI_OPEN_WAIT, is_desktop_access_lost, output_bounds, output_size};
 use super::input::{Injector, KEEP_AWAKE, wake_display};
 use crate::rfb::{CursorShape, Damage, Desktop, Input};
 
@@ -108,8 +108,10 @@ pub struct SecureCapture {
     cursor: Option<Arc<CursorShape>>,
     next_check: Instant,
     next_open: Instant,
-    /// 開き直しに失敗したことを記録済み。ログを繰り返さないために使う。
-    open_failed: bool,
+    /// 最後に記録した開き直しの失敗。同じログを繰り返さないために使う。
+    open_error: String,
+    /// 今のデスクトップで取り込めなくなった時刻。続くときは GDI に切り替える。
+    stopped: Instant,
     desktop: String,
     /// 画面を取り込めない間に入力を送る。消灯中の画面を操作で起こすために使う。
     fallback: Option<Injector>,
@@ -145,7 +147,8 @@ impl SecureCapture {
             cursor: None,
             next_check: Instant::now() + CHECK_INTERVAL,
             next_open: Instant::now(),
-            open_failed: false,
+            open_error: String::new(),
+            stopped: Instant::now(),
             desktop,
             fallback: None,
             desktops: super::DesktopList::default(),
@@ -191,6 +194,7 @@ impl SecureCapture {
             }
         }
         self.next_open = resume_at;
+        self.stopped = Instant::now();
     }
 }
 
@@ -239,7 +243,15 @@ impl Desktop for SecureCapture {
             if now < self.next_open {
                 return Ok(false);
             }
-            match Capture::open(self.view_only, self.allow_sas, self.display) {
+            // DXGI に拒否され続けても、GDI では画面を読めることがある (UltraVNC で映る状態)。
+            let opened = match Capture::open(self.view_only, self.allow_sas, self.display) {
+                Err(error) if now.duration_since(self.stopped) >= GDI_OPEN_WAIT => {
+                    Capture::open_gdi(self.view_only, self.allow_sas, self.display, &error)
+                        .map_err(|gdi| io::Error::other(format!("{error}; GDI: {gdi}")))
+                }
+                opened => opened,
+            };
+            match opened {
                 Ok(capture) => {
                     crate::log_error!("UAC: capture resumed on {}", self.desktop);
                     if capture.size() != self.size {
@@ -250,15 +262,17 @@ impl Desktop for SecureCapture {
                         self.frozen = vec![0; usize::from(width) * usize::from(height)];
                     }
                     self.fallback = None;
-                    self.open_failed = false;
+                    self.open_error.clear();
                     self.capture = Some(capture);
                 }
                 Err(error) => {
-                    if !std::mem::replace(&mut self.open_failed, true) {
+                    let error = error.to_string();
+                    if self.open_error != error {
                         crate::log_error!(
                             "UAC: capture unavailable on {}: {error}; retrying",
                             self.desktop
                         );
+                        self.open_error = error;
                     }
                     self.next_open = now + RETRY_INTERVAL;
                     return Ok(false);
@@ -309,5 +323,32 @@ impl Desktop for SecureCapture {
             let _ = fallback.apply(event);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DXGI に拒否される PC でも画面が届くことを、実機で確かめる。
+    #[test]
+    #[ignore = "ログオン中のデスクトップが必要"]
+    fn a_visible_desktop_is_captured() {
+        let started = Instant::now();
+        let mut capture = SecureCapture::open(true, false, None).unwrap();
+        while started.elapsed() < Duration::from_secs(10) {
+            capture.refresh().unwrap();
+            let visible = capture.pixels().iter().filter(|&&pixel| pixel != 0).count();
+            if visible > 0 {
+                println!(
+                    "{visible} visible pixels of {:?} after {:?}",
+                    capture.size(),
+                    started.elapsed()
+                );
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        panic!("the screen stayed black");
     }
 }

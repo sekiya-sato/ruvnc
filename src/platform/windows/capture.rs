@@ -71,6 +71,8 @@ pub struct Capture {
     allow_sas: bool,
     display: Option<u32>,
     recovery: Option<(Instant, Instant)>,
+    /// 開き直しでアクセスを拒否され始めた時刻。
+    denied: Option<Instant>,
     injector: Option<Injector>,
     /// 直前の入力を Windows が拒否した。ログを繰り返さないために使う。
     input_rejected: bool,
@@ -103,7 +105,7 @@ struct Gdi {
 /// 接続時に画面を取り込めるようになるまで待つ時間。
 const CONNECT_WAIT: Duration = Duration::from_secs(8);
 /// 点灯を試してもこの間複製を開けなければ、GDI で取り込む。
-const GDI_OPEN_WAIT: Duration = Duration::from_secs(2);
+pub(super) const GDI_OPEN_WAIT: Duration = Duration::from_secs(2);
 /// 複製を開いてもこの間画像が届かなければ、モニターを点灯させる。正常なら最初の画像はすぐ届く。
 const FIRST_FRAME_WAKE: Duration = Duration::from_millis(400);
 /// 複製を開いてもこの間画像が届かなければ、GDI で取り込む。
@@ -183,14 +185,20 @@ impl Capture {
     }
 
     /// DXGI の複製を開けないときに、GDI だけで始める。複製は取り込みながら開き直しを試す。
-    fn open_gdi(
+    ///
+    /// アクセス拒否は UAC やロック画面への切り替え中にも起きる。そのときの GDI は黒い画像を
+    /// 返すことがあるため、最後の画面を黒で消さないよう、画像が見えるときだけ始める。
+    pub(super) fn open_gdi(
         view_only: bool,
         allow_sas: bool,
         display: Option<u32>,
         error: &io::Error,
     ) -> io::Result<Self> {
         let mut capture = Self::create(view_only, allow_sas, display, false)?;
-        gdi::grab(capture.bounds)?;
+        let pixels = gdi::grab(capture.bounds)?;
+        if is_desktop_access_lost(error) && is_black(&pixels) {
+            return Err(io::Error::other("GDI returned a black image"));
+        }
         capture.start_gdi(&format!("DXGI capture is unavailable ({error})"));
         Ok(capture)
     }
@@ -279,6 +287,7 @@ impl Capture {
             allow_sas,
             display,
             recovery: None,
+            denied: None,
             input_rejected: false,
             opened: Instant::now(),
             bounds,
@@ -436,9 +445,20 @@ impl Capture {
                 // Keep the RFB request pending and retry at a lower rate.
                 *started = now;
                 *next_try = now + Duration::from_millis(250);
+                // 画面が見えているのに拒否され続けることもある。GDI で読めればそれを送る。
+                let denied = *self.denied.get_or_insert(now);
+                if now.duration_since(denied) >= GDI_OPEN_WAIT
+                    && let Ok(mut new) =
+                        Self::open_gdi(self.view_only, self.allow_sas, self.display, &error)
+                {
+                    new.video_bitrate = self.video_bitrate;
+                    new.gpu_only = self.gpu_only;
+                    *self = new;
+                }
                 Ok(false)
             }
             Err(error) => {
+                self.denied = None;
                 let waited = now.duration_since(started_at);
                 if waited >= GDI_OPEN_WAIT
                     && let Ok(mut new) =
@@ -584,7 +604,10 @@ impl Capture {
         let Ok(pixels) = gdi::grab(self.bounds) else {
             return;
         };
-        if !self.idle.1.is_empty() && self.idle.1 != pixels {
+        if is_black(&self.pixels) && !is_black(&pixels) {
+            // 黒い画像を最後に DXGI が止まった。静止画面では GDI どうしの差も出ない。
+            self.start_gdi("DXGI stopped after a black image");
+        } else if !self.idle.1.is_empty() && self.idle.1 != pixels {
             self.start_gdi("the screen changes but DXGI reports nothing");
         } else {
             self.idle.1 = pixels;
